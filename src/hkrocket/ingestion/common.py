@@ -109,7 +109,7 @@ def call_with_retries(
         except Exception as exc:
             if isinstance(exc, (RateLimitError, ProviderChainError)):
                 raise
-            if isinstance(exc, RateLimitError) or _is_rate_limited(exc):
+            if _is_rate_limited(exc):
                 LOG.error("%s hit a provider rate limit; stopping retries immediately: %s", label, exc)
                 raise RateLimitError(
                     f"{label} was rate-limited. No further requests were sent to this provider; "
@@ -211,7 +211,6 @@ def fetch_and_store_one(
             )
             return 0
 
-        provider_used = str(getattr(raw, "attrs", {}).get("provider_name", provider.name))
         pulled_at = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         store.save_raw_frame(
             raw,
