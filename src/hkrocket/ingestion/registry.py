@@ -209,9 +209,13 @@ def normalize_webbsite_quotes(frame: pd.DataFrame, issue_id: int) -> pd.DataFram
         .drop_duplicates(["issue_id", "trade_date"], keep="last")
         .reset_index(drop=True)
     )
-    previous_adj_close = result["adj_close"].shift(1)
+    suspended = result["suspended"].fillna(False).astype(bool)
+    # Suspended rows have no daily return and cannot become the next base price.
+    eligible_close = result["adj_close"].where(~suspended)
+    previous_adj_close = eligible_close.ffill().shift(1)
     valid_return = (
-        previous_adj_close.notna()
+        ~suspended
+        & previous_adj_close.notna()
         & (previous_adj_close > 0)
         & result["adj_close"].notna()
     )
