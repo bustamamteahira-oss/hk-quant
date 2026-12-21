@@ -8,11 +8,17 @@ import pandas as pd
 
 
 def _deduplicate_events(frame: pd.DataFrame, cooldown_sessions: int, session_index: dict) -> pd.DataFrame:
+    if cooldown_sessions < 1:
+        raise ValueError("cooldown_sessions must be >= 1")
+    missing_dates = set(frame["trade_date"]) - set(session_index)
+    if missing_dates:
+        preview = sorted(missing_dates)[:5]
+        raise ValueError(f"Event dates missing from session index: {preview}")
     kept: list[int] = []
     for _, group in frame.sort_values(["stock_code", "trade_date"]).groupby("stock_code", sort=False):
         last_session = -10**9
         for idx, row in group.iterrows():
-            current_session = session_index.get(row["trade_date"], -1)
+            current_session = session_index[row["trade_date"]]
             if current_session - last_session >= cooldown_sessions:
                 kept.append(idx)
                 last_session = current_session
@@ -20,8 +26,12 @@ def _deduplicate_events(frame: pd.DataFrame, cooldown_sessions: int, session_ind
 
 
 def run_event_study(
-    features: pd.DataFrame, labels: pd.DataFrame, cooldown_sessions: int = 10,
-    baseline: dict | None = None, session_dates: list | None = None,
+    features: pd.DataFrame,
+    labels: pd.DataFrame,
+    cooldown_sessions: int = 10,
+    baseline: dict | None = None,
+    session_dates: list | None = None,
+    horizon: int = 20,
 ) -> pd.DataFrame:
     if features.empty or labels.empty:
         return pd.DataFrame()
@@ -29,13 +39,19 @@ def run_event_study(
     labels = labels.copy()
     features["trade_date"] = pd.to_datetime(features["trade_date"]).dt.date
     labels["signal_date"] = pd.to_datetime(labels["signal_date"]).dt.date
-    labels20 = labels[(labels["horizon"] == 20) & (labels["label_status"] == "complete_raw_unadjusted")]
+    eligible_labels = labels[
+        (labels["horizon"] == horizon) & (labels["label_status"] == "complete_raw_unadjusted")
+    ]
     data = features.merge(
-        labels20, left_on=["stock_code", "trade_date"], right_on=["stock_code", "signal_date"],
-        how="inner", validate="one_to_one",
+        eligible_labels,
+        left_on=["stock_code", "trade_date"],
+        right_on=["stock_code", "signal_date"],
+        how="inner",
+        validate="one_to_one",
     ).dropna(subset=["amount_ratio_1d", "return_1d", "mfe", "mae"])
     if data.empty:
         return pd.DataFrame()
+
     if baseline is None:
         baseline = {
             "baseline_n": len(data),
@@ -43,16 +59,21 @@ def run_event_study(
             "baseline_hit30": float((data["mfe"] >= 0.30).mean()),
             "baseline_hit50": float((data["mfe"] >= 0.50).mean()),
         }
-    all_sessions = sorted({pd.Timestamp(value).date() for value in (session_dates or features["trade_date"].unique())})
+    raw_sessions = features["trade_date"].unique().tolist() if session_dates is None else session_dates
+    all_sessions = sorted({pd.Timestamp(value).date() for value in raw_sessions})
     session_index = {session: index for index, session in enumerate(all_sessions)}
     rows: list[dict] = []
     for amount_threshold, return_threshold in product((2.0, 3.0, 5.0), (0.03, 0.05, 0.10)):
-        selected = data[(data["amount_ratio_1d"] >= amount_threshold) & (data["return_1d"] >= return_threshold)]
+        selected = data[
+            (data["amount_ratio_1d"] >= amount_threshold)
+            & (data["return_1d"] >= return_threshold)
+        ]
         events = _deduplicate_events(selected, cooldown_sessions, session_index)
         if events.empty:
             continue
         hit30 = float((events["mfe"] >= 0.30).mean())
         rows.append({
+            "horizon": horizon,
             "amount_ratio_1d_threshold": amount_threshold,
             "return_1d_threshold": return_threshold,
             "trigger_rows": int(len(selected)),
@@ -80,25 +101,39 @@ def write_event_study_report(result: pd.DataFrame, reports_dir: str | Path) -> t
     csv_path, md_path = out / "event_study_latest.csv", out / "event_study_latest.md"
     result.to_csv(csv_path, index=False)
     lines = [
-        "# HK Microcap Rocket Hunter — Event Study", "",
-        "Exploratory 20-session MFE labels use next-session open and raw unadjusted OHLC. Results may be distorted by corporate actions, missing delisted securities, suspensions, and execution costs.", "",
+        "# HK Microcap Rocket Hunter — Event Study",
+        "",
+        "Event-conditioned MFE uses the selected horizon, next-session open, and raw unadjusted OHLC.",
+        "Results may be distorted by corporate actions, missing delisted securities, suspensions, and execution costs.",
+        "",
     ]
     if result.empty:
         lines.append("No complete labeled events found. Ingest more data and build labels first.")
     else:
+        first = result.iloc[0]
+        baseline_hit30 = first.get("baseline_hit30", np.nan)
+        baseline_text = "n/a" if pd.isna(baseline_hit30) else f"{baseline_hit30:.2%}"
         lines.extend([
+            f"- Horizon: {int(first['horizon'])} sessions",
             f"- Configurations evaluated: {len(result)}",
-            f"- Baseline 30% MFE frequency: {result.iloc[0]['baseline_hit30']:.2%}", "",
-            "## Highest observed 30% hit rates", "",
-            "| Amount ratio | 1d return | Events | Hit 30% | Lift | Median MFE | Median MAE |",
-            "|---:|---:|---:|---:|---:|---:|---:|",
+            f"- Baseline 30% MFE frequency: {baseline_text}",
+            "",
+            "## Highest observed 30% hit rates",
+            "",
+            "| Horizon | Amount ratio | 1d return | Events | Hit 30% | Lift | Median MFE | Median MAE |",
+            "|---:|---:|---:|---:|---:|---:|---:|---:|",
         ])
         for row in result.head(20).itertuples(index=False):
+            lift_text = "n/a" if pd.isna(row.lift_hit30) else f"{row.lift_hit30:.2f}x"
             lines.append(
-                f"| {row.amount_ratio_1d_threshold:.1f}x | {row.return_1d_threshold:.1%} | {row.event_count} | {row.hit30_rate:.1%} | {row.lift_hit30:.2f}x | {row.mfe_median:.1%} | {row.mae_median:.1%} |"
+                f"| {row.horizon} | {row.amount_ratio_1d_threshold:.1f}x | {row.return_1d_threshold:.1%} "
+                f"| {row.event_count} | {row.hit30_rate:.1%} | {lift_text} "
+                f"| {row.mfe_median:.1%} | {row.mae_median:.1%} |"
             )
     lines.extend([
-        "", "## Interpretation rules", "",
+        "",
+        "## Interpretation rules",
+        "",
         "- Do not interpret in-sample hit rates as predictive performance.",
         "- Current-survivor backfill is not survivorship-bias-free.",
         "- Raw unadjusted labels require a corporate-action layer before production research.",

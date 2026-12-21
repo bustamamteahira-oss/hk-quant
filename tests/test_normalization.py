@@ -1,6 +1,11 @@
 import pandas as pd
 
-from hkrocket.normalization import normalize_bars, normalize_stock_code, normalize_universe
+from hkrocket.normalization import (
+    classify_instrument,
+    normalize_bars,
+    normalize_stock_code,
+    normalize_universe,
+)
 
 
 def test_normalize_stock_code_preserves_leading_zeros():
@@ -25,3 +30,30 @@ def test_normalize_bars_keeps_missing_amount_null():
     result = normalize_bars(frame, "593")
     assert result.loc[0, "stock_code"] == "00593"
     assert pd.isna(result.loc[0, "amount"])
+
+
+def test_instrument_classifier_handles_simplified_and_traditional_names():
+    assert classify_instrument("腾讯控股", "00700") == "ordinary_candidate"
+    assert classify_instrument("某公司认股证", "01234") == "warrant_or_cbbc"
+    assert classify_instrument("某公司認股證", "01234") == "warrant_or_cbbc"
+    assert classify_instrument("腾讯瑞银七五购A", "01234") == "warrant_or_cbbc"
+    assert classify_instrument("腾讯瑞银七五購A", "01234") == "warrant_or_cbbc"
+    assert classify_instrument("恒生ETF", "02800") == "etf"
+    assert classify_instrument("某房托", "00405") == "reit"
+    assert classify_instrument("公司债券", "04001") == "other"
+    assert classify_instrument("某界内证", "01234") == "warrant_or_cbbc"
+
+
+def test_ambiguous_structured_product_code_is_flagged_for_review_not_dropped():
+    assert classify_instrument("某上市公司", "10001") == "review_required"
+
+
+def test_normalize_universe_applies_name_and_code_hints():
+    frame = pd.DataFrame({
+        "代码": ["00010", "10001", "10002"],
+        "名称": ["普通股份有限公司", "名称不明确证券", "指数界内证"],
+    })
+    result = normalize_universe(frame)
+    assert result.instrument_type.tolist() == [
+        "ordinary_candidate", "review_required", "warrant_or_cbbc"
+    ]

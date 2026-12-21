@@ -29,6 +29,42 @@ class DuckDBStore:
     def __exit__(self, *_: Any) -> None:
         self.close()
 
+    def _create_ingestion_state_table(self) -> None:
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS ingestion_state (
+                stock_code VARCHAR, source VARCHAR, adjustment_type VARCHAR DEFAULT 'raw',
+                status VARCHAR, rows BIGINT, first_date DATE, last_date DATE, last_error VARCHAR,
+                updated_at TIMESTAMP,
+                PRIMARY KEY (stock_code, source, adjustment_type)
+            )
+        """)
+
+    def _migrate_ingestion_state(self) -> None:
+        columns = {
+            row[1] for row in self.conn.execute("PRAGMA table_info('ingestion_state')").fetchall()
+        }
+        if "adjustment_type" in columns:
+            return
+
+        self.conn.execute("BEGIN TRANSACTION")
+        try:
+            self.conn.execute("ALTER TABLE ingestion_state RENAME TO ingestion_state_legacy")
+            self._create_ingestion_state_table()
+            self.conn.execute("""
+                INSERT INTO ingestion_state (
+                    stock_code, source, adjustment_type, status, rows, first_date,
+                    last_date, last_error, updated_at
+                )
+                SELECT stock_code, source, 'raw', status, rows, first_date,
+                       last_date, last_error, updated_at
+                FROM ingestion_state_legacy
+            """)
+            self.conn.execute("DROP TABLE ingestion_state_legacy")
+            self.conn.execute("COMMIT")
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise
+
     def _init_schema(self) -> None:
         self.conn.execute("""
             CREATE TABLE IF NOT EXISTS security_master (
@@ -49,13 +85,8 @@ class DuckDBStore:
                 source VARCHAR, pulled_at TIMESTAMP
             )
         """)
-        self.conn.execute("""
-            CREATE TABLE IF NOT EXISTS ingestion_state (
-                stock_code VARCHAR, source VARCHAR, status VARCHAR, rows BIGINT, first_date DATE,
-                last_date DATE, last_error VARCHAR, updated_at TIMESTAMP,
-                PRIMARY KEY (stock_code, source)
-            )
-        """)
+        self._create_ingestion_state_table()
+        self._migrate_ingestion_state()
         self.conn.execute("""
             CREATE TABLE IF NOT EXISTS daily_features (
                 stock_code VARCHAR, trade_date DATE, return_1d DOUBLE, return_3d DOUBLE, return_5d DOUBLE,
@@ -90,13 +121,19 @@ class DuckDBStore:
         return str(path)
 
     def save_universe(self, frame: pd.DataFrame, snapshot_date, source: str, universe_mode: str) -> None:
+        """Idempotently replace one provider's snapshot for a given date."""
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         snap = frame.copy()
         snap["snapshot_date"] = snapshot_date
         snap["source"] = source
         snap["universe_mode"] = universe_mode
         self.conn.register("_universe_df", snap)
+        self.conn.execute("BEGIN TRANSACTION")
         try:
+            self.conn.execute(
+                "DELETE FROM universe_snapshot WHERE snapshot_date = ? AND source = ?",
+                [snapshot_date, source],
+            )
             self.conn.execute("""
                 INSERT INTO universe_snapshot
                 SELECT stock_code, name, snapshot_date, instrument_type, source, universe_mode FROM _universe_df
@@ -114,6 +151,10 @@ class DuckDBStore:
                 FROM _universe_df AS u
                 WHERE NOT EXISTS (SELECT 1 FROM security_master sm WHERE sm.stock_code = u.stock_code)
             """, [snapshot_date, snapshot_date, source, now])
+            self.conn.execute("COMMIT")
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise
         finally:
             self.conn.unregister("_universe_df")
 
@@ -121,7 +162,7 @@ class DuckDBStore:
         if include_unknown:
             rows = self.conn.execute("""
                 SELECT stock_code FROM security_master
-                WHERE instrument_type IN ('unknown', 'ordinary', 'ordinary_candidate')
+                WHERE instrument_type IN ('unknown', 'ordinary', 'ordinary_candidate', 'review_required')
                 ORDER BY stock_code
             """).fetchall()
         else:
@@ -132,11 +173,17 @@ class DuckDBStore:
         return [row[0] for row in rows]
 
     def save_bars(self, frame: pd.DataFrame, source: str, adjustment_type: str = "raw") -> int:
+        """Atomically upsert only dates actually returned in this batch.
+
+        Exact-key replacement is safer than deleting a min/max date range: an incomplete
+        provider response must not erase valid dates missing from that response.
+        """
         if frame.empty:
             return 0
         now = datetime.now(timezone.utc).replace(tzinfo=None)
+        normalized_adjustment = adjustment_type or "raw"
         data = frame.copy()
-        data["adjustment_type"] = adjustment_type or "raw"
+        data["adjustment_type"] = normalized_adjustment
         data["source"] = source
         data["pulled_at"] = now
         fields = [
@@ -148,14 +195,23 @@ class DuckDBStore:
             ["stock_code", "trade_date"], keep="last"
         )
         self.conn.register("_bars_df", data)
+        self.conn.execute("BEGIN TRANSACTION")
         try:
-            for code in data["stock_code"].unique().tolist():
-                minimum = data.loc[data.stock_code == code, "trade_date"].min()
-                self.conn.execute("""
-                    DELETE FROM daily_bars
-                    WHERE stock_code = ? AND source = ? AND adjustment_type = ? AND trade_date >= ?
-                """, [code, source, adjustment_type or "raw", minimum])
+            self.conn.execute("""
+                DELETE FROM daily_bars
+                WHERE EXISTS (
+                    SELECT 1 FROM _bars_df
+                    WHERE daily_bars.stock_code = _bars_df.stock_code
+                      AND daily_bars.trade_date = _bars_df.trade_date
+                      AND daily_bars.source = _bars_df.source
+                      AND daily_bars.adjustment_type = _bars_df.adjustment_type
+                )
+            """)
             self.conn.execute("INSERT INTO daily_bars SELECT * FROM _bars_df")
+            self.conn.execute("COMMIT")
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise
         finally:
             self.conn.unregister("_bars_df")
         return len(data)
@@ -164,25 +220,38 @@ class DuckDBStore:
         row = self.conn.execute("""
             SELECT MAX(trade_date) FROM daily_bars
             WHERE stock_code = ? AND source = ? AND adjustment_type = ?
-        """, [stock_code, source, adjustment_type]).fetchone()
+        """, [stock_code, source, adjustment_type or "raw"]).fetchone()
         return row[0] if row else None
 
     def set_ingestion_state(
-        self, stock_code: str, source: str, status: str, rows: int = 0,
+        self, stock_code: str, source: str, status: str, rows: int | None = None,
         first_date=None, last_date=None, last_error: str | None = None,
+        adjustment_type: str = "raw",
     ) -> None:
+        """Update status without erasing successful coverage metadata on a later failure."""
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        adjustment_type = adjustment_type or "raw"
         self.conn.execute("""
-            INSERT OR REPLACE INTO ingestion_state
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO ingestion_state
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (stock_code, source, adjustment_type) DO UPDATE SET
+                status = EXCLUDED.status,
+                rows = COALESCE(EXCLUDED.rows, ingestion_state.rows),
+                first_date = COALESCE(EXCLUDED.first_date, ingestion_state.first_date),
+                last_date = COALESCE(EXCLUDED.last_date, ingestion_state.last_date),
+                last_error = EXCLUDED.last_error,
+                updated_at = EXCLUDED.updated_at
         """, [
-            stock_code, source, status, rows, first_date, last_date, last_error,
-            datetime.now(timezone.utc).replace(tzinfo=None),
+            stock_code, source, adjustment_type, status, rows, first_date, last_date, last_error, now,
         ])
 
-    def get_ingestion_status(self, stock_code: str, source: str) -> str | None:
+    def get_ingestion_status(
+        self, stock_code: str, source: str, adjustment_type: str = "raw"
+    ) -> str | None:
         row = self.conn.execute(
-            "SELECT status FROM ingestion_state WHERE stock_code = ? AND source = ?",
-            [stock_code, source],
+            "SELECT status FROM ingestion_state "
+            "WHERE stock_code = ? AND source = ? AND adjustment_type = ?",
+            [stock_code, source, adjustment_type or "raw"],
         ).fetchone()
         return row[0] if row else None
 

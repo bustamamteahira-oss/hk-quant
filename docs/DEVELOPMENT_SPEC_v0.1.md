@@ -11,8 +11,8 @@ This is not an order execution system. Human review remains responsible for entr
 - Current universe snapshot and historical daily bars from the free AKShare/Eastmoney wrapper.
 - Raw Parquet archive and DuckDB normalized store.
 - Data-quality reporting and resumable backfill.
-- Price/volume/liquidity feature generation.
-- Forward MFE/MAE labels using next-session open.
+- Price/volume feature generation.
+- Forward MFE/MAE labels using next-observed-session open with a suspension-gap guard.
 - Simple volume/price event study and latest candidate export.
 - Optional 369 provider adapter, explicitly requiring a user-supplied API key.
 
@@ -20,71 +20,82 @@ Out of scope: automated trading, intraday order-book impact model, complete deli
 
 ## Free data source constraints
 
-### AKShare / Eastmoney (default)
+### AKShare / Eastmoney
 
-Use `stock_hk_spot_em()` to capture today's securities and `stock_hk_hist(symbol, period="daily", start_date, end_date, adjust="")` for a security's unadjusted daily bars. Store the provider-native response before transforming it.
+Use \`stock_hk_spot_em()\` to capture today's securities and \`stock_hk_hist(symbol, period="daily", start_date, end_date, adjust="")\` for a security's daily bars. Store the provider-native response before transforming it.
 
-Do not assume that today's listing list describes the point-in-time universe for any past date. The initial universe mode must be `current_survivors_backfill`.
+This is a community-maintained wrapper around public market data, not a guaranteed exchange feed. It has no SLA and may be rate-limited or change schema. The pipeline uses a conservative request interval and finite retries.
 
 ### Optional 369
 
-Use only when the user supplies `HK369_API_KEY`. The adapter must inspect response keys and leave missing amount values NULL. If the API advertises a total security count larger than the returned list count, stop and mark the returned universe incomplete.
+Use only when the user supplies \`HK369_API_KEY\`. The adapter inspects response envelopes, reuses one HTTP session during batch downloads, and logs bounded provider error messages. If the API advertises a total security count larger than the returned list count, stop and mark the returned universe incomplete.
 
 ## Repository design
 
-- `providers/`: replaceable market-data source adapters.
-- `normalization.py`: five-digit security code, field mapping, conservative instrument-type hints.
-- `storage/`: DuckDB tables and raw Parquet archive.
-- `ingestion/`: universe sync, rate-limited backfill, incremental update, audit.
-- `features/`: point-in-time price/volume features.
-- `labels/`: forward MFE/MAE and target time.
-- `research/`: event aggregation and output reports.
-- `cli.py`: deterministic command interface.
+- \`providers/\`: replaceable market-data source adapters.
+- \`normalization.py\`: five-digit security code, field mapping, bilingual instrument-type hints.
+- \`storage/\`: DuckDB tables, legacy schema migration and raw Parquet archive.
+- \`ingestion/\`: universe sync, rate-limited backfill, incremental update, audit.
+- \`features/\`: point-in-time price/volume features.
+- \`labels/\`: vectorized forward MFE/MAE and target time.
+- \`research/\`: event aggregation and output reports.
+- \`cli.py\`: deterministic command interface.
+
+## Universe and instrument classification
+
+The default universe mode is \`current_survivors_backfill\`, not a historical point-in-time universe.
+
+Simplified and traditional Chinese name patterns identify common warrants/CBBCs, ETFs, REITs and debt/preferred instruments. Common warrant suffixes such as a numeric/Chinese-numeral expiry plus 购/購/沽/牛/熊 are recognized.
+
+Codes 10000–89999 with no clearer name type are marked \`review_required\`, not silently discarded from historical ingestion. They are retained by the default backfill. The strict \`--exclude-unknown\` option and the equity scanner/event study only use \`ordinary\` and \`ordinary_candidate\`. Numeric code ranges are a review hint, not proof of instrument type.
 
 ## Core normalized tables
 
 ### security_master
 
-One row per current stock code in v0.1: `stock_code`, name, board, instrument type hint, first/last observed date, source, update time.
+One row per observed stock code: name, board, instrument-type hint, first/last observed date, source, update time.
 
 ### universe_snapshot
 
-One row per security and snapshot date, retaining name, instrument-type hint, provider, and universe mode.
+One row per security and snapshot date/provider. Re-syncing the same provider/date replaces the snapshot idempotently.
 
 ### daily_bars
 
-One row per stock/date/source/price basis: OHLC, volume, amount nullable, turnover rate nullable, source, pulled time, adjustment type.
+One row per stock/date/source/price basis: OHLC, volume, amount nullable, turnover rate nullable, source, pulled time, adjustment type. Upserts are transactional and replace only exact stock/date/source/adjustment keys returned by a provider response. They do not delete other dates inside a response min/max range.
 
 ### ingestion_state
 
-Per code/provider: success/no_data/failed status, row count, first/last date, error, update time. Used to resume.
+One row per stock/source/adjustment type: success/no_data/failed status, row count, first/last date, error, update time. A failed incremental update preserves last successful coverage metadata. Existing v0.1 databases with the earlier stock/source primary key are migrated by assigning the old state to raw adjustment.
 
 ### daily_features
 
-One row per stock/date with historical amount/volume baselines, 1/3/5/10/20 session return, abnormal amount/volume ratios, activity counts, range, close location, prior high distances, volatility, and rolling amount medians.
+One row per stock/date with historical amount/volume baselines, 1/3/5/10/20 session return, abnormal amount/volume ratios, activity counts, range, close location, prior high distances, volatility, rolling amount medians.
 
 ### forward_labels
 
-One row per stock/signal date/horizon: next-session entry date/open, MFE, MAE, days to +20/+30/+50%, label status, price basis.
+One row per stock/signal date/horizon: next-observed-session entry date/open, MFE, MAE, days to +20/+30/+50%, label status, price basis.
 
 ## Feature definitions
 
-All data are computed after signal-day close. For historical baselines use prior sessions only (shift by one):
+All data are computed after signal-day close. Historical baselines exclude the signal day:
 
 - amount_ratio_1d = amount[t] / mean(amount[t-20:t-1])
-- amount_ratio_3d = sum(amount[t-2:t]) / (3 * mean(amount[t-20:t-1]))
+- amount_ratio_3d = sum(amount[t-2:t]) / (3 * mean(amount[t-22:t-3]))
 - volume ratios use the same formula on share volume
 - amount/volume z-scores compare current amount/volume to prior 20-session mean/std
 - active_days_20 counts sessions with positive volume in last 20 observed sessions
 - zero_volume_ratio_20 is zero-volume sessions / observed sessions in the 20-session window
 - returns use close[t] / close[t-n] - 1
 - prior 20/60 session highs exclude signal day
+- rolling medians exclude the signal day
 
 Missing amount is NULL. Never synthesize amount from close × volume. Do not fill missing prices or volume with zero.
 
 ## Labels
 
-Signal timestamp is after t close. Earliest modeled entry is t+1 open. Entry must have positive reported volume and positive open.
+Signal timestamp is after t close. Earliest modeled entry is the next observed session's open. Entry must have positive reported volume and positive open.
+
+A gap greater than seven calendar days between the signal and entry observation is labeled \`suspended_or_gap_entry\`. A gap greater than seven calendar days inside the forward window is labeled \`suspended_or_gap_window\`. This is a conservative heuristic, not an official HKEX trading calendar. It prevents long suspensions/re-openings from being treated as adjacent trading sessions, but can still misclassify exceptional long market closures.
 
 For horizon N, the forward window contains the next N observed security sessions, starting with entry session:
 
@@ -92,19 +103,19 @@ For horizon N, the forward window contains the next N observed security sessions
 - MAE_N = min(low in window) / entry_open - 1
 - record first session where high touches +20%, +30%, +50%.
 
-If fewer than N future observations are available, label status is `insufficient_future_window`; leave the numerical labels NULL. Daily bars cannot establish whether high or low was reached first on the same day. Current labels use raw unadjusted OHLC and must be tagged as provisional until corporate actions are resolved.
+If fewer than N future observations are available, label status is \`insufficient_future_window\`; leave numerical labels NULL. Missing/non-positive future prices are invalid. Daily bars cannot establish whether high or low was reached first on the same day. Current labels are tagged with the selected price basis; corporate-action reconciliation remains necessary before production research.
 
 ## Event study
 
-Evaluate the grid amount ratio >= 2/3/5 and one-day return >= 3/5/10%. Report row count, event count after a 10-session same-security cooldown, MFE hit rates +20/+30/+50%, baseline hit rates, lift, MFE/MAE medians and percentiles.
+The event study supports a requested label horizon and reports event-conditioned MFE hit rates against an unconditional baseline after a same-security session cooldown. Missing dates in the cooldown session index raise an error rather than silently assigning index -1.
 
-This is descriptive in-sample analysis, not a strategy backtest. It does not establish causality or tradability.
+This is descriptive in-sample analysis, not model validation and not a strategy backtest.
 
 ## Validation requirements before ML
 
 1. Replace current listing universe with point-in-time historical securities including subsequent delistings.
-2. Reconcile split, consolidation, rights issue, distribution, and security-code changes.
-3. Establish timestamped, point-in-time fundamentals and announcements.
+2. Reconcile splits, consolidations, rights issues, distributions, and security-code changes.
+3. Establish timestamped point-in-time fundamentals and announcements.
 4. Split by calendar time, never by random stock-date rows.
 5. For 30-session labels, purge/embargo at least 30 sessions at fold boundaries.
 6. Prevent one event cluster from crossing train/test partitions.
@@ -113,22 +124,13 @@ This is descriptive in-sample analysis, not a strategy backtest. It does not est
 
 ## Acceptance checklist
 
-- [ ] Current universe can be fetched and archived.
-- [ ] Five sample securities can be backfilled.
-- [ ] Full backfill can resume after interruption.
-- [ ] OHLCV and amount null semantics are preserved.
-- [ ] Quality report includes date coverage, duplicates, invalid OHLC and amount coverage.
-- [ ] Features exclude signal day from historical baselines.
-- [ ] Entry uses next-session open.
-- [ ] Incomplete right-edge labels remain NULL.
-- [ ] Event study reports baseline and event-conditioned outcomes.
-- [ ] README clearly discloses current-survivor and raw-price limitations.
+- [x] Bar upserts are transactional and exact-key scoped.
+- [x] Universe snapshots are idempotent per date/source.
+- [x] Source aliases resolve consistently across CLI commands.
+- [x] Ingestion state is segmented by source and adjustment basis.
+- [x] Name classifier covers simplified/traditional variants and ambiguous codes remain reviewable.
+- [x] Label generation rejects long calendar gaps and invalid prices.
+- [x] Candidate scan uses the latest global feature date and excludes non-equity/review types.
+- [x] CI runs lint and tests.
 
-## Implementation sequence
-
-A. Validate provider responses with five representative equities.  
-B. Implement raw archive, normalization, DuckDB and quality audit.  
-C. Run backfill with one request per second, finite retries, checkpoint status, and per-batch progress.  
-D. Add optional provider cross-check after response schema has been verified.  
-E. Generate features and labels with explicit no-lookahead tests.  
-F. Run descriptive event study; only then start supervised ML work.
+Remaining work: full historical delisted security/PIT universe; company actions; official trading calendar; historical financial/announcement data; realistic execution; walk-forward modeling.

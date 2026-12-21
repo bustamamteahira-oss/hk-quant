@@ -8,7 +8,13 @@ from ..config import Settings
 from ..storage.duckdb_store import DuckDBStore
 
 
-def audit_bars(settings: Settings, sample_size: int = 50, source: str = "akshare_eastmoney") -> dict:
+def audit_bars(
+    settings: Settings,
+    sample_size: int = 50,
+    source: str = "akshare_eastmoney",
+    adjustment_type: str | None = None,
+) -> dict:
+    adjustment_type = adjustment_type or settings.adjustment or "raw"
     with DuckDBStore(settings.db_path, settings.raw_dir) as store:
         summary = store.query_df("""
             SELECT COUNT(*) AS rows, COUNT(DISTINCT stock_code) AS securities,
@@ -18,15 +24,15 @@ def audit_bars(settings: Settings, sample_size: int = 50, source: str = "akshare
                    SUM(CASE WHEN low > high OR open < low OR open > high OR close < low OR close > high THEN 1 ELSE 0 END) AS invalid_ohlc_rows,
                    SUM(CASE WHEN volume < 0 OR (amount IS NOT NULL AND amount < 0) THEN 1 ELSE 0 END) AS negative_activity_rows,
                    MIN(trade_date) AS first_date, MAX(trade_date) AS last_date
-            FROM daily_bars WHERE source = ? AND adjustment_type = 'raw'
-        """, [source])
+            FROM daily_bars WHERE source = ? AND adjustment_type = ?
+        """, [source, adjustment_type])
         per_security = store.query_df("""
             SELECT stock_code, COUNT(*) AS rows, MIN(trade_date) AS first_date,
                    MAX(trade_date) AS last_date,
                    SUM(CASE WHEN amount IS NOT NULL THEN 1 ELSE 0 END) AS amount_rows
-            FROM daily_bars WHERE source = ? AND adjustment_type = 'raw'
+            FROM daily_bars WHERE source = ? AND adjustment_type = ?
             GROUP BY stock_code ORDER BY stock_code
-        """, [source])
+        """, [source, adjustment_type])
         if sample_size and len(per_security) > sample_size:
             per_security = per_security.sample(sample_size, random_state=17).sort_values("stock_code")
 
@@ -37,14 +43,18 @@ def audit_bars(settings: Settings, sample_size: int = 50, source: str = "akshare
     total = int(row.get("rows") or 0)
     row["amount_coverage"] = float(row.get("amount_rows") or 0) / total if total else 0.0
     row["universe_mode"] = settings.universe_mode
-    (settings.reports_dir / "data_quality_latest.md").write_text(_format_report(row, per_security), encoding="utf-8")
+    row["adjustment_type"] = adjustment_type
+    (settings.reports_dir / "data_quality_latest.md").write_text(
+        _format_report(row, per_security), encoding="utf-8"
+    )
     return row
 
 
 def _format_report(summary: dict, per_security: pd.DataFrame) -> str:
     lines = [
         "# Daily bar data quality report", "",
-        f"- Universe mode: `{summary['universe_mode']}`",
+        f"- Universe mode: [{summary['universe_mode']}]",
+        f"- Adjustment type: [{summary['adjustment_type']}]",
         f"- Securities: {int(summary.get('securities') or 0):,}",
         f"- Rows: {int(summary.get('rows') or 0):,}",
         f"- Date range: {summary.get('first_date')} to {summary.get('last_date')}",

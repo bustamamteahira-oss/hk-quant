@@ -51,22 +51,41 @@ def normalize_universe(frame: pd.DataFrame) -> pd.DataFrame:
     output["stock_code"] = frame[code_col].map(normalize_stock_code)
     output["name"] = frame[name_col].astype(str).str.strip() if name_col is not None else ""
     output = output.drop_duplicates(subset=["stock_code"], keep="last").reset_index(drop=True)
-    output["instrument_type"] = output["name"].map(classify_instrument)
+    output["instrument_type"] = [
+        classify_instrument(name, code) for name, code in zip(output["name"], output["stock_code"])
+    ]
     output["board"] = "unknown"
     return output
 
 
-def classify_instrument(name: str) -> str:
-    """Conservative name-based hint; unrecognized share-like listings remain candidates."""
-    value = str(name).upper()
-    if any(token in value for token in ["牛熊", "認股證", "權證", "WARRANT", "CBBC"]):
+def classify_instrument(name: str, stock_code: str | None = None) -> str:
+    """Bilingual name classifier plus a conservative structured-product code review hint.
+
+    HKEX numeric code ranges overlap regular equity listings, so the code heuristic
+    marks a security for review but never silently drops it from historical ingestion.
+    """
+    value = str(name).upper().replace(" ", "")
+    derivative_tokens = (
+        "牛熊", "牛熊證", "牛熊证", "認股證", "认股证", "權證", "权证",
+        "WARRANT", "CBBC", "窩輪", "窝轮", "界內證", "界内证",
+        "INLINEWARRANT", "CALLWARRANT", "PUTWARRANT",
+    )
+    if any(token in value for token in derivative_tokens):
         return "warrant_or_cbbc"
-    if "ETF" in value or "交易所買賣基金" in value:
+    # HK warrant/CBBC short names often end with numerals plus 购/購/沽/牛/熊 and a series letter.
+    if re.search(r"[零〇一二三四五六七八九十\d]{1,3}[购購沽牛熊][A-Z]?$", value):
+        return "warrant_or_cbbc"
+    if "ETF" in value or any(token in value for token in ("交易所買賣基金", "交易所买卖基金")):
         return "etf"
-    if "REIT" in value or "房地產信託" in value or "房託" in value:
+    if "REIT" in value or any(token in value for token in ("房地產信託", "房地产信托", "房託", "房托")):
         return "reit"
-    if any(token in value for token in ["債券", "BOND", "優先股"]):
+    if any(token in value for token in (
+        "債券", "债券", "BOND", "優先股", "优先股", "永續證券", "永续证券", "票據", "票据",
+    )):
         return "other"
+    digits = re.sub(r"\D", "", str(stock_code or ""))
+    if digits and 10000 <= int(digits) <= 89999:
+        return "review_required"
     return "ordinary_candidate"
 
 

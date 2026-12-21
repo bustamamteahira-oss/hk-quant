@@ -1,0 +1,59 @@
+import yaml
+
+from hkrocket.cli import _provider_name, build_parser
+from hkrocket.config import load_settings
+
+
+def test_source_aliases_map_to_storage_names():
+    assert _provider_name("akshare") == "akshare_eastmoney"
+    assert _provider_name("akshare_eastmoney") == "akshare_eastmoney"
+    assert _provider_name("369") == "provider_369"
+    assert _provider_name("provider_369") == "provider_369"
+
+
+def test_all_data_commands_accept_short_source_aliases():
+    parser = build_parser()
+    for command in ("sync-universe", "backfill-bars", "update-daily", "audit-bars", "build-features", "build-labels"):
+        args = parser.parse_args([command, "--source", "akshare"])
+        assert args.source == "akshare"
+
+
+def test_config_reads_features_adjustment_and_default_source(tmp_path):
+    config_path = tmp_path / "settings.yaml"
+    config_path.write_text(yaml.safe_dump({
+        "project": {"default_source": "369"},
+        "provider": {"default_start_date": "2001-01-01", "adjustment": "qfq"},
+        "features": {
+            "rolling_windows": [20, 60],
+            "horizons": [10, 30],
+            "event_cooldown_sessions": 7,
+        },
+    }), encoding="utf-8")
+    settings = load_settings(config_path)
+    assert settings.default_source == "369"
+    assert settings.default_start_date == "2001-01-01"
+    assert settings.adjustment == "qfq"
+    assert settings.rolling_windows == (20, 60)
+    assert settings.horizons == (10, 30)
+    assert settings.event_cooldown_sessions == 7
+
+
+def test_data_dir_environment_override_relocates_database_and_raw_dir(tmp_path, monkeypatch):
+    config_path = tmp_path / "settings.yaml"
+    config_path.write_text(yaml.safe_dump({
+        "data": {
+            "directory": "./data",
+            "database": "./data/research.duckdb",
+            "raw_directory": "./data/raw",
+            "reports_directory": "./reports",
+        },
+    }), encoding="utf-8")
+    root = tmp_path / "custom-data"
+    monkeypatch.setenv("HKROCKET_DATA_DIR", str(root))
+    monkeypatch.delenv("HKROCKET_DB_PATH", raising=False)
+    monkeypatch.delenv("HKROCKET_RAW_DIR", raising=False)
+    monkeypatch.delenv("HKROCKET_REPORTS_DIR", raising=False)
+    settings = load_settings(config_path)
+    assert settings.db_path == root / "research.duckdb"
+    assert settings.raw_dir == root / "raw"
+    assert settings.reports_dir == root / "reports"

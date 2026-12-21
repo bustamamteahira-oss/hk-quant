@@ -22,12 +22,17 @@ class Provider369:
         self.session = requests.Session()
         self.session.headers.update({"X-API-Key": self.api_key, "Accept": "application/json"})
 
+    def close(self) -> None:
+        self.session.close()
+
     def _get(self, endpoint: str, params: dict[str, Any] | None = None) -> Any:
         response = self.session.get(f"{self.base_url}/{endpoint}", params=params, timeout=self.timeout)
         response.raise_for_status()
         payload = response.json()
         if isinstance(payload, dict) and payload.get("code") not in (None, 0, 200, "0", "200", "success"):
-            raise RuntimeError(f"369 API error: {payload}")
+            code = payload.get("code")
+            message = str(payload.get("message", payload.get("msg", "provider error")))[:300]
+            raise RuntimeError(f"369 API error code={code}: {message}")
         return payload
 
     @staticmethod
@@ -44,7 +49,7 @@ class Provider369:
                 for nested in ("rows", "list", "items", "data"):
                     if isinstance(value.get(nested), list):
                         return value[nested]
-        raise ValueError(f"Could not locate rows in 369 response keys: {list(payload)}")
+        raise ValueError(f"Could not locate rows in 369 response keys: {list(payload)[:10]}")
 
     def get_universe(self) -> pd.DataFrame:
         payload = self._get("list")
@@ -55,10 +60,14 @@ class Provider369:
             if total is None and isinstance(payload.get("data"), dict):
                 total = payload["data"].get("total")
             if total is not None and int(total) > len(rows):
-                raise RuntimeError(f"369 stock list appears truncated: total={total}, received={len(rows)}")
+                raise RuntimeError(
+                    f"369 stock list appears truncated: total={total}, received={len(rows)}"
+                )
         return frame
 
-    def get_daily_bars(self, stock_code: str, start_date: date, end_date: date, adjustment: str = "") -> pd.DataFrame:
+    def get_daily_bars(
+        self, stock_code: str, start_date: date, end_date: date, adjustment: str = ""
+    ) -> pd.DataFrame:
         if adjustment:
             raise ValueError("369 adapter supports raw prices only")
         payload = self._get("day_kline", {

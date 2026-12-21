@@ -4,35 +4,45 @@
 
 ### AKShare / Eastmoney
 
-`AkShareEastmoneyProvider` wraps `stock_hk_spot_em()` and `stock_hk_hist()`. Native responses are saved under `data/raw/` before normalization. Daily history is requested as raw/unadjusted quotes by default.
+\`AkShareEastmoneyProvider\` wraps \`stock_hk_spot_em()\` and \`stock_hk_hist()\`. Native responses are saved under \`data/raw/\` before normalization. Daily history is requested as raw/unadjusted quotes by default.
 
 This is a community-maintained wrapper around public market-data pages, not a guaranteed exchange feed. It has no SLA and may be rate-limited or change schema. The pipeline uses a conservative request interval and finite retries.
 
 ### Optional 369 adapter
 
-`Provider369` reads `HK369_API_KEY` from the environment. Response parsing is defensive because API response envelopes can vary. The adapter rejects a stock list when the API advertises a total larger than the returned row count. The normalizer leaves amount NULL if the provider does not return a recognized amount field; it never manufactures amount as close × volume.
+\`Provider369\` reads \`HK369_API_KEY\` from the environment. Response parsing is defensive. Provider errors log only a bounded message rather than the complete response payload. The HTTP session is reused for batch downloads and closed after each batch. The adapter rejects a stock list when the API advertises a total larger than the returned list count. The normalizer leaves amount NULL if the provider does not return a recognized amount field; it never manufactures amount as close × volume.
 
 ## Universe modes
 
-- `current_survivors_backfill`: current listing snapshot and its available historical bars. Survivor-biased.
-- `point_in_time_universe`: historical universe as it existed on each past date, including subsequently delisted securities. Not implemented in v0.1.
+- \`current_survivors_backfill\`: current listing snapshot and its available historical bars. Survivor-biased.
+- \`point_in_time_universe\`: historical universe as it existed on each past date, including subsequently delisted securities. Not implemented in v0.1.
 
 Do not describe results from the first mode as survivorship-bias-free.
+
+Instrument type classification recognizes common simplified and traditional Chinese names for warrants/CBBCs, ETFs, REITs and debt/preferred securities. Numeric code ranges are not used as an exclusion rule because HKEX code ranges overlap regular equity listings.
 
 ## Raw and normalized prices
 
 Raw provider frames are archived as timestamped Parquet files. Normalized rows keep adjustment type, source and pull timestamp. Missing amount remains NULL. Turnover-rate units are retained as supplied but are not used in v0.1 core features until verified.
 
-Corporate actions are not fully modeled in v0.1. MFE/MAE labels use raw unadjusted OHLC and are provisional. Splits, consolidations, rights issues, special distributions, code reuse, and other actions can materially distort labels. Resolve these before any production research.
+Corporate actions are not fully modeled in v0.1. MFE/MAE labels use the selected provider adjustment type and are provisional until corporate actions are resolved and a consistent total-return/executable price convention is chosen.
 
-## No-lookahead rules
+Bar upserts are transactional and replace only exact stock/date keys returned by the provider. A partial historical response cannot delete later rows or other missing dates. Repeated same-day/same-source universe snapshots are idempotently replaced.
 
-- Signals are calculated after the signal day's close.
+## No-lookahead and session-gap rules
+
+- Signals are calculated after signal-day close.
 - Rolling amount/volume baselines exclude the current signal day.
-- Entry is the next session's open, provided that session has positive volume.
-- Forward windows that have not fully elapsed are labeled `insufficient_future_window`.
+- Three-session turnover/volume ratios compare the current three-session block with the 20 sessions immediately preceding that block; numerator and baseline do not overlap.
+- Entry uses next observed session open and requires positive volume and positive open.
+- An entry gap greater than seven calendar days after the signal row is marked \`suspended_or_gap_entry\`.
+- A gap greater than seven calendar days inside the forward window is marked \`suspended_or_gap_window\`.
+- This seven-day rule is a conservative heuristic, not a substitute for the HKEX trading calendar.
+- Forward windows that have not fully elapsed are labeled \`insufficient_future_window\`.
 - Announcement and financial data are not part of v0.1. When added, join by actual publication/availability timestamp, not fiscal period end.
 
 ## Event study
 
-The included event study is a descriptive in-sample diagnostic. It compares event-conditioned MFE hit rates with an unconditional baseline and deduplicates repeated same-security triggers by an exchange-session cooldown. It is not walk-forward model evaluation and excludes execution costs. ML development should follow only after point-in-time universe, corporate actions, and purged time-series validation are implemented.
+The event study supports the selected label horizon and reports event-conditioned MFE hit rates against an unconditional baseline, after a same-security exchange-session cooldown. Missing dates in the session index raise an error rather than silently changing the cooldown.
+
+This is descriptive in-sample analysis. It is not walk-forward model evaluation and excludes execution costs. ML development should follow only after point-in-time universe, corporate actions, and purged time-series validation are implemented.
