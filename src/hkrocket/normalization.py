@@ -120,7 +120,12 @@ def classify_instrument(
     HKEX numeric code ranges overlap regular equity listings, so the code heuristic
     marks a security for review but never silently drops it from historical ingestion.
     """
-    category = str(security_category or "").upper().replace(" ", "")
+    category_raw = (
+        ""
+        if security_category is None or pd.isna(security_category)
+        else str(security_category)
+    )
+    category = category_raw.upper().replace(" ", "")
     if category:
         if any(token in category for token in ("WARRANT", "CBBC", "BULL/BEAR")):
             return "warrant_or_cbbc"
