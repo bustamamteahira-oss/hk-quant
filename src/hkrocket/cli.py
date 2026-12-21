@@ -17,8 +17,9 @@ from .storage.duckdb_store import DuckDBStore
 
 
 SOURCE_CHOICES = [
-    "sina", "akshare_sina", "eastmoney", "akshare", "akshare_eastmoney",
-    "stooq", "stooq_archive", "369", "provider_369",
+    "auto", "tencent", "tickflow", "sina", "akshare_sina",
+    "eastmoney", "akshare", "akshare_eastmoney", "stooq", "stooq_archive",
+    "369", "provider_369",
 ]
 
 
