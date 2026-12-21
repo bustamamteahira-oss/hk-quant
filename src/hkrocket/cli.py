@@ -8,7 +8,7 @@ import pandas as pd
 
 from .config import hong_kong_today, load_settings
 from .features.price_volume import compute_features_for_security
-from .ingestion import audit_bars, backfill_bars, sync_universe, update_daily
+from .ingestion import audit_bars, backfill_bars, import_webbsite_registry, sync_universe, update_daily
 from .ingestion.common import normalize_source_name, provider_storage_name
 from .labels.mfe_mae import compute_labels_for_security
 from .providers.base import RateLimitError
@@ -83,6 +83,14 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument("--limit", type=int, default=100)
     scan.add_argument("--dry-run", action="store_true")
 
+    registry = sub.add_parser(
+        "import-webbsite-registry",
+        help="Import a user-supplied Webb-site stockListings CSV by stable issue/listing IDs",
+    )
+    registry.add_argument("--file", required=True, help="Joined stockListings/issue CSV path")
+    registry.add_argument("--source", default="webbsite_ccby")
+    registry.add_argument("--dry-run", action="store_true")
+
     sub.add_parser("status", help="Show local database coverage")
     return parser
 
@@ -99,6 +107,18 @@ def _run(args: argparse.Namespace) -> int:
     settings = load_settings(args.config)
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     settings.reports_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.command == "import-webbsite-registry":
+        summary = import_webbsite_registry(
+            settings, args.file, source=args.source, dry_run=args.dry_run
+        )
+        action = "Would import" if args.dry_run else "Imported"
+        print(
+            f"{action} {summary['rows']:,} Webb-site listing rows across "
+            f"{summary['issues']:,} issues; recycled stock codes="
+            f"{summary['recycled_codes']:,}."
+        )
+        return 0
 
     if args.command == "sync-universe":
         source = _selected_source(args, settings)
@@ -313,10 +333,23 @@ def _run(args: argparse.Namespace) -> int:
                 "FROM daily_bars GROUP BY source, adjustment_type ORDER BY source, adjustment_type"
             )
             universe = store.query_df("SELECT COUNT(*) AS securities FROM security_master")
+            registry = store.query_df("""
+                SELECT COUNT(*) AS listing_rows,
+                       COUNT(DISTINCT issue_id) AS issues,
+                       COUNT(DISTINCT stock_code) AS stock_codes
+                FROM historical_security_listing
+            """)
             states = store.query_df("SELECT status, COUNT(*) AS count FROM ingestion_state GROUP BY status")
             feature_count = store.query_df("SELECT COUNT(*) AS n FROM daily_features").iloc[0, 0]
             label_count = store.query_df("SELECT COUNT(*) AS n FROM forward_labels").iloc[0, 0]
         print(f"Universe securities: {int(universe.iloc[0, 0]) if not universe.empty else 0}")
+        if not registry.empty:
+            registry_row = registry.iloc[0]
+            print(
+                f"Historical registry: {int(registry_row['listing_rows']):,} listing rows; "
+                f"{int(registry_row['issues']):,} issues; "
+                f"{int(registry_row['stock_codes']):,} codes."
+            )
         print(counts.to_string(index=False) if not counts.empty else "No daily bars stored yet.")
         print(states.to_string(index=False) if not states.empty else "No ingestion states yet.")
         print(f"Feature rows: {feature_count:,}; label rows: {label_count:,}")
