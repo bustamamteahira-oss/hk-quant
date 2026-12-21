@@ -1,0 +1,61 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+import pandas as pd
+
+from ..config import Settings
+from ..storage.duckdb_store import DuckDBStore
+
+
+def audit_bars(settings: Settings, sample_size: int = 50, source: str = "akshare_eastmoney") -> dict:
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        summary = store.query_df("""
+            SELECT COUNT(*) AS rows, COUNT(DISTINCT stock_code) AS securities,
+                   COUNT(*) - COUNT(DISTINCT stock_code || '|' || CAST(trade_date AS VARCHAR)) AS duplicate_rows,
+                   SUM(CASE WHEN amount IS NOT NULL THEN 1 ELSE 0 END) AS amount_rows,
+                   SUM(CASE WHEN volume = 0 THEN 1 ELSE 0 END) AS zero_volume_rows,
+                   SUM(CASE WHEN low > high OR open < low OR open > high OR close < low OR close > high THEN 1 ELSE 0 END) AS invalid_ohlc_rows,
+                   SUM(CASE WHEN volume < 0 OR (amount IS NOT NULL AND amount < 0) THEN 1 ELSE 0 END) AS negative_activity_rows,
+                   MIN(trade_date) AS first_date, MAX(trade_date) AS last_date
+            FROM daily_bars WHERE source = ? AND adjustment_type = 'raw'
+        """, [source])
+        per_security = store.query_df("""
+            SELECT stock_code, COUNT(*) AS rows, MIN(trade_date) AS first_date,
+                   MAX(trade_date) AS last_date,
+                   SUM(CASE WHEN amount IS NOT NULL THEN 1 ELSE 0 END) AS amount_rows
+            FROM daily_bars WHERE source = ? AND adjustment_type = 'raw'
+            GROUP BY stock_code ORDER BY stock_code
+        """, [source])
+        if sample_size and len(per_security) > sample_size:
+            per_security = per_security.sample(sample_size, random_state=17).sort_values("stock_code")
+
+    settings.reports_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    per_security.to_csv(settings.reports_dir / f"bar_coverage_{stamp}.csv", index=False)
+    row = summary.iloc[0].to_dict()
+    total = int(row.get("rows") or 0)
+    row["amount_coverage"] = float(row.get("amount_rows") or 0) / total if total else 0.0
+    row["universe_mode"] = settings.universe_mode
+    (settings.reports_dir / "data_quality_latest.md").write_text(_format_report(row, per_security), encoding="utf-8")
+    return row
+
+
+def _format_report(summary: dict, per_security: pd.DataFrame) -> str:
+    lines = [
+        "# Daily bar data quality report", "",
+        f"- Universe mode: `{summary['universe_mode']}`",
+        f"- Securities: {int(summary.get('securities') or 0):,}",
+        f"- Rows: {int(summary.get('rows') or 0):,}",
+        f"- Date range: {summary.get('first_date')} to {summary.get('last_date')}",
+        f"- Amount coverage: {summary.get('amount_coverage', 0):.2%}",
+        f"- Duplicate rows: {int(summary.get('duplicate_rows') or 0):,}",
+        f"- Invalid OHLC rows: {int(summary.get('invalid_ohlc_rows') or 0):,}",
+        f"- Negative activity rows: {int(summary.get('negative_activity_rows') or 0):,}",
+        f"- Zero-volume rows: {int(summary.get('zero_volume_rows') or 0):,}", "",
+        "## Interpretation", "",
+        "This report covers ingested provider data. The default universe is a current listing snapshot backfilled historically and is survivor-biased, not a point-in-time universe.",
+        "Missing amount values remain NULL; amount is never synthesized from close × volume.", "",
+        f"Sampled securities in coverage CSV: {len(per_security)}.",
+    ]
+    return "\n".join(lines) + "\n"
