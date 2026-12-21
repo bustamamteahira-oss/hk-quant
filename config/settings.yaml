@@ -2,7 +2,7 @@ project:
   name: HK Microcap Rocket Hunter
   timezone: Asia/Hong_Kong
   universe_mode: current_survivors_backfill
-  default_source: sina
+  default_source: auto
 
 data:
   directory: ./data
