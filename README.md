@@ -26,6 +26,8 @@ python -m venv .venv
 source .venv/bin/activate  # Windows: .venv\\Scripts\\Activate.ps1
 python -m pip install --upgrade pip
 pip install -e ".[dev]"
+# 可选：启用 TickFlow 无 Key 历史日 K 备用源
+pip install -e ".[dev,tickflow]"
 \`\`\`
 
 ## 首次运行
@@ -116,7 +118,7 @@ pytest
 ## 当前限制
 
 1. Tencent、Sina、Eastmoney、TickFlow 都是公开服务或网站接口，没有交易所级 SLA；自动切源降低单点故障，但不保证全市场覆盖或零缺失。
-2. 当前默认股票池仍来自 HKEX 当前证券清单，回补模式有幸存者偏差。Renavon/Webb-site 的历史发行/退市清单是下一阶段候选底座，尚未导入。
+2. 当前默认股票池仍来自 HKEX 当前证券清单，回补模式有幸存者偏差。Renavon/Webb-site 的历史发行/退市登记表和 issueID 日线 CSV 已支持离线导入，但需先取得完整数据导出，且历史报价尚未与当前日线标签打通。
 3. 证券类型分类是简繁体名称规则提示；仅依赖代码段会误伤普通股，因此代码不会单独触发剔除。无法确认的证券仍需权威主数据核验。
 4. Tencent 未提供经验证的成交额时，amount 保留 NULL；不以 close × volume 合成。
 5. Webb-site 的 issueID 历史登记表和日线 CSV 均有离线导入命令，但完整数据库 dump 需联系运营方；其价格 CSV 没有开盘价，单独不能生成次日开盘 MFE/MAE 标签。线上 CSV 下载尚未在本环境验证。
