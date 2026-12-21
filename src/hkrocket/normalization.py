@@ -8,8 +8,8 @@ import pandas as pd
 
 COLUMN_ALIASES = {
     "trade_date": ["日期", "时间", "date", "trade_date", "datetime", "atdate"],
-    "stock_code": ["代码", "证券代码", "股票代码", "stock_code", "code", "symbol"],
-    "name": ["名称", "股票名称", "中文名称", "英文名称", "name", "security_name"],
+    "stock_code": ["代码", "证券代码", "股票代码", "stock_code", "stock code", "stockcode", "security code", "code", "symbol"],
+    "name": ["名称", "股票名称", "中文名称", "英文名称", "name", "security_name", "name of securities", "name of security", "security name"],
     "open": ["开盘", "开盘价", "open", "opening", "开"],
     "high": ["最高", "最高价", "high", "高"],
     "low": ["最低", "最低价", "low", "低"],
@@ -36,8 +36,14 @@ def normalize_stock_code(value: Any) -> str:
 
 
 def _find_column(columns: list[Any], target: str) -> Any | None:
-    aliases = {str(alias).strip().lower() for alias in COLUMN_ALIASES[target]}
-    return next((column for column in columns if str(column).strip().lower() in aliases), None)
+    def normalize(value: Any) -> str:
+        return str(value).strip().lower().replace(" ", "").replace("_", "")
+
+    aliases = {normalize(alias) for alias in COLUMN_ALIASES[target]}
+    return next(
+        (column for column in columns if normalize(column) in aliases),
+        None,
+    )
 
 
 def _find_optional_column(columns: list[Any], aliases: tuple[str, ...]) -> Any | None:
