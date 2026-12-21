@@ -135,6 +135,8 @@ class TencentHKProvider:
         frames: list[pd.DataFrame] = []
         segment_end = end_date
         for segment_index in range(200):
+            request_days = max((segment_end - start_date).days, 0)
+            requested_count = min(max(request_days * 5 // 7 + 10, 30), _MAX_BARS_PER_REQUEST)
             rows = self._request_rows(code, start_date, segment_end)
             if not rows:
                 break
@@ -174,7 +176,7 @@ class TencentHKProvider:
             oldest_date = raw["date"].min()
             # A short response means the API has no more rows to page through
             # (for example, the security IPO'd after the requested start date).
-            if oldest_date <= start_date or len(raw) < _MAX_BARS_PER_REQUEST:
+            if oldest_date <= start_date or len(raw) < requested_count:
                 break
 
             next_end = oldest_date - timedelta(days=1)
