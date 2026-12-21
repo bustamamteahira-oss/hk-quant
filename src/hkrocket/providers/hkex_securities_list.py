@@ -71,8 +71,9 @@ class HKEXSecuritiesListProvider:
 
             def find_column(*aliases: str):
                 for alias in aliases:
-                    if alias in normalized_columns:
-                        return normalized_columns[alias]
+                    normalized_alias = self._norm(alias)
+                    if normalized_alias in normalized_columns:
+                        return normalized_columns[normalized_alias]
                 return None
 
             optional_columns = {
