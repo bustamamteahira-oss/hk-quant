@@ -72,7 +72,7 @@ def normalize_universe(frame: pd.DataFrame) -> pd.DataFrame:
             columns, ("category", "securitycategory", "security type", "type")
         ),
         "board": _find_optional_column(
-            columns, ("board", "listing board", "market", "board name")
+            columns, ("board", "listing board", "market", "board name", "sub-category", "subcategory")
         ),
         "board_lot": _find_optional_column(
             columns, ("boardlot", "board lot", "boardlotsize", "board lot size")
@@ -135,9 +135,9 @@ def classify_instrument(
     if category:
         if any(token in category for token in ("WARRANT", "CBBC", "BULL/BEAR")):
             return "warrant_or_cbbc"
-        if "ETF" in category or "EXCHANGETRADEDFUND" in category:
+        if any(token in category for token in ("ETF", "EXCHANGETRADEDFUND", "EXCHANGETRADEDPRODUCT")):
             return "etf"
-        if "REIT" in category or "REAL ESTATE INVESTMENT TRUST" in category:
+        if "REIT" in category or "REALESTATEINVESTMENTTRUST" in category:
             return "reit"
         if any(token in category for token in ("BOND", "DEBT", "PREFERENCE", "DEBENTURE")):
             return "other"
