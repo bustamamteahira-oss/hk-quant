@@ -138,7 +138,7 @@ def test_normalize_webbsite_quotes_preserves_raw_adjusted_and_suspension_fields(
     assert result["adj_close"].tolist() == [0.55, 0.60]
     assert result["source_total_return"].iloc[0] == -0.08333
     assert pd.isna(result["adj_close_return_1d"].iloc[0])
-    assert abs(result["adj_close_return_1d"].iloc[1] - (0.60 / 0.55 - 1.0)) < 1e-9
+    assert pd.isna(result["adj_close_return_1d"].iloc[1])
     assert "open" not in result.columns
 
 
