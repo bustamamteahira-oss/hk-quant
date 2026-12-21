@@ -51,7 +51,8 @@ class AutoFallbackProvider:
     """
 
     name = "hk_auto"
-    order = ("tencent", "sina", "eastmoney", "tickflow")
+    # Prefer sources that include traded value; Tencent remains an OHLCV fallback.
+    order = ("sina", "eastmoney", "tencent", "tickflow")
 
     def __init__(self) -> None:
         self._instances = {}
@@ -78,6 +79,7 @@ class AutoFallbackProvider:
                 raise RateLimitError(f"All auto data providers are disabled for this run: {summary}")
             raise ProviderChainError(f"All auto data providers are disabled for this run: {summary}")
         failures: list[str] = []
+        first_usable_without_amount = None
         saw_rate_limit = False
         saw_nonempty_error = False
         for key in self.order:
@@ -96,8 +98,16 @@ class AutoFallbackProvider:
                 frame.attrs.update(attrs)
                 frame.attrs["provider_name"] = provider.name
                 self._consecutive_errors[key] = 0
+                has_amount = "amount" in frame.columns and pd.to_numeric(
+                    frame["amount"], errors="coerce"
+                ).notna().any()
+                if not has_amount:
+                    if first_usable_without_amount is None:
+                        first_usable_without_amount = frame
+                    failures.append(f"{key}: usable bars but no amount field")
+                    continue
                 LOG.info(
-                    "Auto data route selected %s for HKEX %s (%s rows)",
+                    "Auto data route selected %s for HKEX %s (%s rows; amount available)",
                     provider.name,
                     stock_code,
                     len(frame),
@@ -122,9 +132,13 @@ class AutoFallbackProvider:
                         message[:200],
                     )
                 else:
-                    self._consecutive_errors[key] = self._consecutive_errors.get(key, 0) + 1
-                    if self._consecutive_errors[key] >= 2:
-                        self._disabled[key] = f"two consecutive failures: {message[:200]}"
+                    transient = isinstance(exc, (TimeoutError, ConnectionError)) or any(
+                        token in message.lower() for token in ("timed out", "timeout", "connection", "http 5")
+                    )
+                    if transient:
+                        self._consecutive_errors[key] = self._consecutive_errors.get(key, 0) + 1
+                    if transient and self._consecutive_errors[key] >= 5:
+                        self._disabled[key] = f"five consecutive transient failures: {message[:200]}"
                         LOG.warning(
                             "Auto data route temporarily disabled %s after repeated failures",
                             key,
@@ -137,6 +151,12 @@ class AutoFallbackProvider:
                             message[:200],
                         )
 
+        if first_usable_without_amount is not None:
+            LOG.warning(
+                "No auto provider supplied amount for %s; returning first usable OHLCV frame with amount NULL",
+                stock_code,
+            )
+            return first_usable_without_amount
         if not saw_nonempty_error and failures:
             return pd.DataFrame()
         summary = " | ".join(failures)
