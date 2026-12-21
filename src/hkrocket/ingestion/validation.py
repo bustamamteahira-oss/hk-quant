@@ -51,7 +51,9 @@ def validate_candidate_codes(store: DuckDBStore, codes: list[str]) -> list[str]:
 
 
 def _board_group(value: object) -> str:
-    normalized = re.sub(r"[^A-Z]", "", str(value or "").upper())
+    if value is None or pd.isna(value):
+        return "Other / Unknown"
+    normalized = re.sub(r"[^A-Z]", "", str(value).upper())
     if "MAINBOARD" in normalized or normalized == "MAIN":
         return "Main Board"
     if normalized == "GEM" or "GROWTHENTERPRISEMARKET" in normalized:
