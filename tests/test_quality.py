@@ -65,7 +65,7 @@ def test_audit_uses_float_tolerance_and_writes_invalid_ohlc_details(tmp_path: Pa
     summary = audit_bars(settings, source="hk_auto")
 
     assert summary["invalid_ohlc_rows"] == 2
-    details = pd.read_csv(settings.reports_dir / "invalid_ohlc_latest.csv")
+    details = pd.read_csv(settings.reports_dir / "invalid_ohlc_latest.csv", dtype={"stock_code": str})
     assert details.stock_code.tolist() == ["00004", "00004"]
     assert details.trade_date.tolist() == ["2026-02-06", "2026-04-22"]
     report = (settings.reports_dir / "data_quality_latest.md").read_text()
