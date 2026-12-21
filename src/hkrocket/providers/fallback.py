@@ -6,7 +6,7 @@ import pandas as pd
 
 from .akshare_eastmoney import AkShareEastmoneyProvider
 from .akshare_sina import AkShareSinaProvider
-from .base import RateLimitError
+from .base import ProviderChainError, RateLimitError
 from .provider_369 import Provider369
 from .stooq_archive import StooqArchiveProvider
 from .tencent_hk import TencentHKProvider
@@ -74,9 +74,12 @@ class AutoFallbackProvider:
     def get_daily_bars(self, stock_code, start_date, end_date, adjustment=""):
         if len(self._disabled) >= len(self.order):
             summary = " | ".join(f"{key}: {value}" for key, value in self._disabled.items())
-            raise RateLimitError(f"All auto data providers are disabled for this run: {summary}")
+            if any("rate-limited" in reason for reason in self._disabled.values()):
+                raise RateLimitError(f"All auto data providers are disabled for this run: {summary}")
+            raise ProviderChainError(f"All auto data providers are disabled for this run: {summary}")
         failures: list[str] = []
         saw_rate_limit = False
+        saw_nonempty_error = False
         for key in self.order:
             if key in self._disabled:
                 continue
@@ -102,6 +105,13 @@ class AutoFallbackProvider:
                 return frame
             except Exception as exc:
                 message = str(exc)
+                optional_missing = key == "tickflow" and "SDK is not installed" in message
+                if optional_missing:
+                    self._disabled[key] = "optional dependency not installed"
+                    LOG.info("Auto data route skipping TickFlow: optional SDK is not installed")
+                    failures.append(f"{key}: optional SDK not installed")
+                    continue
+                saw_nonempty_error = True
                 failures.append(f"{key}: {type(exc).__name__}: {message[:200]}")
                 if isinstance(exc, RateLimitError) or _is_rate_limited(exc):
                     saw_rate_limit = True
@@ -127,7 +137,7 @@ class AutoFallbackProvider:
                             message[:200],
                         )
 
-        if failures and all("no_data" in failure for failure in failures):
+        if not saw_nonempty_error and failures:
             return pd.DataFrame()
         summary = " | ".join(failures)
         if (saw_rate_limit or any("rate-limited" in value for value in self._disabled.values())) and all(
@@ -136,7 +146,9 @@ class AutoFallbackProvider:
             raise RateLimitError(
                 f"All auto data providers are temporarily unavailable or rate-limited: {summary}"
             )
-        raise RuntimeError(f"No auto data provider returned usable bars for {stock_code}: {summary}")
+        raise ProviderChainError(
+            f"No auto data provider returned usable bars for {stock_code}: {summary}"
+        )
 
     def close(self) -> None:
         for provider in self._instances.values():
