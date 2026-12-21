@@ -7,15 +7,15 @@ import pandas as pd
 
 
 COLUMN_ALIASES = {
-    "trade_date": ["日期", "时间", "date", "trade_date", "datetime"],
+    "trade_date": ["日期", "时间", "date", "trade_date", "datetime", "atdate"],
     "stock_code": ["代码", "证券代码", "股票代码", "stock_code", "code", "symbol"],
     "name": ["名称", "股票名称", "name", "security_name"],
-    "open": ["开盘", "开盘价", "open", "开"],
+    "open": ["开盘", "开盘价", "open", "opening", "开"],
     "high": ["最高", "最高价", "high", "高"],
     "low": ["最低", "最低价", "low", "低"],
-    "close": ["收盘", "收盘价", "最新价", "close", "price", "收"],
+    "close": ["收盘", "收盘价", "最新价", "close", "closing", "price", "收"],
     "volume": ["成交量", "成交股数", "volume", "vol"],
-    "amount": ["成交额", "成交金额", "amount", "turnover_value", "成交额(港元)"],
+    "amount": ["成交额", "成交金额", "amount", "turnover_value", "turn", "成交额(港元)"],
     "turnover_rate": ["换手率", "turnover_rate", "turnover"],
 }
 
@@ -40,30 +40,99 @@ def _find_column(columns: list[Any], target: str) -> Any | None:
     return next((column for column in columns if str(column).strip().lower() in aliases), None)
 
 
+def _find_optional_column(columns: list[Any], aliases: tuple[str, ...]) -> Any | None:
+    normalized = {str(column).strip().lower().replace(" ", "").replace("_", ""): column for column in columns}
+    return next(
+        (
+            normalized[alias.replace(" ", "").replace("_", "")]
+            for alias in aliases
+            if alias.replace(" ", "").replace("_", "") in normalized
+        ),
+        None,
+    )
+
+
 def normalize_universe(frame: pd.DataFrame) -> pd.DataFrame:
     if frame is None or frame.empty:
         raise ValueError("provider returned an empty universe")
-    code_col = _find_column(list(frame.columns), "stock_code")
-    name_col = _find_column(list(frame.columns), "name")
+    columns = list(frame.columns)
+    code_col = _find_column(columns, "stock_code")
+    name_col = _find_column(columns, "name")
     if code_col is None:
-        raise ValueError(f"universe response has no recognizable code column: {list(frame.columns)}")
+        raise ValueError(f"universe response has no recognizable code column: {columns}")
+
+    optional = {
+        "security_category": _find_optional_column(
+            columns, ("category", "securitycategory", "security type", "type")
+        ),
+        "board": _find_optional_column(
+            columns, ("board", "listing board", "market", "board name")
+        ),
+        "board_lot": _find_optional_column(
+            columns, ("boardlot", "board lot", "boardlotsize", "board lot size")
+        ),
+        "isin": _find_optional_column(columns, ("isin", "isin code")),
+        "currency": _find_optional_column(
+            columns, ("currency", "trading currency", "issue currency")
+        ),
+    }
+
     output = pd.DataFrame()
     output["stock_code"] = frame[code_col].map(normalize_stock_code)
-    output["name"] = frame[name_col].astype(str).str.strip() if name_col is not None else ""
+    output["name"] = (
+        frame[name_col].fillna("").astype(str).str.strip()
+        if name_col is not None
+        else ""
+    )
+    for target, column in optional.items():
+        if column is None:
+            output[target] = pd.NA
+        else:
+            output[target] = frame[column].where(frame[column].notna(), None)
+            if target in {"board", "security_category", "isin", "currency"}:
+                output[target] = output[target].map(
+                    lambda value: None if value is None or pd.isna(value) else str(value).strip()
+                )
+            elif target == "board_lot":
+                values = output[target].map(
+                    lambda value: None
+                    if value is None or pd.isna(value)
+                    else str(value).replace(",", "").strip()
+                )
+                output[target] = pd.to_numeric(values, errors="coerce").astype("Int64")
+
     output = output.drop_duplicates(subset=["stock_code"], keep="last").reset_index(drop=True)
     output["instrument_type"] = [
-        classify_instrument(name, code) for name, code in zip(output["name"], output["stock_code"])
+        classify_instrument(name, code, category)
+        for name, code, category in zip(
+            output["name"], output["stock_code"], output["security_category"]
+        )
     ]
-    output["board"] = "unknown"
+    output["board"] = output["board"].fillna("unknown")
     return output
 
 
-def classify_instrument(name: str, stock_code: str | None = None) -> str:
+def classify_instrument(
+    name: str, stock_code: str | None = None, security_category: str | None = None
+) -> str:
     """Bilingual name classifier plus a conservative structured-product code review hint.
 
     HKEX numeric code ranges overlap regular equity listings, so the code heuristic
     marks a security for review but never silently drops it from historical ingestion.
     """
+    category = str(security_category or "").upper().replace(" ", "")
+    if category:
+        if any(token in category for token in ("WARRANT", "CBBC", "BULL/BEAR")):
+            return "warrant_or_cbbc"
+        if "ETF" in category or "EXCHANGETRADEDFUND" in category:
+            return "etf"
+        if "REIT" in category or "REAL ESTATE INVESTMENT TRUST" in category:
+            return "reit"
+        if any(token in category for token in ("BOND", "DEBT", "PREFERENCE", "DEBENTURE")):
+            return "other"
+        if any(token in category for token in ("EQUITY", "ORDINARYSHARE", "COMMONSHARE")):
+            return "ordinary_candidate"
+
     value = str(name).upper().replace(" ", "")
     derivative_tokens = (
         "牛熊", "牛熊證", "牛熊证", "認股證", "认股证", "權證", "权证",
