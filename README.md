@@ -67,6 +67,7 @@ hkrocket status
 | \`scan\` | 导出全市场最新数据日期的规则型候选 CSV（不是模型概率） |
 | \`status\` | 查看本地库状态 |
 | `import-webbsite-registry --file PATH` | 导入用户提供的 Webb-site stockListings CSV（先用 `--dry-run`） |
+| `import-webbsite-quotes --file PATH --issue-id ID` | 导入单只历史证券的 Webb-site 日线 CSV（不含开盘价） |
 
 所有数据命令接受 --source auto、tencent、sina、eastmoney、tickflow、stooq、369，也兼容 provider 全名。默认来源为 auto，按 Tencent → Sina → Eastmoney → TickFlow 顺序自动回退。TickFlow 是可选依赖；不安装时会自动跳过。Stooq 只读取本地归档，不访问网络。
 
@@ -118,7 +119,7 @@ pytest
 2. 当前默认股票池仍来自 HKEX 当前证券清单，回补模式有幸存者偏差。Renavon/Webb-site 的历史发行/退市清单是下一阶段候选底座，尚未导入。
 3. 证券类型分类是简繁体名称规则提示；仅依赖代码段会误伤普通股，因此代码不会单独触发剔除。无法确认的证券仍需权威主数据核验。
 4. Tencent 未提供经验证的成交额时，amount 保留 NULL；不以 close × volume 合成。
-5. Webb-site 的 issueID 历史登记表支持离线 CSV 导入，但完整数据库 dump 需联系运营方；已导入登记表尚未与日线及 MFE/MAE 标签打通。网页 CSV 价格接口仍未做本地下载验证。
+5. Webb-site 的 issueID 历史登记表和日线 CSV 均有离线导入命令，但完整数据库 dump 需联系运营方；其价格 CSV 没有开盘价，单独不能生成次日开盘 MFE/MAE 标签。线上 CSV 下载尚未在本环境验证。
 6. MFE/MAE 是路径机会指标，不是保证能按目标价成交的利润；未建模价差、滑点、停牌复牌的全部细节和订单冲击。
 7. \`update-daily\` 面向当前股票池，建议收盘后运行，不是实时行情服务。
 8. 事件研究是描述性样本内统计，不是 walk-forward 模型验证。
