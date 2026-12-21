@@ -188,6 +188,7 @@ def test_auto_fallback_switches_provider_and_records_actual_source(monkeypatch):
                     "low": [0.9],
                     "close": [1.1],
                     "volume": [1000],
+                    "amount": [1100],
                 }
             )
 
