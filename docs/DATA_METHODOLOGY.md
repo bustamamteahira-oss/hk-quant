@@ -41,6 +41,16 @@ Run `hkrocket import-webbsite-registry --file /path/to/stocklistings.csv --dry-r
 
 This table is an identity/history layer. It is not yet joined into `daily_bars`, feature generation or labels, which remain keyed on the current normalized HKEX stock code. A full point-in-time historical research panel therefore remains unfinished.
 
+### Webb-site daily quote CSV import
+
+For one known issue ID, a downloaded daily `pricesCSV.asp` export can be imported with:
+
+`hkrocket import-webbsite-quotes --file pricesd3601.csv --issue-id 3601 --dry-run`
+
+Remove `--dry-run` to persist rows to `historical_security_quote`. The importer stores raw and adjusted close/bid/ask/low/high, volume, turnover value, VWAP, suspension marker, settlement date and the source's `totalRet` field. It deliberately has no open-price column because the source export does not provide one. It also computes `adj_close_return_1d` from adjusted close in ascending chronological order. The source's own `totalRet` is retained separately as `source_total_return`; the reviewed route code iterates rows returned in descending date order while calculating this field, so it should not be trusted as a chronological daily return without independent validation.
+
+These issueID-keyed quotes are a separate historical layer, not part of current code-keyed `daily_bars`. They can support close/high/low/turnover research, but must not be fed to next-session-open MFE/MAE labels.
+
 ### Optional 369 API
 
 Provider369 reads HK369_API_KEY from the environment. Response parsing is defensive. Provider errors log only a bounded message rather than the complete response payload. The HTTP session is reused for batch downloads and closed after each batch. The adapter rejects a stock list when the API advertises a total larger than the returned list count. Missing amount stays NULL.
