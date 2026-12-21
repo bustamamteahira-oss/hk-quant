@@ -120,3 +120,65 @@ def test_legacy_ingestion_state_schema_migrates_to_raw_adjustment(tmp_path):
         assert store.get_ingestion_status("00001", "test", "qfq") is None
         columns = store.query_df("PRAGMA table_info('ingestion_state')")["name"].tolist()
         assert "adjustment_type" in columns
+
+
+def test_universe_persists_optional_hkex_listing_metadata(tmp_path):
+    snapshot = pd.DataFrame(
+        {
+            "stock_code": ["00005"],
+            "name": ["HSBC Holdings"],
+            "board": ["Main Board"],
+            "instrument_type": ["ordinary_candidate"],
+            "security_category": ["Equity"],
+            "board_lot": pd.Series([400], dtype="Int64"),
+            "isin": ["GB0005405286"],
+            "currency": ["HKD"],
+        }
+    )
+    with DuckDBStore(tmp_path / "research.duckdb", tmp_path / "raw") as store:
+        store.save_universe(
+            snapshot, pd.Timestamp("2024-01-02").date(), "hkex", "current_survivors_backfill"
+        )
+        row = store.query_df(
+            "SELECT security_category, board_lot, isin, currency FROM security_master "
+            "WHERE stock_code = '00005'"
+        ).iloc[0]
+        assert row.security_category == "Equity"
+        assert row.board_lot == 400
+        assert row.isin == "GB0005405286"
+        assert row.currency == "HKD"
+
+
+def test_bar_store_tracks_actual_provider_used_by_auto_route(tmp_path):
+    with DuckDBStore(tmp_path / "research.duckdb", tmp_path / "raw") as store:
+        store.save_bars(
+            _bar("2024-01-02"),
+            "hk_auto",
+            provider_used="tencent_finance",
+        )
+        result = store.query_df(
+            "SELECT source, provider_used FROM daily_bars WHERE stock_code = '00001'"
+        ).iloc[0]
+        assert result.source == "hk_auto"
+        assert result.provider_used == "tencent_finance"
+
+
+def test_legacy_daily_bars_schema_migrates_with_provider_provenance_column(tmp_path):
+    db_path = tmp_path / "legacy_bars.duckdb"
+    conn = duckdb.connect(str(db_path))
+    conn.execute(
+        """
+        CREATE TABLE daily_bars (
+            stock_code VARCHAR, trade_date DATE, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE,
+            volume BIGINT, amount DOUBLE, turnover_rate DOUBLE, adjustment_type VARCHAR,
+            source VARCHAR, pulled_at TIMESTAMP
+        )
+        """
+    )
+    conn.close()
+    with DuckDBStore(db_path, tmp_path / "raw") as store:
+        columns = store.query_df("PRAGMA table_info('daily_bars')")["name"].tolist()
+        assert "provider_used" in columns
+        assert store.save_bars(
+            _bar("2024-01-02"), "hk_auto", provider_used="akshare_sina"
+        ) == 1
