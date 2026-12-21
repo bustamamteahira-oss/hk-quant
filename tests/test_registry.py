@@ -33,7 +33,7 @@ def test_normalize_webbsite_registry_keeps_recycled_stock_codes_separate():
     assert result["stock_code"].tolist() == ["00001", "00001", "00388"]
     assert result["second_counter"].tolist() == [False, False, True]
     assert result["first_trade_date"].iloc[0] == pd.Timestamp("1994-01-03").date()
-    assert pd.isna(result["delist_date"].iloc[1]) is False or result["delist_date"].iloc[1] is pd.NaT
+    assert pd.isna(result["delist_date"].iloc[1])
 
 
 def test_store_historical_registry_uses_listing_id_not_stock_code(tmp_path):
