@@ -8,7 +8,7 @@ import pandas as pd
 
 from .config import hong_kong_today, load_settings
 from .features.price_volume import compute_features_for_security
-from .ingestion import audit_bars, backfill_bars, import_webbsite_registry, sync_universe, update_daily
+from .ingestion import audit_bars, backfill_bars, import_webbsite_quotes, import_webbsite_registry, sync_universe, update_daily
 from .ingestion.common import normalize_source_name, provider_storage_name
 from .labels.mfe_mae import compute_labels_for_security
 from .providers.base import RateLimitError
@@ -91,6 +91,15 @@ def build_parser() -> argparse.ArgumentParser:
     registry.add_argument("--source", default="webbsite_ccby")
     registry.add_argument("--dry-run", action="store_true")
 
+    quotes = sub.add_parser(
+        "import-webbsite-quotes",
+        help="Import a downloaded daily pricesCSV.asp file for one Webb-site issueID",
+    )
+    quotes.add_argument("--file", required=True, help="Downloaded daily CSV path")
+    quotes.add_argument("--issue-id", required=True, type=int)
+    quotes.add_argument("--source", default="webbsite_ccby")
+    quotes.add_argument("--dry-run", action="store_true")
+
     sub.add_parser("status", help="Show local database coverage")
     return parser
 
@@ -107,6 +116,22 @@ def _run(args: argparse.Namespace) -> int:
     settings = load_settings(args.config)
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     settings.reports_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.command == "import-webbsite-quotes":
+        summary = import_webbsite_quotes(
+            settings,
+            args.file,
+            issue_id=args.issue_id,
+            source=args.source,
+            dry_run=args.dry_run,
+        )
+        action = "Would import" if args.dry_run else "Imported"
+        print(
+            f"{action} {summary['rows']:,} Webb-site daily quote rows for issue "
+            f"{summary['issue_id']}; {summary['first_date']} to {summary['last_date']}; "
+            f"open-price rows={summary['open_rows']} (not provided by source)."
+        )
+        return 0
 
     if args.command == "import-webbsite-registry":
         summary = import_webbsite_registry(
@@ -339,6 +364,13 @@ def _run(args: argparse.Namespace) -> int:
                        COUNT(DISTINCT stock_code) AS stock_codes
                 FROM historical_security_listing
             """)
+            historical_quotes = store.query_df("""
+                SELECT COUNT(*) AS rows,
+                       COUNT(DISTINCT issue_id) AS issues,
+                       MIN(trade_date) AS first_date,
+                       MAX(trade_date) AS last_date
+                FROM historical_security_quote
+            """)
             states = store.query_df("SELECT status, COUNT(*) AS count FROM ingestion_state GROUP BY status")
             feature_count = store.query_df("SELECT COUNT(*) AS n FROM daily_features").iloc[0, 0]
             label_count = store.query_df("SELECT COUNT(*) AS n FROM forward_labels").iloc[0, 0]
@@ -349,6 +381,13 @@ def _run(args: argparse.Namespace) -> int:
                 f"Historical registry: {int(registry_row['listing_rows']):,} listing rows; "
                 f"{int(registry_row['issues']):,} issues; "
                 f"{int(registry_row['stock_codes']):,} codes."
+            )
+        if not historical_quotes.empty:
+            quotes_row = historical_quotes.iloc[0]
+            print(
+                f"Webb-site quotes: {int(quotes_row['rows']):,} rows; "
+                f"{int(quotes_row['issues']):,} issues; "
+                f"{quotes_row['first_date']} to {quotes_row['last_date']}."
             )
         print(counts.to_string(index=False) if not counts.empty else "No daily bars stored yet.")
         print(states.to_string(index=False) if not states.empty else "No ingestion states yet.")
