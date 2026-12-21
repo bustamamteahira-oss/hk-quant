@@ -24,6 +24,17 @@ def test_all_data_commands_accept_short_source_aliases():
         args = parser.parse_args([command, "--source", "akshare"])
         assert args.source == "akshare"
 
+def test_import_webbsite_quotes_cli_requires_issue_id():
+    parser = build_parser()
+    args = parser.parse_args(
+        ["import-webbsite-quotes", "--file", "pricesd.csv", "--issue-id", "3601", "--dry-run"]
+    )
+    assert args.command == "import-webbsite-quotes"
+    assert args.issue_id == 3601
+    assert args.source == "webbsite_ccby"
+    assert args.dry_run
+
+
 def test_import_webbsite_registry_cli_accepts_file_and_dry_run():
     parser = build_parser()
     args = parser.parse_args(
