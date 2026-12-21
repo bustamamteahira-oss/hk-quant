@@ -14,7 +14,7 @@ This is not an order execution system. Human review remains responsible for entr
 - Price/volume feature generation.
 - Forward MFE/MAE labels using next-observed-session open with a suspension-gap guard.
 - Simple volume/price event study and latest candidate export.
-- Optional 369 provider adapter; Webb-site issueID/delisted-history integration remains a separate pending workstream.
+- Optional 369 provider adapter; offline Webb-site stockListings CSV importer stored separately from daily_bars.
 
 Out of scope: automated trading, intraday order-book impact model, complete delisted security history, complete corporate actions, announcement NLP, full PIT fundamentals, and neural networks.
 
@@ -54,6 +54,10 @@ Codes 10000–89999 with no clearer name type are marked \`review_required\`, no
 ### security_master
 
 One row per observed stock code: name, board, instrument-type hint, first/last observed date, source, update time.
+
+### historical_security_listing
+
+Webb-site stockListings archive, imported by the original listing row ID and stable issueID. The same stock code may appear on multiple issues or listing intervals; stock_code is a descriptive attribute, never a primary key. This table is presently an offline identity/history layer and is not yet connected to daily_bars, daily_features or forward_labels.
 
 ### universe_snapshot
 
@@ -133,4 +137,4 @@ This is descriptive in-sample analysis, not model validation and not a strategy 
 - [x] Candidate scan uses the latest global feature date and excludes non-equity/review types.
 - [x] CI runs lint and tests.
 
-Remaining work: full historical delisted security/PIT universe; company actions; official trading calendar; historical financial/announcement data; realistic execution; walk-forward modeling.
+Remaining work: obtain and import the full Webb-site dump, join historical issue IDs to quote series, build issueID-keyed/delist-inclusive OHLCV, and construct the point-in-time research panel; company actions; official trading calendar; historical financial/announcement data; realistic execution; walk-forward modeling.
