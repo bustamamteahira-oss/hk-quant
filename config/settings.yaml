@@ -2,7 +2,7 @@ project:
   name: HK Microcap Rocket Hunter
   timezone: Asia/Hong_Kong
   universe_mode: current_survivors_backfill
-  default_source: akshare
+  default_source: sina
 
 data:
   directory: ./data
@@ -11,7 +11,7 @@ data:
   reports_directory: ./reports
 
 provider:
-  request_interval_seconds: 1.0
+  request_interval_seconds: 2.0
   max_retries: 3
   retry_backoff_seconds: 2.0
   default_start_date: "2000-01-01"
