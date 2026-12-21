@@ -171,3 +171,16 @@ def test_import_webbsite_quotes_dry_run_reports_date_range_and_zero_open_rows(tm
     assert summary["last_date"] == "2024-01-03"
     assert summary["open_rows"] == 0
     assert not (tmp_path / "research.duckdb").exists()
+
+
+
+def test_suspended_quote_does_not_distort_next_adjusted_close_return():
+    frame = pd.DataFrame({
+        "atDate": ["2024-01-02", "2024-01-03", "2024-01-04"],
+        "susp": ["0", "1", "0"],
+        "closing": ["1.0", "1.0", "1.2"],
+        "adjClose": ["1.0", "0", "1.2"],
+    })
+    result = normalize_webbsite_quotes(frame, issue_id=9001)
+    assert pd.isna(result.loc[1, "adj_close_return_1d"])
+    assert abs(result.loc[2, "adj_close_return_1d"] - 0.20) < 1e-9
