@@ -40,8 +40,14 @@ def audit_bars(
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     per_security.to_csv(settings.reports_dir / f"bar_coverage_{stamp}.csv", index=False)
     row = summary.iloc[0].to_dict()
-    total = int(row.get("rows") or 0)
-    row["amount_coverage"] = float(row.get("amount_rows") or 0) / total if total else 0.0
+    for key in (
+        "rows", "securities", "duplicate_rows", "amount_rows", "zero_volume_rows",
+        "invalid_ohlc_rows", "negative_activity_rows",
+    ):
+        if pd.isna(row.get(key)):
+            row[key] = 0
+    total = _safe_int(row.get("rows"))
+    row["amount_coverage"] = _safe_int(row.get("amount_rows")) / total if total else 0.0
     row["universe_mode"] = settings.universe_mode
     row["adjustment_type"] = adjustment_type
     (settings.reports_dir / "data_quality_latest.md").write_text(
