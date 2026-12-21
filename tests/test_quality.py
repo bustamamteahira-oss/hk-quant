@@ -71,3 +71,49 @@ def test_audit_uses_float_tolerance_and_writes_invalid_ohlc_details(tmp_path: Pa
     report = (settings.reports_dir / "data_quality_latest.md").read_text()
     assert "OHLC floating-point tolerance: 0.0001" in report
     assert "invalid_ohlc_latest.csv (2 rows)" in report
+
+
+
+def test_audit_can_be_scoped_to_validation_manifest(tmp_path: Path):
+    settings = type(
+        "SettingsStub",
+        (),
+        {
+            "db_path": tmp_path / "research.duckdb",
+            "raw_dir": tmp_path / "raw",
+            "reports_dir": tmp_path / "reports",
+            "adjustment": "raw",
+            "universe_mode": "current_survivors_backfill",
+        },
+    )()
+    bars = pd.DataFrame(
+        [
+            {
+                "stock_code": "00001", "trade_date": pd.Timestamp("2026-01-02").date(),
+                "open": 1.0, "high": 1.2, "low": 0.9, "close": 1.1,
+                "volume": 100, "amount": 110.0, "turnover_rate": None,
+            },
+            {
+                "stock_code": "00002", "trade_date": pd.Timestamp("2026-01-02").date(),
+                "open": 1.3, "high": 1.2, "low": 0.9, "close": 1.1,
+                "volume": 100, "amount": 110.0, "turnover_rate": None,
+            },
+        ]
+    )
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        store.save_bars(bars, "hk_auto", "raw", provider_used="test")
+
+    summary = audit_bars(
+        settings,
+        source="hk_auto",
+        stock_codes=["00001"],
+        report_tag="validation_batch_50",
+    )
+
+    assert summary["rows"] == 1
+    assert summary["securities"] == 1
+    assert summary["invalid_ohlc_rows"] == 0
+    report = (settings.reports_dir / "data_quality_validation_batch_50.md").read_text()
+    assert "1 manifest securities" in report
+    details = pd.read_csv(settings.reports_dir / "invalid_ohlc_validation_batch_50.csv")
+    assert details.empty
