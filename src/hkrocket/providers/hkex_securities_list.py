@@ -102,7 +102,14 @@ class HKEXSecuritiesListProvider:
                     continue
                 record = {"代码": code_value, "名称": clean(raw_name)}
                 for target, column in optional_columns.items():
-                    record[target] = clean(frame.iloc[row_index][column]) if column is not None else None
+                    value = clean(frame.iloc[row_index][column]) if column is not None else None
+                    if target == "board" and value:
+                        board_label = value.upper()
+                        if "MAIN BOARD" in board_label:
+                            value = "Main Board"
+                        elif "GEM" in board_label:
+                            value = "GEM"
+                    record[target] = value
                 rows.append(record)
             if rows:
                 return pd.DataFrame(rows).drop_duplicates("代码", keep="last")
