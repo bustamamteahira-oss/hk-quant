@@ -108,11 +108,11 @@ def _tencent_payload(symbol, rows):
     return {"code": 0, "data": {symbol: {"day": rows, "qfqday": [["ignored"]]}}}
 
 
-def _tencent_row(day):
-    return [str(day), "1.0", "1.1", "1.2", "0.9", "1000"]
+def _tencent_row(day, *, turnover="0.25", amount="1.23"):
+    return [str(day), "1.0", "1.1", "1.2", "0.9", "1000", {}, turnover, amount, "0.000", "0.000"]
 
 
-def test_tencent_provider_parses_raw_hk_ohlcv_without_synthesizing_amount():
+def test_tencent_provider_parses_raw_hk_ohlcv_amount_and_turnover():
     payload = _tencent_payload(
         "hk00700",
         [
@@ -130,10 +130,30 @@ def test_tencent_provider_parses_raw_hk_ohlcv_without_synthesizing_amount():
     assert normalized.low.tolist() == [0.9, 0.9]
     assert normalized.close.tolist() == [1.1, 1.1]
     assert normalized.volume.tolist() == [1000, 1000]
-    assert normalized.amount.isna().all()
+    assert normalized.amount.tolist() == [12300.0, 12300.0]
+    assert normalized.turnover_rate.tolist() == [0.25, 0.25]
     assert bars.attrs["provider_name"] == "tencent_finance"
     assert session.calls[0]["params"]["param"].startswith("hk00700,day,")
 
+
+
+
+def test_tencent_provider_keeps_missing_or_invalid_optional_fields_null():
+    payload = _tencent_payload(
+        "hk00700",
+        [
+            [ "2024-01-02", "1.0", "1.1", "1.2", "0.9", "1000" ],
+            [ "2024-01-03", "1.0", "1.1", "1.2", "0.9", "1000", {}, "bad", "bad" ],
+        ],
+    )
+    session = _FakeSession([_FakeResponse(payload)])
+    provider = TencentHKProvider(session=session, request_interval_seconds=0)
+
+    bars = provider.get_daily_bars("700", date(2024, 1, 2), date(2024, 1, 3))
+    normalized = normalize_bars(bars, "700")
+
+    assert normalized.amount.isna().all()
+    assert normalized.turnover_rate.isna().all()
 
 def test_tencent_provider_pages_history_over_2000_bars():
     first_dates = pd.bdate_range("2010-01-04", periods=2000)
