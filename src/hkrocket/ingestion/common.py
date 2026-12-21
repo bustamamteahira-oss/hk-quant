@@ -198,8 +198,11 @@ def fetch_and_store_one(
             lambda: provider.get_daily_bars(code, start_date, end_date, adjustment),
             settings.max_retries, settings.retry_backoff_seconds, f"get_daily_bars({code})",
         )
+        response_attrs = dict(getattr(raw, "attrs", {}))
         if not isinstance(raw, pd.DataFrame):
             raw = pd.DataFrame(raw)
+        raw.attrs.update(response_attrs)
+        provider_used = str(raw.attrs.get("provider_name", provider.name))
         if raw.empty:
             store.set_ingestion_state(
                 code, provider.name, "no_data", rows=0, adjustment_type=adjustment_type
