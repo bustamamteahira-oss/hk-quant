@@ -65,13 +65,38 @@ class HKEXSecuritiesListProvider:
             frame = pd.read_excel(
                 workbook, sheet_name=sheet_name, header=header_row, dtype=str
             )
+            normalized_columns = {
+                self._norm(column): column for column in frame.columns
+            }
+
+            def find_column(*aliases: str):
+                for alias in aliases:
+                    if alias in normalized_columns:
+                        return normalized_columns[alias]
+                return None
+
+            optional_columns = {
+                "category": find_column("category", "securitycategory", "type"),
+                "board": find_column("board", "listingboard", "market"),
+                "board_lot": find_column("boardlot", "boardlotsize", "boardlotshares"),
+                "isin": find_column("isin", "isin code"),
+                "currency": find_column("currency", "tradingcurrency", "issuecurrency"),
+            }
+
+            def clean(value):
+                return "" if pd.isna(value) else str(value).strip()
+
             rows = []
-            for raw_code, raw_name in zip(frame.iloc[:, code_index], frame.iloc[:, name_index]):
+            for row_index, (raw_code, raw_name) in enumerate(
+                zip(frame.iloc[:, code_index], frame.iloc[:, name_index])
+            ):
                 match = re.search(r"\d{1,5}", str(raw_code))
                 if not match:
                     continue
-                name = "" if pd.isna(raw_name) else str(raw_name).strip()
-                rows.append({"代码": match.group(0), "名称": name})
+                record = {"代码": match.group(0), "名称": clean(raw_name)}
+                for target, column in optional_columns.items():
+                    record[target] = clean(frame.iloc[row_index][column]) if column is not None else None
+                rows.append(record)
             if rows:
                 return pd.DataFrame(rows).drop_duplicates("代码", keep="last")
 
