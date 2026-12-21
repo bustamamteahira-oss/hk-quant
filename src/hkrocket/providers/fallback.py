@@ -1,0 +1,147 @@
+from __future__ import annotations
+
+import logging
+
+import pandas as pd
+
+from .akshare_eastmoney import AkShareEastmoneyProvider
+from .akshare_sina import AkShareSinaProvider
+from .base import RateLimitError
+from .provider_369 import Provider369
+from .stooq_archive import StooqArchiveProvider
+from .tencent_hk import TencentHKProvider
+from .tickflow_hk import TickFlowHKProvider
+
+LOG = logging.getLogger(__name__)
+
+_SOURCE_FACTORIES = {
+    "tencent": TencentHKProvider,
+    "sina": AkShareSinaProvider,
+    "eastmoney": AkShareEastmoneyProvider,
+    "tickflow": TickFlowHKProvider,
+    "stooq": StooqArchiveProvider,
+    "369": Provider369,
+}
+
+
+def _is_rate_limited(exc: Exception) -> bool:
+    message = f"{type(exc).__name__}: {exc}".lower()
+    return any(
+        marker in message
+        for marker in (
+            "429",
+            "403 forbidden",
+            "rate limit",
+            "too many requests",
+            "频率限制",
+            "访问频率",
+            "请求过多",
+            "被限流",
+            "被封",
+        )
+    )
+
+
+class AutoFallbackProvider:
+    """One logical raw-price dataset backed by ordered, independently circuit-broken sources.
+
+    Provider provenance is returned in DataFrame.attrs['provider_name'] and
+    persisted separately from the logical dataset name, so a source switch does
+    not mix records silently or fragment the research dataset.
+    """
+
+    name = "hk_auto"
+    order = ("tencent", "sina", "eastmoney", "tickflow")
+
+    def __init__(self) -> None:
+        self._instances = {}
+        self._disabled: dict[str, str] = {}
+        self._consecutive_errors: dict[str, int] = {}
+
+    def _get_provider(self, key: str):
+        if key in self._instances:
+            return self._instances[key]
+        provider = _SOURCE_FACTORIES[key]()
+        self._instances[key] = provider
+        return provider
+
+    def get_universe(self) -> pd.DataFrame:
+        raise RuntimeError(
+            "AutoFallbackProvider uses the separate official HKEX securities-list provider "
+            "for universe discovery."
+        )
+
+    def get_daily_bars(self, stock_code, start_date, end_date, adjustment=""):
+        failures: list[str] = []
+        saw_rate_limit = False
+        for key in self.order:
+            if key in self._disabled:
+                continue
+            try:
+                provider = self._get_provider(key)
+                frame = provider.get_daily_bars(
+                    stock_code, start_date, end_date, adjustment
+                )
+                if frame is None or frame.empty:
+                    failures.append(f"{key}: no_data")
+                    continue
+                frame = pd.DataFrame(frame).copy()
+                frame.attrs.update(getattr(frame, "attrs", {}))
+                frame.attrs["provider_name"] = provider.name
+                self._consecutive_errors[key] = 0
+                LOG.info(
+                    "Auto data route selected %s for HKEX %s (%s rows)",
+                    provider.name,
+                    stock_code,
+                    len(frame),
+                )
+                return frame
+            except Exception as exc:
+                message = str(exc)
+                failures.append(f"{key}: {type(exc).__name__}: {message[:200]}")
+                if isinstance(exc, RateLimitError) or _is_rate_limited(exc):
+                    saw_rate_limit = True
+                    self._disabled[key] = f"rate-limited: {message[:200]}"
+                    LOG.warning(
+                        "Auto data route disabled %s for this run after throttling: %s",
+                        key,
+                        message[:200],
+                    )
+                else:
+                    self._consecutive_errors[key] = self._consecutive_errors.get(key, 0) + 1
+                    if self._consecutive_errors[key] >= 2:
+                        self._disabled[key] = f"two consecutive failures: {message[:200]}"
+                        LOG.warning(
+                            "Auto data route temporarily disabled %s after repeated failures",
+                            key,
+                        )
+                    else:
+                        LOG.warning(
+                            "Auto data route %s failed once for %s; trying next source: %s",
+                            key,
+                            stock_code,
+                            message[:200],
+                        )
+
+        if failures and all("no_data" in failure for failure in failures):
+            return pd.DataFrame()
+        summary = " | ".join(failures)
+        if saw_rate_limit and all(key in self._disabled for key in self.order):
+            raise RateLimitError(
+                f"All auto data providers are temporarily unavailable or rate-limited: {summary}"
+            )
+        raise RuntimeError(f"No auto data provider returned usable bars for {stock_code}: {summary}")
+
+    def close(self) -> None:
+        for provider in self._instances.values():
+            close = getattr(provider, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    LOG.debug("Provider close failed for %s", getattr(provider, "name", "?"), exc_info=True)
+        self._instances.clear()
+
+    @property
+    def disabled_sources(self) -> dict[str, str]:
+        return dict(self._disabled)
