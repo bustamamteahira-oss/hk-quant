@@ -45,7 +45,7 @@ def audit_bars(
                    MIN(trade_date) AS first_date, MAX(trade_date) AS last_date
             FROM daily_bars WHERE {where_clause}
         """, params)
-        per_security = store.query_df("""
+        per_security = store.query_df(f"""
             SELECT stock_code, COUNT(*) AS rows, MIN(trade_date) AS first_date,
                    MAX(trade_date) AS last_date,
                    SUM(CASE WHEN amount IS NOT NULL THEN 1 ELSE 0 END) AS amount_rows
