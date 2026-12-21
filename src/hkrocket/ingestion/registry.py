@@ -121,7 +121,7 @@ _QUOTE_ALIASES = {
     "adj_high": ("adjhigh", "adj_high"),
     "adj_volume": ("adjvol", "adj_volume"),
     "adj_vwap": ("adjvwap", "adj_vwap"),
-    "total_return": ("totalret", "total_return"),
+    "source_total_return": ("totalret", "total_return"),
 }
 
 
@@ -187,7 +187,7 @@ def normalize_webbsite_quotes(frame: pd.DataFrame, issue_id: int) -> pd.DataFram
     numeric_fields = (
         "close", "bid", "ask", "low", "high", "volume", "turnover_value", "vwap",
         "adj_close", "adj_bid", "adj_ask", "adj_low", "adj_high", "adj_volume",
-        "adj_vwap", "total_return",
+        "adj_vwap", "source_total_return",
     )
     for target in numeric_fields:
         if target in mapping:
@@ -208,6 +208,16 @@ def normalize_webbsite_quotes(frame: pd.DataFrame, issue_id: int) -> pd.DataFram
         result.sort_values("trade_date")
         .drop_duplicates(["issue_id", "trade_date"], keep="last")
         .reset_index(drop=True)
+    )
+    previous_adj_close = result["adj_close"].shift(1)
+    valid_return = (
+        previous_adj_close.notna()
+        & (previous_adj_close > 0)
+        & result["adj_close"].notna()
+    )
+    result["adj_close_return_1d"] = None
+    result.loc[valid_return, "adj_close_return_1d"] = (
+        result.loc[valid_return, "adj_close"] / previous_adj_close.loc[valid_return] - 1.0
     )
     return result
 
