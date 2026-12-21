@@ -45,6 +45,12 @@ Relevant public pages and source:
 - https://webbsite.renavon.com/pages/FAQWWW.asp
 - https://github.com/renavondata/webbsite/blob/master/webbsite/routes/dbpub/statistics.py
 
+## Live price-page smoke check
+
+A current spot check used the Tencent issue linked from its issuer page (issueID 3601). The main daily-price page `/dbpub/prices.asp?i=3601` returned the page error “Data item not found” in the browser check, while the parallel-trading page `/dbpub/hpu.asp?i=3601` returned a small historical parallel-counter table. This shows that the public daily-price page is not currently a dependable ingestion path for this sample. It does not prove that the underlying `ccass.quotes` table is absent, nor does it validate the separate `pricesCSV.asp` route.
+
+The GitHub source route defines the daily CSV header and SQL fields, but a direct CSV response could not be retrieved from this environment. The new importer therefore accepts an already downloaded per-issue CSV; it does not scrape the site. Treat the import path as ready for user-supplied files, not as proof of a live unattended endpoint.
+
 ## Data-model rules
 
 - Preserve both logical source and actual source. Auto mode writes logical source hk_auto and records the actual provider in provider_used.
@@ -88,6 +94,7 @@ The repository does not currently publish market data to GitHub Releases or run 
 Implemented in the feature branch:
 - HKEX current-list reader with optional structured metadata capture;
 - offline Webb-site stockListings CSV importer keyed by original listing ID and stable issueID;
+- offline per-issue Webb-site daily quote CSV importer keyed by issueID, with raw source totalRet retained and adjusted-close returns recomputed chronologically;
 - Tencent, Sina, Eastmoney and optional TickFlow daily providers;
 - local Stooq archive reader;
 - auto fallback with per-provider circuit breaking;
@@ -96,7 +103,7 @@ Implemented in the feature branch:
 
 Not yet implemented/validated:
 - obtaining/importing the full Webb-site dump at scale and joining its issueID history to the OHLCV research panel;
-- live Webb-site CSV bulk quote import;
+- unattended/live Webb-site CSV bulk quote retrieval (one per-issue import command is implemented, but direct download is not yet verified);
 - complete point-in-time/delisted OHLCV dataset and issueID-keyed research labels;
 - full open-price and corporate-action reconciliation across providers;
 - live external smoke tests against Tencent/Sina/Eastmoney/TickFlow from the user's network;
