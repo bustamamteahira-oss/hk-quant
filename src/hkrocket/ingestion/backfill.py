@@ -7,6 +7,7 @@ from datetime import date, timedelta
 import pandas as pd
 
 from ..config import Settings, hong_kong_today
+from ..providers.base import RateLimitError
 from ..storage.duckdb_store import DuckDBStore
 from .common import (
     close_provider,
@@ -25,7 +26,7 @@ def _provider_name(source: str) -> str:
 
 
 def backfill_bars(
-    settings: Settings, source: str = "akshare", start_date: date = date(2000, 1, 1),
+    settings: Settings, source: str = "sina", start_date: date = date(2000, 1, 1),
     end_date: date | None = None, limit: int | None = None, include_unknown: bool = True,
     force: bool = False, retry_failed: bool = False,
 ) -> dict[str, int]:
@@ -40,7 +41,7 @@ def backfill_bars(
     if limit is not None:
         codes = codes[:limit]
 
-    counts = {"success": 0, "no_data": 0, "skipped": 0, "failed": 0, "rows": 0}
+    counts = {"success": 0, "no_data": 0, "skipped": 0, "failed": 0, "rate_limited": 0, "rows": 0}
     progress: list[dict] = []
     provider = make_provider(source)
     adjustment_type = settings.adjustment or "raw"
@@ -51,7 +52,7 @@ def backfill_bars(
                 if not force and status == "success":
                     counts["skipped"] += 1
                     continue
-                if not retry_failed and status == "failed":
+                if not retry_failed and status in {"failed", "rate_limited"}:
                     counts["skipped"] += 1
                     continue
                 try:
@@ -65,11 +66,21 @@ def backfill_bars(
                         "stock_code": code, "status": "success" if rows else "no_data",
                         "rows": rows, "error": "",
                     })
+                except RateLimitError as exc:
+                    LOG.error("Backfill paused after provider throttling on %s: %s", code, exc)
+                    counts["rate_limited"] += 1
+                    store.set_ingestion_state(
+                        code, provider.name, "rate_limited", last_error=str(exc),
+                        adjustment_type=adjustment_type,
+                    )
+                    progress.append({
+                        "stock_code": code, "status": "rate_limited", "rows": 0, "error": str(exc)
+                    })
+                    break
                 except Exception as exc:
                     LOG.exception("Backfill failed for %s", code)
                     counts["failed"] += 1
                     progress.append({"stock_code": code, "status": "failed", "rows": 0, "error": str(exc)})
-                    # Preserve any previous successful row/date metadata.
                     store.set_ingestion_state(
                         code, provider.name, "failed", last_error=str(exc),
                         adjustment_type=adjustment_type,
@@ -81,13 +92,21 @@ def backfill_bars(
                     )
                     LOG.info("Backfill %s/%s: %s", index, len(codes), counts)
                     progress.clear()
-                time.sleep(settings.request_interval_seconds)
+                if source != "stooq":
+                    time.sleep(settings.request_interval_seconds)
+
+            if progress:
+                settings.reports_dir.mkdir(parents=True, exist_ok=True)
+                pd.DataFrame(progress).to_csv(
+                    settings.reports_dir / "backfill_progress_paused.csv", index=False
+                )
+                LOG.info("Saved progress before pause: %s", counts)
     finally:
         close_provider(provider)
     return counts
 
 
-def update_daily(settings: Settings, source: str = "akshare", lookback_days: int = 10) -> dict[str, int]:
+def update_daily(settings: Settings, source: str = "sina", lookback_days: int = 10) -> dict[str, int]:
     source = normalize_source_name(source)
     sync_universe(settings, source)
     with DuckDBStore(settings.db_path, settings.raw_dir) as store:
@@ -95,7 +114,7 @@ def update_daily(settings: Settings, source: str = "akshare", lookback_days: int
     today = hong_kong_today()
     adjustment_type = settings.adjustment or "raw"
     start_floor = date.fromisoformat(settings.default_start_date)
-    counts = {"success": 0, "no_data": 0, "failed": 0, "rows": 0}
+    counts = {"success": 0, "no_data": 0, "failed": 0, "rate_limited": 0, "rows": 0}
     provider = make_provider(source)
     try:
         with DuckDBStore(settings.db_path, settings.raw_dir) as store:
@@ -109,6 +128,14 @@ def update_daily(settings: Settings, source: str = "akshare", lookback_days: int
                     )
                     counts["success" if rows else "no_data"] += 1
                     counts["rows"] += rows
+                except RateLimitError as exc:
+                    LOG.error("Daily update paused after provider throttling on %s: %s", code, exc)
+                    counts["rate_limited"] += 1
+                    store.set_ingestion_state(
+                        code, provider.name, "rate_limited", last_error=str(exc),
+                        adjustment_type=adjustment_type,
+                    )
+                    break
                 except Exception as exc:
                     LOG.exception("Daily update failed for %s", code)
                     counts["failed"] += 1
@@ -116,7 +143,8 @@ def update_daily(settings: Settings, source: str = "akshare", lookback_days: int
                         code, provider.name, "failed", last_error=str(exc),
                         adjustment_type=adjustment_type,
                     )
-                time.sleep(settings.request_interval_seconds)
+                if source != "stooq":
+                    time.sleep(settings.request_interval_seconds)
                 if index % 100 == 0:
                     LOG.info("Daily update %s/%s: %s", index, len(codes), counts)
     finally:
