@@ -7,7 +7,7 @@ from datetime import date, timedelta
 import pandas as pd
 
 from ..config import Settings, hong_kong_today
-from ..providers.base import RateLimitError
+from ..providers.base import ProviderChainError, RateLimitError
 from ..storage.duckdb_store import DuckDBStore
 from .common import (
     close_provider,
@@ -66,6 +66,22 @@ def backfill_bars(
                         "stock_code": code, "status": "success" if rows else "no_data",
                         "rows": rows, "error": "",
                     })
+                except ProviderChainError as exc:
+                    LOG.error(
+                        "Backfill paused because all configured data providers failed on %s: %s",
+                        code,
+                        exc,
+                    )
+                    counts["failed"] += 1
+                    store.set_ingestion_state(
+                        code, provider.name, "failed", last_error=str(exc),
+                        adjustment_type=adjustment_type,
+                    )
+                    progress.append({
+                        "stock_code": code, "status": "provider_chain_failed",
+                        "rows": 0, "error": str(exc),
+                    })
+                    break
                 except RateLimitError as exc:
                     LOG.error("Backfill paused after provider throttling on %s: %s", code, exc)
                     counts["rate_limited"] += 1
@@ -128,6 +144,18 @@ def update_daily(settings: Settings, source: str = "sina", lookback_days: int = 
                     )
                     counts["success" if rows else "no_data"] += 1
                     counts["rows"] += rows
+                except ProviderChainError as exc:
+                    LOG.error(
+                        "Daily update paused because all configured data providers failed on %s: %s",
+                        code,
+                        exc,
+                    )
+                    counts["failed"] += 1
+                    store.set_ingestion_state(
+                        code, provider.name, "failed", last_error=str(exc),
+                        adjustment_type=adjustment_type,
+                    )
+                    break
                 except RateLimitError as exc:
                     LOG.error("Daily update paused after provider throttling on %s: %s", code, exc)
                     counts["rate_limited"] += 1
