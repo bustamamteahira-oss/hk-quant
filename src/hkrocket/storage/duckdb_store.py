@@ -118,6 +118,33 @@ class DuckDBStore:
                 PRIMARY KEY (source, listing_id)
             )
         """)
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS historical_security_quote (
+                source VARCHAR NOT NULL,
+                issue_id BIGINT NOT NULL,
+                trade_date DATE NOT NULL,
+                settlement_date DATE,
+                suspended BOOLEAN,
+                close DOUBLE,
+                bid DOUBLE,
+                ask DOUBLE,
+                low DOUBLE,
+                high DOUBLE,
+                volume BIGINT,
+                turnover_value DOUBLE,
+                vwap DOUBLE,
+                adj_close DOUBLE,
+                adj_bid DOUBLE,
+                adj_ask DOUBLE,
+                adj_low DOUBLE,
+                adj_high DOUBLE,
+                adj_volume BIGINT,
+                adj_vwap DOUBLE,
+                total_return DOUBLE,
+                pulled_at TIMESTAMP NOT NULL,
+                PRIMARY KEY (source, issue_id, trade_date)
+            )
+        """)
         # Additive migrations keep existing local databases usable.
         self._ensure_column("security_master", "security_category", "VARCHAR")
         self._ensure_column("security_master", "board_lot", "BIGINT")
@@ -282,6 +309,66 @@ class DuckDBStore:
             raise
         finally:
             self.conn.unregister("_registry_df")
+        return len(data)
+
+    def save_historical_security_quotes(
+        self, frame: pd.DataFrame, source: str = "webbsite_ccby"
+    ) -> int:
+        """Atomically upsert issueID-keyed daily Webb-site quotes.
+
+        There is intentionally no open-price column: pricesCSV.asp does not
+        export one. Partial imports replace only matching issue/date keys.
+        """
+        if frame.empty:
+            return 0
+
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        fields = [
+            "issue_id", "trade_date", "settlement_date", "suspended", "close",
+            "bid", "ask", "low", "high", "volume", "turnover_value", "vwap",
+            "adj_close", "adj_bid", "adj_ask", "adj_low", "adj_high",
+            "adj_volume", "adj_vwap", "total_return",
+        ]
+        data = frame.copy()
+        for column in fields:
+            if column not in data.columns:
+                data[column] = None
+        data["source"] = source
+        data["pulled_at"] = now
+        data = data[["source", *fields, "pulled_at"]]
+        data = data.drop_duplicates(["source", "issue_id", "trade_date"], keep="last")
+        self.conn.register("_history_quotes_df", data)
+        self.conn.execute("BEGIN TRANSACTION")
+        try:
+            self.conn.execute("""
+                DELETE FROM historical_security_quote
+                WHERE EXISTS (
+                    SELECT 1 FROM _history_quotes_df q
+                    WHERE historical_security_quote.source = q.source
+                      AND historical_security_quote.issue_id = q.issue_id
+                      AND historical_security_quote.trade_date = q.trade_date
+                )
+            """)
+            self.conn.execute("""
+                INSERT INTO historical_security_quote (
+                    source, issue_id, trade_date, settlement_date, suspended, close,
+                    bid, ask, low, high, volume, turnover_value, vwap, adj_close,
+                    adj_bid, adj_ask, adj_low, adj_high, adj_volume, adj_vwap,
+                    total_return, pulled_at
+                )
+                SELECT
+                    source, issue_id, trade_date, settlement_date, suspended, close,
+                    bid, ask, low, high, volume, turnover_value, vwap, adj_close,
+                    adj_bid, adj_ask, adj_low, adj_high, adj_volume, adj_vwap,
+                    total_return, pulled_at
+                FROM _history_quotes_df
+            """)
+            self.conn.execute("COMMIT")
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise
+        finally:
+            self.conn.unregister("_history_quotes_df")
         return len(data)
 
     def get_universe(self, include_unknown: bool = True) -> list[str]:
