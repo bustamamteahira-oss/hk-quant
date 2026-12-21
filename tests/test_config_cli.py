@@ -8,6 +8,9 @@ def test_source_aliases_map_to_storage_names():
     assert _provider_name("akshare") == "akshare_eastmoney"
     assert _provider_name("akshare_eastmoney") == "akshare_eastmoney"
     assert _provider_name("sina") == "akshare_sina"
+    assert _provider_name("auto") == "hk_auto"
+    assert _provider_name("tencent") == "tencent_finance"
+    assert _provider_name("tickflow") == "tickflow_free"
     assert _provider_name("stooq") == "stooq_archive"
     assert _provider_name("369") == "provider_369"
     assert _provider_name("provider_369") == "provider_369"
@@ -16,7 +19,7 @@ def test_source_aliases_map_to_storage_names():
 def test_all_data_commands_accept_short_source_aliases():
     parser = build_parser()
     for command in ("sync-universe", "backfill-bars", "update-daily", "audit-bars", "build-features", "build-labels"):
-        args = parser.parse_args([command, "--source", "akshare"])
+        args = parser.parse_args([command, "--source", "auto"])\n        assert args.source == "auto"\n        args = parser.parse_args([command, "--source", "akshare"])
         assert args.source == "akshare"
 
 
