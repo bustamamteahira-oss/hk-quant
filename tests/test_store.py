@@ -59,7 +59,7 @@ def test_universe_snapshot_is_idempotent_for_same_date_and_source(tmp_path):
             [snapshot_date, "test"],
         )
         assert len(result) == 1
-        assert result.iloc[0].name == "New Name"
+        assert result.iloc[0]["name"] == "New Name"
 
 
 def test_failure_status_preserves_previous_successful_coverage(tmp_path):
@@ -74,8 +74,8 @@ def test_failure_status_preserves_previous_successful_coverage(tmp_path):
         ).iloc[0]
         assert row.status == "failed"
         assert row.rows == 123
-        assert row.first_date == start
-        assert row.last_date == end
+        assert row.first_date.date() == start
+        assert row.last_date.date() == end
         assert row.last_error == "temporary error"
 
 
@@ -145,7 +145,7 @@ def test_universe_persists_optional_hkex_listing_metadata(tmp_path):
         ).iloc[0]
         assert row.security_category == "Equity"
         assert row.board_lot == 400
-        assert row.isin == "GB0005405286"
+        assert row["isin"] == "GB0005405286"
         assert row.currency == "HKD"
 
 
