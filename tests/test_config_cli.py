@@ -24,6 +24,17 @@ def test_all_data_commands_accept_short_source_aliases():
         args = parser.parse_args([command, "--source", "akshare"])
         assert args.source == "akshare"
 
+def test_import_webbsite_registry_cli_accepts_file_and_dry_run():
+    parser = build_parser()
+    args = parser.parse_args(
+        ["import-webbsite-registry", "--file", "registry.csv", "--dry-run"]
+    )
+    assert args.command == "import-webbsite-registry"
+    assert args.file == "registry.csv"
+    assert args.source == "webbsite_ccby"
+    assert args.dry_run
+
+
 def test_config_reads_features_adjustment_and_default_source(tmp_path):
     config_path = tmp_path / "settings.yaml"
     config_path.write_text(yaml.safe_dump({
