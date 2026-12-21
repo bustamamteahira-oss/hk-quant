@@ -101,7 +101,7 @@ def backfill_bars(
                         code, provider.name, "failed", last_error=str(exc),
                         adjustment_type=adjustment_type,
                     )
-                if index % 100 == 0 or index == len(codes):
+                if (index % 100 == 0 or index == len(codes)) and progress:
                     settings.reports_dir.mkdir(parents=True, exist_ok=True)
                     pd.DataFrame(progress).to_csv(
                         settings.reports_dir / f"backfill_progress_{index:06d}.csv", index=False
