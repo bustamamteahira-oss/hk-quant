@@ -56,6 +56,14 @@ Relevant public pages and source:
 - Do not deduplicate historical rows on stock_code alone. The historical model must use Webb-site issueID (or another stable listing/security identifier) because HKEX codes are recycled.
 - Do not use the current HKEX list as a filter on historical/delisted archives.
 
+## Offline historical registry import
+
+The repository now accepts a user-supplied stockListings CSV without scraping the live site. At minimum, include the original listing row `id`, `issueID` and `stockExID`; including code, trading dates, delisting date/reason, ISIN/SEDOL, issuer and security type makes the registry more useful.
+
+`hkrocket import-webbsite-registry --file stocklistings.csv --dry-run` validates the file and reports listing rows, unique issue IDs and recycled stock codes. Running without `--dry-run` writes rows into `historical_security_listing`, keyed by `(source, listing_id)`. It does not overwrite other listing IDs absent from a partial import. A code repeated for two different issue IDs is intentionally stored twice.
+
+This is a separate historical identity table; current daily bars, features and labels remain code-keyed. Full point-in-time research requires the quote panel to be joined by issueID and interval, not merely importing the listing registry.
+
 ## Validation before large-scale backfill
 
 First run small, same-symbol comparisons across Tencent, Sina, Eastmoney and TickFlow:
@@ -79,6 +87,7 @@ The repository does not currently publish market data to GitHub Releases or run 
 
 Implemented in the feature branch:
 - HKEX current-list reader with optional structured metadata capture;
+- offline Webb-site stockListings CSV importer keyed by original listing ID and stable issueID;
 - Tencent, Sina, Eastmoney and optional TickFlow daily providers;
 - local Stooq archive reader;
 - auto fallback with per-provider circuit breaking;
@@ -86,9 +95,9 @@ Implemented in the feature branch:
 - tests for parsing, paging, fallback, rate-limit handling and storage provenance.
 
 Not yet implemented/validated:
-- complete Webb-site issueID registry import;
+- obtaining/importing the full Webb-site dump at scale and joining its issueID history to the OHLCV research panel;
 - live Webb-site CSV bulk quote import;
-- complete point-in-time/delisted OHLCV dataset;
+- complete point-in-time/delisted OHLCV dataset and issueID-keyed research labels;
 - full open-price and corporate-action reconciliation across providers;
 - live external smoke tests against Tencent/Sina/Eastmoney/TickFlow from the user's network;
 - unattended GitHub Actions schedule and data archive release.
