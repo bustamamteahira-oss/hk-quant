@@ -6,6 +6,10 @@ from typing import Protocol
 import pandas as pd
 
 
+class RateLimitError(RuntimeError):
+    """Raised when a market-data source indicates throttling or anti-bot blocking."""
+
+
 class MarketDataProvider(Protocol):
     name: str
 
