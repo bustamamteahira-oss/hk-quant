@@ -11,9 +11,6 @@ from ..normalization import normalize_stock_code
 from ..storage.duckdb_store import DuckDBStore
 
 
-ELIGIBLE_INSTRUMENT_TYPES = ("ordinary", "ordinary_candidate")
-
-
 def read_codes_file(path: str | Path) -> list[str]:
     """Read a stock-code manifest CSV while preserving HKEX leading zeroes."""
     manifest_path = Path(path)
