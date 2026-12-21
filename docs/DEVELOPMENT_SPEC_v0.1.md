@@ -8,27 +8,27 @@ This is not an order execution system. Human review remains responsible for entr
 
 ## Scope
 
-- Current universe snapshot and historical daily bars from the free AKShare/Eastmoney wrapper.
+- HKEX current securities snapshot plus replaceable daily providers (Tencent, Sina, Eastmoney, TickFlow) and local Stooq archive.
 - Raw Parquet archive and DuckDB normalized store.
 - Data-quality reporting and resumable backfill.
 - Price/volume feature generation.
 - Forward MFE/MAE labels using next-observed-session open with a suspension-gap guard.
 - Simple volume/price event study and latest candidate export.
-- Optional 369 provider adapter, explicitly requiring a user-supplied API key.
+- Optional 369 provider adapter; Webb-site issueID/delisted-history integration remains a separate pending workstream.
 
 Out of scope: automated trading, intraday order-book impact model, complete delisted security history, complete corporate actions, announcement NLP, full PIT fundamentals, and neural networks.
 
-## Free data source constraints
+## Selected free-data source architecture
 
-### AKShare / Eastmoney
+### Multi-provider daily data
 
-Use \`stock_hk_spot_em()\` to capture today's securities and \`stock_hk_hist(symbol, period="daily", start_date, end_date, adjust="")\` for a security's daily bars. Store the provider-native response before transforming it.
+Use the HKEX List of Securities workbook for the current master. Daily bars default to Tencent raw HK K-line, then Sina, Eastmoney and TickFlow fallbacks. Preserve provider-native responses before transformation and stop calling any provider immediately after a throttle response.
 
-This is a community-maintained wrapper around public market data, not a guaranteed exchange feed. It has no SLA and may be rate-limited or change schema. The pipeline uses a conservative request interval and finite retries.
+Tencent is the first provider in the default auto route. One response is capped at 2,000 bars; the adapter pages backwards to retrieve longer periods. Provider-specific raw files and actual provider provenance must be retained. Amount remains NULL unless provided and validated; never synthesize it as close times volume.
+
+TickFlow is optional and installed through the tickflow extra. Stooq is a manually downloaded local archive and must not be filtered by the current security list.
 
 ### Optional 369
-
-Use only when the user supplies \`HK369_API_KEY\`. The adapter inspects response envelopes, reuses one HTTP session during batch downloads, and logs bounded provider error messages. If the API advertises a total security count larger than the returned list count, stop and mark the returned universe incomplete.
 
 ## Repository design
 
