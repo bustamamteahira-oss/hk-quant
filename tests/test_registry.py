@@ -120,7 +120,7 @@ def _webbsite_quotes_frame():
             "adjHigh": ["0.62500", "0.57500"],
             "adjVol": ["20,000", "0"],
             "adjVWAP": ["0.60000", "0"],
-            "totalRet": ["0.09091", ""],
+            "totalRet": ["", "-0.08333"],
         }
     )
 
@@ -136,7 +136,9 @@ def test_normalize_webbsite_quotes_preserves_raw_adjusted_and_suspension_fields(
     assert result["volume"].tolist() == [0, 10000]
     assert result["turnover_value"].tolist() == [0, 12000]
     assert result["adj_close"].tolist() == [0.55, 0.60]
-    assert result["total_return"].iloc[1] == 0.09091
+    assert result["source_total_return"].iloc[0] == -0.08333
+    assert pd.isna(result["adj_close_return_1d"].iloc[0])
+    assert abs(result["adj_close_return_1d"].iloc[1] - (0.60 / 0.55 - 1.0)) < 1e-9
     assert "open" not in result.columns
 
 
