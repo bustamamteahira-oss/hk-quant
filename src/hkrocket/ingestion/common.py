@@ -1,0 +1,240 @@
+from __future__ import annotations
+
+import logging
+import random
+import time
+from datetime import datetime, timezone
+from typing import Callable, TypeVar
+
+import pandas as pd
+
+from ..config import Settings, hong_kong_today
+from ..normalization import normalize_bars, normalize_stock_code, normalize_universe
+from ..providers.akshare_eastmoney import AkShareEastmoneyProvider
+from ..providers.fallback import AutoFallbackProvider
+from ..providers.akshare_sina import AkShareSinaProvider
+from ..providers.base import ProviderChainError, RateLimitError
+from ..providers.hkex_securities_list import HKEXSecuritiesListProvider
+from ..providers.provider_369 import Provider369
+from ..providers.stooq_archive import StooqArchiveProvider
+from ..providers.tencent_hk import TencentHKProvider
+from ..providers.tickflow_hk import TickFlowHKProvider
+from ..storage.duckdb_store import DuckDBStore
+
+T = TypeVar("T")
+LOG = logging.getLogger(__name__)
+
+
+RATE_LIMIT_MARKERS = (
+    "rate limit", "ratelimit", "too many requests", "429", "403 forbidden",
+    "频率限制", "访问频率", "请求过多", "临时限流", "被限流", "被封",
+)
+
+
+def normalize_source_name(name: str) -> str:
+    value = str(name).strip().lower()
+    if value in {"auto", "hk_auto"}:
+        return "auto"
+    if value in {"tencent", "tencent_finance"}:
+        return "tencent"
+    if value in {"tickflow", "tickflow_free"}:
+        return "tickflow"
+    if value in {"sina", "akshare_sina"}:
+        return "sina"
+    if value in {"akshare", "akshare_eastmoney", "eastmoney"}:
+        return "eastmoney"
+    if value in {"369", "provider_369"}:
+        return "369"
+    if value in {"stooq", "stooq_archive"}:
+        return "stooq"
+    raise ValueError(f"Unknown data source: {name}")
+
+
+def provider_storage_name(name: str) -> str:
+    return {
+        "auto": "hk_auto",
+        "tencent": "tencent_finance",
+        "sina": "akshare_sina",
+        "eastmoney": "akshare_eastmoney",
+        "tickflow": "tickflow_free",
+        "369": "provider_369",
+        "stooq": "stooq_archive",
+    }[normalize_source_name(name)]
+
+
+def make_provider(name: str):
+    canonical = normalize_source_name(name)
+    if canonical == "auto":
+        return AutoFallbackProvider()
+    if canonical == "tencent":
+        return TencentHKProvider()
+    if canonical == "tickflow":
+        return TickFlowHKProvider()
+    if canonical == "sina":
+        return AkShareSinaProvider()
+    if canonical == "eastmoney":
+        return AkShareEastmoneyProvider()
+    if canonical == "stooq":
+        return StooqArchiveProvider()
+    return Provider369()
+
+
+def make_universe_provider(name: str):
+    canonical = normalize_source_name(name)
+    if canonical == "stooq":
+        # The local Stooq archive can be used to reconstruct a file-based universe.
+        return StooqArchiveProvider()
+    # For every live source, the official workbook is the authoritative current list.
+    return HKEXSecuritiesListProvider()
+
+
+def close_provider(provider) -> None:
+    close = getattr(provider, "close", None)
+    if callable(close):
+        close()
+
+
+def _is_rate_limited(exc: Exception) -> bool:
+    message = f"{type(exc).__name__}: {exc}".lower()
+    return any(marker in message for marker in RATE_LIMIT_MARKERS)
+
+
+def call_with_retries(
+    function: Callable[[], T], max_retries: int, backoff_seconds: float, label: str
+) -> T:
+    last_error: Exception | None = None
+    for attempt in range(max_retries + 1):
+        try:
+            return function()
+        except Exception as exc:
+            if isinstance(exc, (RateLimitError, ProviderChainError)):
+                raise
+            if _is_rate_limited(exc):
+                LOG.error("%s hit a provider rate limit; stopping retries immediately: %s", label, exc)
+                raise RateLimitError(
+                    f"{label} was rate-limited. No further requests were sent to this provider; "
+                    "wait for the provider cooldown before retrying."
+                ) from exc
+            last_error = exc
+            if attempt >= max_retries:
+                break
+            delay = backoff_seconds * (2 ** attempt) + random.uniform(0, 0.3)
+            LOG.warning(
+                "%s failed (%s); retry %s/%s in %.1fs",
+                label, exc, attempt + 1, max_retries, delay,
+            )
+            time.sleep(delay)
+    raise RuntimeError(f"{label} failed after {max_retries + 1} attempts: {last_error}") from last_error
+
+
+def sync_universe(settings: Settings, source: str = "auto") -> pd.DataFrame:
+    source = normalize_source_name(source)
+    provider = make_universe_provider(source)
+    try:
+        try:
+            raw = call_with_retries(
+                provider.get_universe, settings.max_retries, settings.retry_backoff_seconds,
+                f"get_universe({provider.name})",
+            )
+        except RateLimitError as exc:
+            LOG.warning(
+                "Official HKEX securities workbook was throttled; switching to Sina's independent current list: %s",
+                exc,
+            )
+            close_provider(provider)
+            provider = AkShareSinaProvider()
+            raw = call_with_retries(
+                provider.get_universe, settings.max_retries, settings.retry_backoff_seconds,
+                f"get_universe({provider.name})",
+            )
+        except Exception as exc:
+            if source == "stooq":
+                raise
+            LOG.warning(
+                "Official HKEX securities workbook unavailable; falling back to Sina's current list: %s",
+                exc,
+            )
+            close_provider(provider)
+            provider = AkShareSinaProvider()
+            raw = call_with_retries(
+                provider.get_universe, settings.max_retries, settings.retry_backoff_seconds,
+                f"get_universe({provider.name})",
+            )
+
+        pulled_at = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+            store.save_raw_frame(raw, f"{provider.name}/universe/universe_{pulled_at}.parquet")
+            universe = normalize_universe(raw)
+            store.save_universe(
+                universe, hong_kong_today(), provider.name, settings.universe_mode
+            )
+        LOG.info(
+            "Universe synced from %s: %s securities; classifications=%s",
+            provider.name, len(universe), universe.instrument_type.value_counts().to_dict(),
+        )
+        return universe
+    finally:
+        close_provider(provider)
+
+
+def fetch_and_store_one(
+    settings: Settings,
+    source: str,
+    stock_code: str,
+    start_date,
+    end_date,
+    adjustment: str = "",
+    provider=None,
+    store: DuckDBStore | None = None,
+) -> int:
+    """Fetch one security. Callers may inject shared provider/store for batch efficiency."""
+    owns_provider = provider is None
+    provider = provider or make_provider(source)
+    code = normalize_stock_code(stock_code)
+    owns_store = store is None
+    if owns_store:
+        store = DuckDBStore(settings.db_path, settings.raw_dir)
+    adjustment_type = adjustment or "raw"
+    try:
+        raw = call_with_retries(
+            lambda: provider.get_daily_bars(code, start_date, end_date, adjustment),
+            settings.max_retries, settings.retry_backoff_seconds, f"get_daily_bars({code})",
+        )
+        response_attrs = dict(getattr(raw, "attrs", {}))
+        if not isinstance(raw, pd.DataFrame):
+            raw = pd.DataFrame(raw)
+        raw.attrs.update(response_attrs)
+        provider_used = str(raw.attrs.get("provider_name", provider.name))
+        if raw.empty:
+            store.set_ingestion_state(
+                code, provider.name, "no_data", rows=0, adjustment_type=adjustment_type
+            )
+            return 0
+
+        pulled_at = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        store.save_raw_frame(
+            raw,
+            f"{provider_used}/bars/{code}_{pulled_at}.parquet",
+        )
+        bars = normalize_bars(raw, code)
+        if bars.empty:
+            store.set_ingestion_state(
+                code, provider.name, "no_data", rows=0, adjustment_type=adjustment_type
+            )
+            return 0
+        inserted = store.save_bars(
+            bars, provider.name, adjustment_type, provider_used=provider_used
+        )
+        store.set_ingestion_state(
+            code, provider.name, "success", rows=inserted,
+            first_date=bars.trade_date.min(),
+            last_date=bars.trade_date.max(),
+            last_error=None,
+            adjustment_type=adjustment_type,
+        )
+        return inserted
+    finally:
+        if owns_store:
+            store.close()
+        if owns_provider:
+            close_provider(provider)

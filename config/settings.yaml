@@ -1,0 +1,23 @@
+project:
+  name: HK Microcap Rocket Hunter
+  timezone: Asia/Hong_Kong
+  universe_mode: current_survivors_backfill
+  default_source: auto
+
+data:
+  directory: ./data
+  database: ./data/research.duckdb
+  raw_directory: ./data/raw
+  reports_directory: ./reports
+
+provider:
+  request_interval_seconds: 2.0
+  max_retries: 3
+  retry_backoff_seconds: 2.0
+  default_start_date: "2000-01-01"
+  adjustment: ""
+
+features:
+  rolling_windows: [20, 60]
+  horizons: [10, 20, 30]
+  event_cooldown_sessions: 10

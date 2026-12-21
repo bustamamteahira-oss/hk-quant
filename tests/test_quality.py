@@ -1,0 +1,73 @@
+from pathlib import Path
+
+import pandas as pd
+
+from hkrocket.ingestion.quality import audit_bars
+from hkrocket.storage.duckdb_store import DuckDBStore
+
+
+def test_audit_bars_handles_empty_database(tmp_path: Path):
+    settings = type(
+        "SettingsStub",
+        (),
+        {
+            "db_path": tmp_path / "research.duckdb",
+            "raw_dir": tmp_path / "raw",
+            "reports_dir": tmp_path / "reports",
+            "adjustment": "raw",
+            "universe_mode": "current_survivors_backfill",
+        },
+    )()
+    summary = audit_bars(settings, source="hk_auto")
+    assert summary["rows"] == 0
+    assert summary["securities"] == 0
+    assert summary["invalid_ohlc_rows"] == 0
+    report = (settings.reports_dir / "data_quality_latest.md").read_text()
+    assert "Rows: 0" in report
+    assert "Invalid OHLC rows: 0" in report
+
+
+
+def test_audit_uses_float_tolerance_and_writes_invalid_ohlc_details(tmp_path: Path):
+    settings = type(
+        "SettingsStub",
+        (),
+        {
+            "db_path": tmp_path / "research.duckdb",
+            "raw_dir": tmp_path / "raw",
+            "reports_dir": tmp_path / "reports",
+            "adjustment": "raw",
+            "universe_mode": "current_survivors_backfill",
+        },
+    )()
+    bars = pd.DataFrame(
+        [
+            {
+                "stock_code": "00004", "trade_date": pd.Timestamp("2026-02-06").date(),
+                "open": 26.58, "high": 26.48, "low": 25.98, "close": 26.20,
+                "volume": 1_332_274, "amount": 34_853_176.0, "turnover_rate": None,
+            },
+            {
+                "stock_code": "00004", "trade_date": pd.Timestamp("2026-04-22").date(),
+                "open": 22.60, "high": 23.62, "low": 22.68, "close": 23.62,
+                "volume": 1_505_600, "amount": 35_027_281.0, "turnover_rate": None,
+            },
+            {
+                "stock_code": "00005", "trade_date": pd.Timestamp("2026-09-02").date(),
+                "open": 161.50, "high": 162.60, "low": 160.20, "close": 162.60001,
+                "volume": 9_489_389, "amount": 1_531_733_777.0, "turnover_rate": None,
+            },
+        ]
+    )
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        store.save_bars(bars, "hk_auto", "raw", provider_used="akshare_sina")
+
+    summary = audit_bars(settings, source="hk_auto")
+
+    assert summary["invalid_ohlc_rows"] == 2
+    details = pd.read_csv(settings.reports_dir / "invalid_ohlc_latest.csv", dtype={"stock_code": str})
+    assert details.stock_code.tolist() == ["00004", "00004"]
+    assert details.trade_date.tolist() == ["2026-02-06", "2026-04-22"]
+    report = (settings.reports_dir / "data_quality_latest.md").read_text()
+    assert "OHLC floating-point tolerance: 0.0001" in report
+    assert "invalid_ohlc_latest.csv (2 rows)" in report

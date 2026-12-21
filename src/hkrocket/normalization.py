@@ -1,0 +1,224 @@
+from __future__ import annotations
+
+import re
+from typing import Any
+
+import pandas as pd
+
+
+# Absolute price tolerance for floating-point serialization noise (HKD).
+OHLC_PRICE_TOLERANCE = 1e-4
+
+
+COLUMN_ALIASES = {
+    "trade_date": ["日期", "时间", "date", "trade_date", "datetime", "atdate"],
+    "stock_code": ["代码", "证券代码", "股票代码", "stock_code", "stock code", "stockcode", "security code", "code", "symbol"],
+    "name": ["名称", "股票名称", "中文名称", "英文名称", "name", "security_name", "name of securities", "name of security", "security name"],
+    "open": ["开盘", "开盘价", "open", "opening", "开"],
+    "high": ["最高", "最高价", "high", "高"],
+    "low": ["最低", "最低价", "low", "低"],
+    "close": ["收盘", "收盘价", "最新价", "close", "closing", "price", "收"],
+    "volume": ["成交量", "成交股数", "volume", "vol"],
+    "amount": ["成交额", "成交金额", "amount", "turnover_value", "turn", "成交额(港元)"],
+    "turnover_rate": ["换手率", "turnover_rate", "turnover"],
+}
+
+
+def normalize_stock_code(value: Any) -> str:
+    """Return a five-character HKEX code without a suffix."""
+    if value is None or pd.isna(value):
+        raise ValueError("stock code is empty")
+    raw = str(value).strip().upper()
+    raw = re.sub(r"\.HK$", "", raw)
+    raw = re.sub(r"\.0+$", "", raw)
+    raw = re.sub(r"[^0-9]", "", raw)
+    if not raw:
+        raise ValueError(f"invalid stock code: {value!r}")
+    if len(raw) > 5:
+        raw = raw[-5:]
+    return raw.zfill(5)
+
+
+def _find_column(columns: list[Any], target: str) -> Any | None:
+    def normalize(value: Any) -> str:
+        return str(value).strip().lower().replace(" ", "").replace("_", "")
+
+    aliases = {normalize(alias) for alias in COLUMN_ALIASES[target]}
+    return next(
+        (column for column in columns if normalize(column) in aliases),
+        None,
+    )
+
+
+def _find_optional_column(columns: list[Any], aliases: tuple[str, ...]) -> Any | None:
+    normalized = {str(column).strip().lower().replace(" ", "").replace("_", ""): column for column in columns}
+    return next(
+        (
+            normalized[alias.replace(" ", "").replace("_", "")]
+            for alias in aliases
+            if alias.replace(" ", "").replace("_", "") in normalized
+        ),
+        None,
+    )
+
+
+def normalize_universe(frame: pd.DataFrame) -> pd.DataFrame:
+    if frame is None or frame.empty:
+        raise ValueError("provider returned an empty universe")
+    columns = list(frame.columns)
+    code_col = _find_column(columns, "stock_code")
+    name_col = _find_column(columns, "name")
+    if code_col is None:
+        raise ValueError(f"universe response has no recognizable code column: {columns}")
+
+    optional = {
+        "security_category": _find_optional_column(
+            columns, ("category", "securitycategory", "security type", "type")
+        ),
+        "board": _find_optional_column(
+            columns, ("board", "listing board", "market", "board name", "sub-category", "subcategory")
+        ),
+        "board_lot": _find_optional_column(
+            columns, ("boardlot", "board lot", "boardlotsize", "board lot size")
+        ),
+        "isin": _find_optional_column(columns, ("isin", "isin code")),
+        "currency": _find_optional_column(
+            columns, ("currency", "trading currency", "issue currency")
+        ),
+    }
+
+    output = pd.DataFrame()
+    output["stock_code"] = frame[code_col].map(normalize_stock_code)
+    output["name"] = (
+        frame[name_col].fillna("").astype(str).str.strip()
+        if name_col is not None
+        else ""
+    )
+    for target, column in optional.items():
+        if column is None:
+            output[target] = pd.NA
+        else:
+            output[target] = frame[column].where(frame[column].notna(), None)
+            if target in {"board", "security_category", "isin", "currency"}:
+                output[target] = output[target].map(
+                    lambda value: None if value is None or pd.isna(value) else str(value).strip()
+                )
+            elif target == "board_lot":
+                values = output[target].map(
+                    lambda value: None
+                    if value is None or pd.isna(value)
+                    else str(value).replace(",", "").strip()
+                )
+                output[target] = pd.to_numeric(values, errors="coerce").astype("Int64")
+
+    output = output.drop_duplicates(subset=["stock_code"], keep="last").reset_index(drop=True)
+    output["instrument_type"] = [
+        classify_instrument(name, code, category)
+        for name, code, category in zip(
+            output["name"], output["stock_code"], output["security_category"]
+        )
+    ]
+    output["board"] = output["board"].fillna("unknown")
+    return output
+
+
+def classify_instrument(
+    name: str, stock_code: str | None = None, security_category: str | None = None
+) -> str:
+    """Bilingual name classifier plus a conservative structured-product code review hint.
+
+    HKEX numeric code ranges overlap regular equity listings, so the code heuristic
+    marks a security for review but never silently drops it from historical ingestion.
+    """
+    category_raw = (
+        ""
+        if security_category is None or pd.isna(security_category)
+        else str(security_category)
+    )
+    category = category_raw.upper().replace(" ", "")
+    if category:
+        if any(token in category for token in ("WARRANT", "CBBC", "BULL/BEAR")):
+            return "warrant_or_cbbc"
+        if any(token in category for token in ("ETF", "EXCHANGETRADEDFUND", "EXCHANGETRADEDPRODUCT")):
+            return "etf"
+        if "REIT" in category or "REALESTATEINVESTMENTTRUST" in category:
+            return "reit"
+        if any(token in category for token in ("BOND", "DEBT", "PREFERENCE", "DEBENTURE")):
+            return "other"
+        if any(token in category for token in ("EQUITY", "ORDINARYSHARE", "COMMONSHARE")):
+            return "ordinary_candidate"
+
+    value = str(name).upper().replace(" ", "")
+    derivative_tokens = (
+        "牛熊", "牛熊證", "牛熊证", "認股證", "认股证", "權證", "权证",
+        "WARRANT", "CBBC", "窩輪", "窝轮", "界內證", "界内证",
+        "INLINEWARRANT", "CALLWARRANT", "PUTWARRANT",
+    )
+    if any(token in value for token in derivative_tokens):
+        return "warrant_or_cbbc"
+    # HK warrant/CBBC short names often end with numerals plus 购/購/沽/牛/熊 and a series letter.
+    if re.search(r"[零〇一二三四五六七八九十\d]{1,3}[购購沽牛熊][A-Z]?$", value):
+        return "warrant_or_cbbc"
+    if "ETF" in value or any(token in value for token in ("交易所買賣基金", "交易所买卖基金")):
+        return "etf"
+    if "REIT" in value or any(token in value for token in ("房地產信託", "房地产信托", "房託", "房托")):
+        return "reit"
+    if any(token in value for token in (
+        "債券", "债券", "BOND", "優先股", "优先股", "永續證券", "永续证券", "票據", "票据",
+    )):
+        return "other"
+    digits = re.sub(r"\D", "", str(stock_code or ""))
+    if digits and 10000 <= int(digits) <= 89999:
+        return "review_required"
+    return "ordinary_candidate"
+
+
+def normalize_bars(frame: pd.DataFrame, stock_code: str) -> pd.DataFrame:
+    columns_out = ["stock_code", "trade_date", "open", "high", "low", "close", "volume", "amount", "turnover_rate"]
+    if frame is None or frame.empty:
+        return pd.DataFrame(columns=columns_out)
+    columns = list(frame.columns)
+    mapping = {
+        target: found
+        for target in ["trade_date", "open", "high", "low", "close", "volume", "amount", "turnover_rate"]
+        if (found := _find_column(columns, target)) is not None
+    }
+    required = {"trade_date", "open", "high", "low", "close", "volume"}
+    missing = required - set(mapping)
+    if missing:
+        raise ValueError(f"bar response missing required fields {sorted(missing)}; columns={columns}")
+    output = pd.DataFrame()
+    output["trade_date"] = pd.to_datetime(frame[mapping["trade_date"]], errors="coerce").dt.date
+    for field in ["open", "high", "low", "close", "volume", "amount", "turnover_rate"]:
+        output[field] = pd.to_numeric(frame[mapping[field]], errors="coerce") if field in mapping else pd.NA
+    output["stock_code"] = normalize_stock_code(stock_code)
+    output = output.dropna(subset=["trade_date", "open", "high", "low", "close", "volume"])
+    output["volume"] = output["volume"].round().astype("int64")
+    return output.sort_values("trade_date").drop_duplicates("trade_date", keep="last")[columns_out].reset_index(drop=True)
+
+
+
+def invalid_ohlc_mask(
+    frame: pd.DataFrame, tolerance: float = OHLC_PRICE_TOLERANCE
+) -> pd.Series:
+    """Return rows whose OHLC prices violate the daily-bar range beyond float tolerance."""
+    if tolerance < 0:
+        raise ValueError("OHLC tolerance must be non-negative")
+    if frame.empty:
+        return pd.Series(False, index=frame.index, dtype=bool)
+    required = {"open", "high", "low", "close"}
+    missing = required - set(frame.columns)
+    if missing:
+        raise ValueError(f"OHLC frame is missing columns: {sorted(missing)}")
+    prices = {
+        column: pd.to_numeric(frame[column], errors="coerce")
+        for column in required
+    }
+    invalid = (
+        (prices["low"] > prices["high"] + tolerance)
+        | (prices["open"] < prices["low"] - tolerance)
+        | (prices["open"] > prices["high"] + tolerance)
+        | (prices["close"] < prices["low"] - tolerance)
+        | (prices["close"] > prices["high"] + tolerance)
+    )
+    return invalid.fillna(True).astype(bool)

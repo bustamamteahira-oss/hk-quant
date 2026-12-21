@@ -1,0 +1,87 @@
+import yaml
+
+from hkrocket.cli import _provider_name, build_parser
+from hkrocket.config import load_settings
+
+
+def test_source_aliases_map_to_storage_names():
+    assert _provider_name("akshare") == "akshare_eastmoney"
+    assert _provider_name("akshare_eastmoney") == "akshare_eastmoney"
+    assert _provider_name("sina") == "akshare_sina"
+    assert _provider_name("auto") == "hk_auto"
+    assert _provider_name("tencent") == "tencent_finance"
+    assert _provider_name("tickflow") == "tickflow_free"
+    assert _provider_name("stooq") == "stooq_archive"
+    assert _provider_name("369") == "provider_369"
+    assert _provider_name("provider_369") == "provider_369"
+
+
+def test_all_data_commands_accept_short_source_aliases():
+    parser = build_parser()
+    for command in ("sync-universe", "backfill-bars", "update-daily", "audit-bars", "build-features", "build-labels"):
+        args = parser.parse_args([command, "--source", "auto"])
+        assert args.source == "auto"
+        args = parser.parse_args([command, "--source", "akshare"])
+        assert args.source == "akshare"
+
+def test_import_webbsite_quotes_cli_requires_issue_id():
+    parser = build_parser()
+    args = parser.parse_args(
+        ["import-webbsite-quotes", "--file", "pricesd.csv", "--issue-id", "3601", "--dry-run"]
+    )
+    assert args.command == "import-webbsite-quotes"
+    assert args.issue_id == 3601
+    assert args.source == "webbsite_ccby"
+    assert args.dry_run
+
+
+def test_import_webbsite_registry_cli_accepts_file_and_dry_run():
+    parser = build_parser()
+    args = parser.parse_args(
+        ["import-webbsite-registry", "--file", "registry.csv", "--dry-run"]
+    )
+    assert args.command == "import-webbsite-registry"
+    assert args.file == "registry.csv"
+    assert args.source == "webbsite_ccby"
+    assert args.dry_run
+
+
+def test_config_reads_features_adjustment_and_default_source(tmp_path):
+    config_path = tmp_path / "settings.yaml"
+    config_path.write_text(yaml.safe_dump({
+        "project": {"default_source": "369"},
+        "provider": {"default_start_date": "2001-01-01", "adjustment": "qfq"},
+        "features": {
+            "rolling_windows": [20, 60],
+            "horizons": [10, 30],
+            "event_cooldown_sessions": 7,
+        },
+    }), encoding="utf-8")
+    settings = load_settings(config_path)
+    assert settings.default_source == "369"
+    assert settings.default_start_date == "2001-01-01"
+    assert settings.adjustment == "qfq"
+    assert settings.rolling_windows == (20, 60)
+    assert settings.horizons == (10, 30)
+    assert settings.event_cooldown_sessions == 7
+
+
+def test_data_dir_environment_override_relocates_database_and_raw_dir(tmp_path, monkeypatch):
+    config_path = tmp_path / "settings.yaml"
+    config_path.write_text(yaml.safe_dump({
+        "data": {
+            "directory": "./data",
+            "database": "./data/research.duckdb",
+            "raw_directory": "./data/raw",
+            "reports_directory": "./reports",
+        },
+    }), encoding="utf-8")
+    root = tmp_path / "custom-data"
+    monkeypatch.setenv("HKROCKET_DATA_DIR", str(root))
+    monkeypatch.delenv("HKROCKET_DB_PATH", raising=False)
+    monkeypatch.delenv("HKROCKET_RAW_DIR", raising=False)
+    monkeypatch.delenv("HKROCKET_REPORTS_DIR", raising=False)
+    settings = load_settings(config_path)
+    assert settings.db_path == root / "research.duckdb"
+    assert settings.raw_dir == root / "raw"
+    assert settings.reports_dir == root / "reports"

@@ -1,0 +1,180 @@
+from __future__ import annotations
+
+import logging
+import time
+from datetime import date, timedelta
+
+import pandas as pd
+
+from ..config import Settings, hong_kong_today
+from ..providers.base import ProviderChainError, RateLimitError
+from ..storage.duckdb_store import DuckDBStore
+from .common import (
+    close_provider,
+    fetch_and_store_one,
+    make_provider,
+    normalize_source_name,
+    provider_storage_name,
+    sync_universe,
+)
+
+LOG = logging.getLogger(__name__)
+
+
+def _provider_name(source: str) -> str:
+    return provider_storage_name(source)
+
+
+def backfill_bars(
+    settings: Settings, source: str = "auto", start_date: date = date(2000, 1, 1),
+    end_date: date | None = None, limit: int | None = None, include_unknown: bool = True,
+    force: bool = False, retry_failed: bool = False,
+) -> dict[str, int]:
+    source = normalize_source_name(source)
+    end_date = end_date or hong_kong_today()
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        codes = store.get_universe(include_unknown=include_unknown)
+    if not codes:
+        sync_universe(settings, source)
+        with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+            codes = store.get_universe(include_unknown=include_unknown)
+    if limit is not None:
+        codes = codes[:limit]
+
+    counts = {"success": 0, "no_data": 0, "skipped": 0, "failed": 0, "rate_limited": 0, "rows": 0}
+    progress: list[dict] = []
+    provider = make_provider(source)
+    adjustment_type = settings.adjustment or "raw"
+    try:
+        with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+            for index, code in enumerate(codes, start=1):
+                status = store.get_ingestion_status(code, provider.name, adjustment_type)
+                if not force and status == "success":
+                    counts["skipped"] += 1
+                    continue
+                if not retry_failed and status in {"failed", "rate_limited"}:
+                    counts["skipped"] += 1
+                    continue
+                try:
+                    rows = fetch_and_store_one(
+                        settings, source, code, start_date, end_date, settings.adjustment,
+                        provider=provider, store=store,
+                    )
+                    counts["success" if rows else "no_data"] += 1
+                    counts["rows"] += rows
+                    progress.append({
+                        "stock_code": code, "status": "success" if rows else "no_data",
+                        "rows": rows, "error": "",
+                    })
+                except ProviderChainError as exc:
+                    LOG.error(
+                        "Backfill paused because all configured data providers failed on %s: %s",
+                        code,
+                        exc,
+                    )
+                    counts["failed"] += 1
+                    store.set_ingestion_state(
+                        code, provider.name, "failed", last_error=str(exc),
+                        adjustment_type=adjustment_type,
+                    )
+                    progress.append({
+                        "stock_code": code, "status": "provider_chain_failed",
+                        "rows": 0, "error": str(exc),
+                    })
+                    break
+                except RateLimitError as exc:
+                    LOG.error("Backfill paused after provider throttling on %s: %s", code, exc)
+                    counts["rate_limited"] += 1
+                    store.set_ingestion_state(
+                        code, provider.name, "rate_limited", last_error=str(exc),
+                        adjustment_type=adjustment_type,
+                    )
+                    progress.append({
+                        "stock_code": code, "status": "rate_limited", "rows": 0, "error": str(exc)
+                    })
+                    break
+                except Exception as exc:
+                    LOG.exception("Backfill failed for %s", code)
+                    counts["failed"] += 1
+                    progress.append({"stock_code": code, "status": "failed", "rows": 0, "error": str(exc)})
+                    store.set_ingestion_state(
+                        code, provider.name, "failed", last_error=str(exc),
+                        adjustment_type=adjustment_type,
+                    )
+                if (index % 100 == 0 or index == len(codes)) and progress:
+                    settings.reports_dir.mkdir(parents=True, exist_ok=True)
+                    pd.DataFrame(progress).to_csv(
+                        settings.reports_dir / f"backfill_progress_{index:06d}.csv", index=False
+                    )
+                    LOG.info("Backfill %s/%s: %s", index, len(codes), counts)
+                    progress.clear()
+                if source != "stooq":
+                    time.sleep(settings.request_interval_seconds)
+
+            if progress:
+                settings.reports_dir.mkdir(parents=True, exist_ok=True)
+                pd.DataFrame(progress).to_csv(
+                    settings.reports_dir / "backfill_progress_paused.csv", index=False
+                )
+                LOG.info("Saved progress before pause: %s", counts)
+    finally:
+        close_provider(provider)
+    return counts
+
+
+def update_daily(settings: Settings, source: str = "auto", lookback_days: int = 10) -> dict[str, int]:
+    source = normalize_source_name(source)
+    sync_universe(settings, source)
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        codes = store.get_universe(include_unknown=True)
+    today = hong_kong_today()
+    adjustment_type = settings.adjustment or "raw"
+    start_floor = date.fromisoformat(settings.default_start_date)
+    counts = {"success": 0, "no_data": 0, "failed": 0, "rate_limited": 0, "rows": 0}
+    provider = make_provider(source)
+    try:
+        with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+            for index, code in enumerate(codes, start=1):
+                latest = store.latest_bar_date(code, provider.name, adjustment_type)
+                start = max(start_floor, latest - timedelta(days=lookback_days)) if latest else start_floor
+                try:
+                    rows = fetch_and_store_one(
+                        settings, source, code, start, today, settings.adjustment,
+                        provider=provider, store=store,
+                    )
+                    counts["success" if rows else "no_data"] += 1
+                    counts["rows"] += rows
+                except ProviderChainError as exc:
+                    LOG.error(
+                        "Daily update paused because all configured data providers failed on %s: %s",
+                        code,
+                        exc,
+                    )
+                    counts["failed"] += 1
+                    store.set_ingestion_state(
+                        code, provider.name, "failed", last_error=str(exc),
+                        adjustment_type=adjustment_type,
+                    )
+                    break
+                except RateLimitError as exc:
+                    LOG.error("Daily update paused after provider throttling on %s: %s", code, exc)
+                    counts["rate_limited"] += 1
+                    store.set_ingestion_state(
+                        code, provider.name, "rate_limited", last_error=str(exc),
+                        adjustment_type=adjustment_type,
+                    )
+                    break
+                except Exception as exc:
+                    LOG.exception("Daily update failed for %s", code)
+                    counts["failed"] += 1
+                    store.set_ingestion_state(
+                        code, provider.name, "failed", last_error=str(exc),
+                        adjustment_type=adjustment_type,
+                    )
+                if source != "stooq":
+                    time.sleep(settings.request_interval_seconds)
+                if index % 100 == 0:
+                    LOG.info("Daily update %s/%s: %s", index, len(codes), counts)
+    finally:
+        close_provider(provider)
+    return counts
