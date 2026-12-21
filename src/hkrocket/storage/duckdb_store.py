@@ -95,6 +95,29 @@ class DuckDBStore:
                 source VARCHAR, pulled_at TIMESTAMP, provider_used VARCHAR
             )
         """)
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS historical_security_listing (
+                source VARCHAR NOT NULL,
+                listing_id BIGINT NOT NULL,
+                issue_id BIGINT NOT NULL,
+                stock_code VARCHAR,
+                stock_exchange_id SMALLINT NOT NULL,
+                first_trade_date DATE,
+                final_trade_date DATE,
+                delist_date DATE,
+                delist_reason_id SMALLINT,
+                second_counter BOOLEAN,
+                sedol VARCHAR,
+                isin VARCHAR,
+                stock_id BIGINT,
+                issuer_id BIGINT,
+                issuer_name VARCHAR,
+                security_type_id SMALLINT,
+                security_type VARCHAR,
+                imported_at TIMESTAMP NOT NULL,
+                PRIMARY KEY (source, listing_id)
+            )
+        """)
         # Additive migrations keep existing local databases usable.
         self._ensure_column("security_master", "security_category", "VARCHAR")
         self._ensure_column("security_master", "board_lot", "BIGINT")
@@ -201,6 +224,65 @@ class DuckDBStore:
             raise
         finally:
             self.conn.unregister("_universe_df")
+
+    def save_historical_security_listings(
+        self, frame: pd.DataFrame, source: str = "webbsite_ccby"
+    ) -> int:
+        """Atomically upsert Webb-site listing rows by source + listing ID.
+
+        Stock code is not a key: it can be reused by a different issue over time.
+        Partial imports replace only listing IDs present in the supplied file.
+        """
+        if frame.empty:
+            return 0
+
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        fields = [
+            "listing_id", "issue_id", "stock_code", "stock_exchange_id",
+            "first_trade_date", "final_trade_date", "delist_date", "delist_reason_id",
+            "second_counter", "sedol", "isin", "stock_id", "issuer_id", "issuer_name",
+            "security_type_id", "security_type",
+        ]
+        data = frame.copy()
+        for column in fields:
+            if column not in data.columns:
+                data[column] = None
+        data["source"] = source
+        data["imported_at"] = now
+        data = data[["source", *fields, "imported_at"]]
+        data = data.drop_duplicates(["source", "listing_id"], keep="last")
+        self.conn.register("_registry_df", data)
+        self.conn.execute("BEGIN TRANSACTION")
+        try:
+            self.conn.execute("""
+                DELETE FROM historical_security_listing
+                WHERE EXISTS (
+                    SELECT 1 FROM _registry_df r
+                    WHERE historical_security_listing.source = r.source
+                      AND historical_security_listing.listing_id = r.listing_id
+                )
+            """)
+            self.conn.execute("""
+                INSERT INTO historical_security_listing (
+                    source, listing_id, issue_id, stock_code, stock_exchange_id,
+                    first_trade_date, final_trade_date, delist_date, delist_reason_id,
+                    second_counter, sedol, isin, stock_id, issuer_id, issuer_name,
+                    security_type_id, security_type, imported_at
+                )
+                SELECT
+                    source, listing_id, issue_id, stock_code, stock_exchange_id,
+                    first_trade_date, final_trade_date, delist_date, delist_reason_id,
+                    second_counter, sedol, isin, stock_id, issuer_id, issuer_name,
+                    security_type_id, security_type, imported_at
+                FROM _registry_df
+            """)
+            self.conn.execute("COMMIT")
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise
+        finally:
+            self.conn.unregister("_registry_df")
+        return len(data)
 
     def get_universe(self, include_unknown: bool = True) -> list[str]:
         if include_unknown:
