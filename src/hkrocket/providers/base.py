@@ -10,6 +10,10 @@ class RateLimitError(RuntimeError):
     """Raised when a market-data source indicates throttling or anti-bot blocking."""
 
 
+class ProviderChainError(RuntimeError):
+    """Raised when all configured data providers fail for a request."""
+
+
 class MarketDataProvider(Protocol):
     name: str
 
