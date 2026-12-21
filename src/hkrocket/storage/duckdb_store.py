@@ -228,7 +228,9 @@ class DuckDBStore:
             """)
             self.conn.execute("""
                 UPDATE security_master AS sm
-                SET name = u.name, board = u.board, instrument_type = u.instrument_type,
+                SET name = u.name,
+                    board = CASE WHEN u.board IS NOT NULL AND lower(u.board) <> 'unknown' THEN u.board ELSE sm.board END,
+                    instrument_type = CASE WHEN u.security_category IS NULL THEN sm.instrument_type ELSE u.instrument_type END,
                     security_category = COALESCE(u.security_category, sm.security_category),
                     board_lot = COALESCE(u.board_lot, sm.board_lot),
                     isin = COALESCE(u.isin, sm.isin),
