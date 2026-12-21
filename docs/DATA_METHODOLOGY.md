@@ -33,6 +33,14 @@ The complete database dump is not distributed in the public GitHub repository; t
 
 Until the stable issue registry and CSV export have passed a local smoke test, this is documented as a candidate historical base, not as an ingested production data source.
 
+### Offline registry CSV import
+
+A safe offline import path is now available for a user-supplied Webb-site dump/export. Export the source `enigma.stocklistings` table, preferably joined to `enigma.issue`, `enigma.organisations` and `enigma.sectypes`, with at least these columns: `id`, `issueID`, `stockExID`. Optional fields include `stockCode`, `firstTradeDate`, `finalTradeDate`, `delistDate`, `reasonID`, `2ndCtr`, `SEDOL`, `ISIN`, `stockID`, `issuer`, issuer name, `typeID` and security type.
+
+Run `hkrocket import-webbsite-registry --file /path/to/stocklistings.csv --dry-run` first, then omit `--dry-run` to write the data. The importer stores each row in `historical_security_listing`, keyed by source and original stockListings.id, while preserving issueID and the original stock code. It intentionally permits the same stock code to appear on multiple issues. Re-importing a partial CSV replaces only the listing IDs present in that file.
+
+This table is an identity/history layer. It is not yet joined into `daily_bars`, feature generation or labels, which remain keyed on the current normalized HKEX stock code. A full point-in-time historical research panel therefore remains unfinished.
+
 ### Optional 369 API
 
 Provider369 reads HK369_API_KEY from the environment. Response parsing is defensive. Provider errors log only a bounded message rather than the complete response payload. The HTTP session is reused for batch downloads and closed after each batch. The adapter rejects a stock list when the API advertises a total larger than the returned list count. Missing amount stays NULL.
