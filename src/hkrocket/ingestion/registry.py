@@ -102,6 +102,145 @@ def normalize_webbsite_registry(frame: pd.DataFrame) -> pd.DataFrame:
     return result
 
 
+_QUOTE_ALIASES = {
+    "trade_date": ("atdate", "trade_date", "date"),
+    "settlement_date": ("settledate", "settlement_date"),
+    "suspended": ("susp", "suspended", "suspension"),
+    "close": ("closing", "close"),
+    "bid": ("bid",),
+    "ask": ("ask",),
+    "low": ("low",),
+    "high": ("high",),
+    "volume": ("vol", "volume"),
+    "turnover_value": ("turn", "turnover", "amount"),
+    "vwap": ("vwap",),
+    "adj_close": ("adjclose", "adj_close"),
+    "adj_bid": ("adjbid", "adj_bid"),
+    "adj_ask": ("adjask", "adj_ask"),
+    "adj_low": ("adjlow", "adj_low"),
+    "adj_high": ("adjhigh", "adj_high"),
+    "adj_volume": ("adjvol", "adj_volume"),
+    "adj_vwap": ("adjvwap", "adj_vwap"),
+    "total_return": ("totalret", "total_return"),
+}
+
+
+def normalize_webbsite_quotes(frame: pd.DataFrame, issue_id: int) -> pd.DataFrame:
+    """Normalize a daily pricesCSV.asp export for one stable Webb-site issue ID.
+
+    The source CSV intentionally has no open column. Do not synthesize one from
+    another field or use these rows for next-session-open executable labels.
+    """
+    if frame is None or frame.empty:
+        raise ValueError("Webb-site prices CSV is empty")
+    try:
+        normalized_issue_id = int(issue_id)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid Webb-site issue ID: {issue_id!r}") from exc
+    if normalized_issue_id <= 0:
+        raise ValueError("Webb-site issue ID must be a positive integer")
+
+    columns = {_key(column): column for column in frame.columns}
+    mapping = {}
+    for target, aliases in _QUOTE_ALIASES.items():
+        for alias in aliases:
+            if _key(alias) in columns:
+                mapping[target] = columns[_key(alias)]
+                break
+
+    missing = {"trade_date", "close"} - set(mapping)
+    if missing:
+        raise ValueError(
+            f"Webb-site prices CSV is missing {sorted(missing)}; "
+            f"available columns={list(frame.columns)}"
+        )
+
+    result = pd.DataFrame()
+    result["issue_id"] = normalized_issue_id
+    parsed_dates = pd.to_datetime(frame[mapping["trade_date"]], errors="coerce")
+    if parsed_dates.isna().any():
+        invalid = int(parsed_dates.isna().sum())
+        raise ValueError(f"Webb-site prices CSV contains {invalid} invalid trade dates")
+    result["trade_date"] = parsed_dates.dt.date
+
+    if "settlement_date" in mapping:
+        result["settlement_date"] = pd.to_datetime(
+            frame[mapping["settlement_date"]], errors="coerce"
+        ).dt.date
+    else:
+        result["settlement_date"] = None
+
+    if "suspended" in mapping:
+        truthy = {"1", "true", "t", "yes", "y"}
+        falsey = {"0", "false", "f", "no", "n"}
+        def parse_suspended(value):
+            token = str(value).strip().lower()
+            if token in truthy:
+                return True
+            if token in falsey:
+                return False
+            return None
+        result["suspended"] = frame[mapping["suspended"]].map(parse_suspended)
+    else:
+        result["suspended"] = None
+
+    numeric_fields = (
+        "close", "bid", "ask", "low", "high", "volume", "turnover_value", "vwap",
+        "adj_close", "adj_bid", "adj_ask", "adj_low", "adj_high", "adj_volume",
+        "adj_vwap", "total_return",
+    )
+    for target in numeric_fields:
+        if target in mapping:
+            values = (
+                frame[mapping[target]]
+                .astype(str)
+                .str.replace(",", "", regex=False)
+                .str.strip()
+                .replace({"": None, "-": None, "None": None})
+            )
+            result[target] = pd.to_numeric(values, errors="coerce")
+        else:
+            result[target] = None
+
+    result["volume"] = pd.to_numeric(result["volume"], errors="coerce").astype("Int64")
+    result["adj_volume"] = pd.to_numeric(result["adj_volume"], errors="coerce").astype("Int64")
+    result = (
+        result.sort_values("trade_date")
+        .drop_duplicates(["issue_id", "trade_date"], keep="last")
+        .reset_index(drop=True)
+    )
+    return result
+
+
+def import_webbsite_quotes(
+    settings: Settings,
+    csv_path: str | Path,
+    issue_id: int,
+    source: str = "webbsite_ccby",
+    dry_run: bool = False,
+) -> dict[str, int | str | float]:
+    path = Path(csv_path)
+    if not path.exists() or not path.is_file():
+        raise FileNotFoundError(f"Webb-site prices CSV not found: {path}")
+
+    raw = pd.read_csv(path, dtype=str, keep_default_na=False)
+    quotes = normalize_webbsite_quotes(raw, issue_id)
+    summary = {
+        "rows": len(quotes),
+        "issue_id": int(issue_id),
+        "first_date": str(quotes["trade_date"].min()),
+        "last_date": str(quotes["trade_date"].max()),
+        "suspension_rows": int(quotes["suspended"].fillna(False).sum()),
+        "turnover_value_rows": int(quotes["turnover_value"].notna().sum()),
+        "adjusted_close_rows": int(quotes["adj_close"].notna().sum()),
+        "open_rows": 0,
+    }
+    if not dry_run:
+        with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+            store.save_historical_security_quotes(quotes, source=source)
+    return summary
+
+
 def import_webbsite_registry(
     settings: Settings,
     csv_path: str | Path,
