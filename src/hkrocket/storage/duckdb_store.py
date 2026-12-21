@@ -140,11 +140,14 @@ class DuckDBStore:
                 adj_high DOUBLE,
                 adj_volume BIGINT,
                 adj_vwap DOUBLE,
-                total_return DOUBLE,
+                source_total_return DOUBLE,
+                adj_close_return_1d DOUBLE,
                 pulled_at TIMESTAMP NOT NULL,
                 PRIMARY KEY (source, issue_id, trade_date)
             )
         """)
+        self._ensure_column("historical_security_quote", "source_total_return", "DOUBLE")
+        self._ensure_column("historical_security_quote", "adj_close_return_1d", "DOUBLE")
         # Additive migrations keep existing local databases usable.
         self._ensure_column("security_master", "security_category", "VARCHAR")
         self._ensure_column("security_master", "board_lot", "BIGINT")
@@ -327,7 +330,7 @@ class DuckDBStore:
             "issue_id", "trade_date", "settlement_date", "suspended", "close",
             "bid", "ask", "low", "high", "volume", "turnover_value", "vwap",
             "adj_close", "adj_bid", "adj_ask", "adj_low", "adj_high",
-            "adj_volume", "adj_vwap", "total_return",
+            "adj_volume", "adj_vwap", "source_total_return", "adj_close_return_1d",
         ]
         data = frame.copy()
         for column in fields:
@@ -354,13 +357,13 @@ class DuckDBStore:
                     source, issue_id, trade_date, settlement_date, suspended, close,
                     bid, ask, low, high, volume, turnover_value, vwap, adj_close,
                     adj_bid, adj_ask, adj_low, adj_high, adj_volume, adj_vwap,
-                    total_return, pulled_at
+                    source_total_return, adj_close_return_1d, pulled_at
                 )
                 SELECT
                     source, issue_id, trade_date, settlement_date, suspended, close,
                     bid, ask, low, high, volume, turnover_value, vwap, adj_close,
                     adj_bid, adj_ask, adj_low, adj_high, adj_volume, adj_vwap,
-                    total_return, pulled_at
+                    source_total_return, adj_close_return_1d, pulled_at
                 FROM _history_quotes_df
             """)
             self.conn.execute("COMMIT")
