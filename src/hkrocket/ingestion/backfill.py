@@ -26,7 +26,7 @@ def _provider_name(source: str) -> str:
 
 
 def backfill_bars(
-    settings: Settings, source: str = "sina", start_date: date = date(2000, 1, 1),
+    settings: Settings, source: str = "auto", start_date: date = date(2000, 1, 1),
     end_date: date | None = None, limit: int | None = None, include_unknown: bool = True,
     force: bool = False, retry_failed: bool = False,
 ) -> dict[str, int]:
@@ -122,7 +122,7 @@ def backfill_bars(
     return counts
 
 
-def update_daily(settings: Settings, source: str = "sina", lookback_days: int = 10) -> dict[str, int]:
+def update_daily(settings: Settings, source: str = "auto", lookback_days: int = 10) -> dict[str, int]:
     source = normalize_source_name(source)
     sync_universe(settings, source)
     with DuckDBStore(settings.db_path, settings.raw_dir) as store:
