@@ -11,11 +11,14 @@ import pandas as pd
 from ..config import Settings, hong_kong_today
 from ..normalization import normalize_bars, normalize_stock_code, normalize_universe
 from ..providers.akshare_eastmoney import AkShareEastmoneyProvider
+from ..providers.fallback import AutoFallbackProvider
 from ..providers.akshare_sina import AkShareSinaProvider
 from ..providers.base import RateLimitError
 from ..providers.hkex_securities_list import HKEXSecuritiesListProvider
 from ..providers.provider_369 import Provider369
 from ..providers.stooq_archive import StooqArchiveProvider
+from ..providers.tencent_hk import TencentHKProvider
+from ..providers.tickflow_hk import TickFlowHKProvider
 from ..storage.duckdb_store import DuckDBStore
 
 T = TypeVar("T")
@@ -30,6 +33,12 @@ RATE_LIMIT_MARKERS = (
 
 def normalize_source_name(name: str) -> str:
     value = str(name).strip().lower()
+    if value in {"auto", "hk_auto"}:
+        return "auto"
+    if value in {"tencent", "tencent_finance"}:
+        return "tencent"
+    if value in {"tickflow", "tickflow_free"}:
+        return "tickflow"
     if value in {"sina", "akshare_sina"}:
         return "sina"
     if value in {"akshare", "akshare_eastmoney", "eastmoney"}:
@@ -43,8 +52,11 @@ def normalize_source_name(name: str) -> str:
 
 def provider_storage_name(name: str) -> str:
     return {
+        "auto": "hk_auto",
+        "tencent": "tencent_finance",
         "sina": "akshare_sina",
         "eastmoney": "akshare_eastmoney",
+        "tickflow": "tickflow_free",
         "369": "provider_369",
         "stooq": "stooq_archive",
     }[normalize_source_name(name)]
@@ -52,6 +64,12 @@ def provider_storage_name(name: str) -> str:
 
 def make_provider(name: str):
     canonical = normalize_source_name(name)
+    if canonical == "auto":
+        return AutoFallbackProvider()
+    if canonical == "tencent":
+        return TencentHKProvider()
+    if canonical == "tickflow":
+        return TickFlowHKProvider()
     if canonical == "sina":
         return AkShareSinaProvider()
     if canonical == "eastmoney":
@@ -63,9 +81,11 @@ def make_provider(name: str):
 
 def make_universe_provider(name: str):
     canonical = normalize_source_name(name)
-    if canonical == "sina":
-        return HKEXSecuritiesListProvider()
-    return make_provider(name)
+    if canonical == "stooq":
+        # The local Stooq archive can be used to reconstruct a file-based universe.
+        return StooqArchiveProvider()
+    # For every live source, the official workbook is the authoritative current list.
+    return HKEXSecuritiesListProvider()
 
 
 def close_provider(provider) -> None:
