@@ -6,8 +6,8 @@ from hkrocket.ingestion.quality import audit_bars
 from hkrocket.storage.duckdb_store import DuckDBStore
 
 
-def test_audit_bars_handles_empty_database(tmp_path: Path):
-    settings = type(
+def _settings(tmp_path):
+    return type(
         "SettingsStub",
         (),
         {
@@ -18,6 +18,10 @@ def test_audit_bars_handles_empty_database(tmp_path: Path):
             "universe_mode": "current_survivors_backfill",
         },
     )()
+
+
+def test_audit_bars_handles_empty_database(tmp_path: Path):
+    settings = _settings(tmp_path)
     summary = audit_bars(settings, source="hk_auto")
     assert summary["rows"] == 0
     assert summary["securities"] == 0
@@ -27,19 +31,8 @@ def test_audit_bars_handles_empty_database(tmp_path: Path):
     assert "Invalid OHLC rows: 0" in report
 
 
-
 def test_audit_uses_float_tolerance_and_writes_invalid_ohlc_details(tmp_path: Path):
-    settings = type(
-        "SettingsStub",
-        (),
-        {
-            "db_path": tmp_path / "research.duckdb",
-            "raw_dir": tmp_path / "raw",
-            "reports_dir": tmp_path / "reports",
-            "adjustment": "raw",
-            "universe_mode": "current_survivors_backfill",
-        },
-    )()
+    settings = _settings(tmp_path)
     bars = pd.DataFrame(
         [
             {
@@ -73,19 +66,51 @@ def test_audit_uses_float_tolerance_and_writes_invalid_ohlc_details(tmp_path: Pa
     assert "invalid_ohlc_latest.csv (2 rows)" in report
 
 
+def test_audit_flags_no_trade_stale_close_and_suspect_zero_amount(tmp_path: Path):
+    settings = _settings(tmp_path)
+    bars = pd.DataFrame(
+        [
+            {
+                "stock_code": "00001", "trade_date": pd.Timestamp("2026-01-02").date(),
+                "open": 10.0, "high": 10.0, "low": 10.0, "close": 10.0,
+                "volume": 100, "amount": 1000.0, "turnover_rate": None,
+            },
+            {
+                "stock_code": "00001", "trade_date": pd.Timestamp("2026-01-05").date(),
+                "open": 10.0, "high": 10.0, "low": 10.0, "close": 10.0,
+                "volume": 0, "amount": 0.0, "turnover_rate": 0.0,
+            },
+            {
+                "stock_code": "00001", "trade_date": pd.Timestamp("2026-01-06").date(),
+                "open": 10.0, "high": 10.0, "low": 10.0, "close": 10.0,
+                "volume": 10, "amount": 0.0, "turnover_rate": 0.0,
+            },
+            {
+                "stock_code": "00001", "trade_date": pd.Timestamp("2026-01-07").date(),
+                "open": 10.0, "high": 10.2, "low": 9.9, "close": 10.1,
+                "volume": 0, "amount": 0.0, "turnover_rate": 0.0,
+            },
+        ]
+    )
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        store.save_bars(bars, "tencent_finance", "raw", provider_used="tencent_finance")
+
+    summary = audit_bars(settings, source="tencent_finance")
+
+    assert summary["no_trade_day_rows"] == 2
+    assert summary["stale_close_rows"] == 2
+    assert summary["possible_price_fill_rows"] == 1
+    assert summary["amount_suspect_zero_rows"] == 1
+    flags = pd.read_csv(settings.reports_dir / "bar_quality_flags_latest.csv")
+    assert flags["no_trade_day"].sum() == 2
+    assert flags["possible_price_fill"].sum() == 1
+    assert flags["amount_suspect_zero"].sum() == 1
+    report = (settings.reports_dir / "data_quality_latest.md").read_text()
+    assert "prior observed row" in report
+
 
 def test_audit_can_be_scoped_to_validation_manifest(tmp_path: Path):
-    settings = type(
-        "SettingsStub",
-        (),
-        {
-            "db_path": tmp_path / "research.duckdb",
-            "raw_dir": tmp_path / "raw",
-            "reports_dir": tmp_path / "reports",
-            "adjustment": "raw",
-            "universe_mode": "current_survivors_backfill",
-        },
-    )()
+    settings = _settings(tmp_path)
     bars = pd.DataFrame(
         [
             {
