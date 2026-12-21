@@ -63,10 +63,18 @@ def audit_bars(
 
     settings.reports_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    tag = f"_{report_tag}" if stock_codes is not None and report_tag else ""
-    coverage_path = settings.reports_dir / f"bar_coverage{tag}_{stamp}.csv"
-    invalid_path = settings.reports_dir / f"invalid_ohlc{tag}.csv"
-    report_path = settings.reports_dir / f"data_quality{tag}.md"
+    if stock_codes is not None:
+        safe_tag = "".join(
+            character if character.isalnum() or character in {"_", "-"} else "_"
+            for character in (report_tag or "selected_codes")
+        )
+        coverage_path = settings.reports_dir / f"bar_coverage_{safe_tag}_{stamp}.csv"
+        invalid_path = settings.reports_dir / f"invalid_ohlc_{safe_tag}.csv"
+        report_path = settings.reports_dir / f"data_quality_{safe_tag}.md"
+    else:
+        coverage_path = settings.reports_dir / f"bar_coverage_{stamp}.csv"
+        invalid_path = settings.reports_dir / "invalid_ohlc_latest.csv"
+        report_path = settings.reports_dir / "data_quality_latest.md"
     per_security.to_csv(coverage_path, index=False)
     invalid_rows.to_csv(invalid_path, index=False)
     row = summary.iloc[0].to_dict()
