@@ -1,0 +1,96 @@
+# HK market-data source decision
+
+Updated: 2026-12-22
+
+## Executive decision
+
+Use a layered design, not one provider:
+
+1. Current securities and classification: HKEX official List of Securities workbook.
+2. Default daily-bar route: Tencent raw HK K-line, then Sina, Eastmoney and TickFlow's no-key historical service. The route records the actual provider used and opens a circuit on throttling.
+3. Local bulk option: a manually downloaded Stooq HKEX archive.
+4. Historical issue registry and corporate-action research: Renavon / Webb-site is the preferred candidate, but its full database dump is not publicly downloadable from the GitHub repository. Its website exposes listed/delisted tables and a source-code CSV route; the route still needs an end-to-end local download validation before it can be promoted to a production history provider.
+
+This is not yet a complete point-in-time all-HKEX database. Daily bars and the historical issue registry are separate collection workstreams.
+
+## Source roles and findings
+
+| Source | Selected role | Confirmed capability | Important boundary |
+|---|---|---|---|
+| HKEX List of Securities XLSX | Current security-master bootstrap | Official current securities workbook; parser accepts code/name and optional Category, Board, Board Lot, ISIN and Currency columns | Current list only. It does not reconstruct past listings or delisted securities. Optional workbook columns are retained only when present. |
+| Tencent Finance | First daily-bar provider | Tencent HK daily K-line endpoint; raw daily OHLCV; end-anchored responses are paged in blocks of up to 2,000 bars | Unofficial endpoint, no documented SLA or verified long-term rate limit. Amount is left NULL unless the source provides a verified amount field. |
+| AKShare / Sina | First fallback | Independent Sina upstream; daily historical OHLCV and adjustment-factor variants | Unofficial endpoint; response is fetched per symbol and date-filtered locally. History depth and delisted coverage are not guaranteed. |
+| AKShare / Eastmoney | Second fallback | Existing daily HK provider, current AKShare name is stock_hk_hist_em | Eastmoney can block/throttle; a rate-limit response disables this provider for the current batch. No immediate retry storm. |
+| TickFlow.free() | Last no-key fallback | SDK docs state no registration/API key, daily historical bars, instrument metadata and 60 requests/minute IP-based limit | The registered Free plan is different: 10 requests/minute and up to five symbols/request. The anonymous historical service is not a guarantee of delisted coverage or a data SLA. Install the optional SDK extra to enable this fallback. |
+| Stooq HKEX archive | Optional local bulk input | Local *.hk.txt files can be imported without per-symbol network requests; importer retains OHLCV | Requires a manual archive download. Coverage of delisted stocks, date depth and adjustments must be measured from the files actually obtained. Do not filter archive files against today's security list. |
+| Renavon / Webb-site | Historical security master and corporate-action candidate | Live listed and delisted pages expose historical code, type, first/last trading dates, delisting date/reason and issue links. The linked issue ID is stable across recycled stock codes. The repository contains a daily CSV export route using quotes and an adjustment function. | FAQ says there is no formal API and a full DB dump must be requested from the operators. The GitHub repository does not contain the complete dump. The CSV export route was confirmed in source code but a full downloaded response has not yet been validated. Its exported fields do not include open, so it cannot alone provide next-session-open executable labels. |
+| Yahoo Finance | Not selected for core | Useful external spot-check for selected active symbols | Public technical reports note delisted securities may lose their historical charts after delisting. Not a survivorship-free source. |
+| HKEX Data Marketplace / Renavon HKEX Daily Quotes Archive | Potential licensed supplement | Daily quotes data and official listings/price information exist as products | Not part of the zero-cost path. Renavon's HKEX Daily Quotes archive is advertised as a paid one-time product, not a free GitHub dataset. |
+
+## Webb-site / Renavon: what is actually available
+
+The public website is live at https://webbsite.renavon.com. Its listed and delisted tables can be filtered by Main Board, GEM and other boards. The stock-code link carries an issue identifier in the URL (str.asp?i=...), which is more reliable than using a recyclable four/five-digit code as a permanent database key.
+
+The public GitHub source contains a pricesCSV.asp route. Its daily query uses ccass.quotes and enigma.getadjust() and exports date, suspension flag, close, bid, ask, low, high, volume, turnover, VWAP and adjusted close/high/low/volume/VWAP fields. It does not export an open price. Therefore:
+- issueID should become the stable historical instrument identifier;
+- code/board/listing dates should be versioned attributes of that issue;
+- Webb-site price rows can support close/high/low/liquidity and corporate-action-adjusted analysis;
+- Webb-site price rows alone must not be used to invent an open or to calculate executable next-open MFE/MAE.
+
+The Renavon FAQ says it has no formal API, asks automated users to be respectful, and says full database dump files are available by contacting the operators. The data compilation is released under CC-BY 4.0 with Webb-site.com attribution. This repository does not contain the complete database dump, and the dump should not be treated as a freely downloadable GitHub artifact.
+
+Relevant public pages and source:
+- https://webbsite.renavon.com/dbpub/listed.asp
+- https://webbsite.renavon.com/dbpub/delisted.asp
+- https://webbsite.renavon.com/pages/FAQWWW.asp
+- https://github.com/renavondata/webbsite/blob/master/webbsite/routes/dbpub/statistics.py
+
+## Data-model rules
+
+- Preserve both logical source and actual source. Auto mode writes logical source hk_auto and records the actual provider in provider_used.
+- Keep each provider's raw response under data/raw/<provider>/ before normalization.
+- Never synthesize turnover amount from close times volume.
+- Keep raw and adjusted price bases in separate partitions.
+- Treat rate limiting as a circuit-breaker event, not a normal transient error. A provider returning 403/429 or a clear throttle message receives no more requests during that batch.
+- Preserve empty, failed, rate_limited and no_data as different outcomes.
+- Do not deduplicate historical rows on stock_code alone. The historical model must use Webb-site issueID (or another stable listing/security identifier) because HKEX codes are recycled.
+- Do not use the current HKEX list as a filter on historical/delisted archives.
+
+## Validation before large-scale backfill
+
+First run small, same-symbol comparisons across Tencent, Sina, Eastmoney and TickFlow:
+- long-listed blue chip;
+- low-priced/illiquid Main Board names;
+- GEM names;
+- renamed/reorganized securities;
+- securities with suspensions and resumptions;
+- known delisted securities;
+- symbols that demonstrate code reuse.
+
+For every result record actual provider, first/last date, row count, duplicate dates, missing OHLCV ratio, zero-volume rows, amount availability, adjustment type and overlapping-price differences. A returned DataFrame is not proof of full history.
+
+The Webb-site CSV route additionally needs a real local download smoke test with a known issueID (for example, use the issue link from a listed/delisted row), followed by a check of HTTP status, content type, header names, earliest/latest dates and adjustment fields. Do not promote it to unattended bulk ingestion until that test passes.
+
+## GitHub Actions and distribution
+
+The repository does not currently publish market data to GitHub Releases or run an automatic daily data job. Do not upload a market-data archive to Releases until the source's data redistribution terms, provenance/attribution and update integrity are clear. Once the local providers and historical listing map are validated, a scheduled workflow can run a small incremental update and publish a manifest/checksum; raw full-market files should not be committed to the source repository.
+
+## Current implementation status
+
+Implemented in the feature branch:
+- HKEX current-list reader with optional structured metadata capture;
+- Tencent, Sina, Eastmoney and optional TickFlow daily providers;
+- local Stooq archive reader;
+- auto fallback with per-provider circuit breaking;
+- actual-provider provenance and legacy DuckDB schema migrations;
+- tests for parsing, paging, fallback, rate-limit handling and storage provenance.
+
+Not yet implemented/validated:
+- complete Webb-site issueID registry import;
+- live Webb-site CSV bulk quote import;
+- complete point-in-time/delisted OHLCV dataset;
+- full open-price and corporate-action reconciliation across providers;
+- live external smoke tests against Tencent/Sina/Eastmoney/TickFlow from the user's network;
+- unattended GitHub Actions schedule and data archive release.
+
+The current default universe remains a current HKEX snapshot, so existing research from this mode still has survivorship bias. Do not describe it as complete all-history research.
