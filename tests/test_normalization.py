@@ -81,3 +81,9 @@ def test_official_hkex_category_and_listing_metadata_take_precedence():
     assert result.board_lot.tolist() == [100, 10000, 500]
     assert result["isin"].iloc[0] == "KYG875721634"
     assert result.currency.tolist() == ["HKD", "HKD", "HKD"]
+
+
+
+def test_structured_hkex_categories_are_classified_after_whitespace_normalization():
+    assert classify_instrument("Fund", "02800", "Exchange Traded Products") == "etf"
+    assert classify_instrument("Property trust", "00823", "Real Estate Investment Trust") == "reit"
