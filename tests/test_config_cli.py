@@ -19,9 +19,10 @@ def test_source_aliases_map_to_storage_names():
 def test_all_data_commands_accept_short_source_aliases():
     parser = build_parser()
     for command in ("sync-universe", "backfill-bars", "update-daily", "audit-bars", "build-features", "build-labels"):
-        args = parser.parse_args([command, "--source", "auto"])\n        assert args.source == "auto"\n        args = parser.parse_args([command, "--source", "akshare"])
+        args = parser.parse_args([command, "--source", "auto"])
+        assert args.source == "auto"
+        args = parser.parse_args([command, "--source", "akshare"])
         assert args.source == "akshare"
-
 
 def test_config_reads_features_adjustment_and_default_source(tmp_path):
     config_path = tmp_path / "settings.yaml"
