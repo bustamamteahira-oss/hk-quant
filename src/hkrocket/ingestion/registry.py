@@ -156,12 +156,12 @@ def normalize_webbsite_quotes(frame: pd.DataFrame, issue_id: int) -> pd.DataFram
         )
 
     result = pd.DataFrame()
-    result["issue_id"] = normalized_issue_id
     parsed_dates = pd.to_datetime(frame[mapping["trade_date"]], errors="coerce")
     if parsed_dates.isna().any():
         invalid = int(parsed_dates.isna().sum())
         raise ValueError(f"Webb-site prices CSV contains {invalid} invalid trade dates")
     result["trade_date"] = parsed_dates.dt.date
+    result["issue_id"] = [normalized_issue_id] * len(result)
 
     if "settlement_date" in mapping:
         result["settlement_date"] = pd.to_datetime(
