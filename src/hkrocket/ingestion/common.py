@@ -13,7 +13,7 @@ from ..normalization import normalize_bars, normalize_stock_code, normalize_univ
 from ..providers.akshare_eastmoney import AkShareEastmoneyProvider
 from ..providers.fallback import AutoFallbackProvider
 from ..providers.akshare_sina import AkShareSinaProvider
-from ..providers.base import RateLimitError
+from ..providers.base import ProviderChainError, RateLimitError
 from ..providers.hkex_securities_list import HKEXSecuritiesListProvider
 from ..providers.provider_369 import Provider369
 from ..providers.stooq_archive import StooqArchiveProvider
@@ -107,6 +107,8 @@ def call_with_retries(
         try:
             return function()
         except Exception as exc:
+            if isinstance(exc, (RateLimitError, ProviderChainError)):
+                raise
             if isinstance(exc, RateLimitError) or _is_rate_limited(exc):
                 LOG.error("%s hit a provider rate limit; stopping retries immediately: %s", label, exc)
                 raise RateLimitError(
