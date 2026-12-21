@@ -2,16 +2,40 @@
 
 ## Providers
 
-### AKShare / Eastmoney
+### Current securities master
 
-\`AkShareEastmoneyProvider\` wraps \`stock_hk_spot_em()\` and \`stock_hk_hist()\`. Native responses are saved under \`data/raw/\` before normalization. Daily history is requested as raw/unadjusted quotes by default.
+The default universe bootstrap downloads the official HKEX List of Securities workbook. It captures current code/name and, when present in the workbook, Category, Board, Board Lot, ISIN and Currency. If the official workbook is unavailable, the collector can fall back to Sina's current list. This remains a current universe snapshot, not a point-in-time listing history.
 
-This is a community-maintained wrapper around public market-data pages, not a guaranteed exchange feed. It has no SLA and may be rate-limited or change schema. The pipeline uses a conservative request interval and finite retries.
+### Daily bars: automatic route
 
-### Optional 369 adapter
+The default logical source is hk_auto. Provider priority is:
 
-\`Provider369\` reads \`HK369_API_KEY\` from the environment. Response parsing is defensive. Provider errors log only a bounded message rather than the complete response payload. The HTTP session is reused for batch downloads and closed after each batch. The adapter rejects a stock list when the API advertises a total larger than the returned list count. The normalizer leaves amount NULL if the provider does not return a recognized amount field; it never manufactures amount as close × volume.
+1. Tencent Finance raw daily HK K-line.
+2. AKShare / Sina.
+3. AKShare / Eastmoney.
+4. TickFlow.free() historical daily service (optional SDK).
 
+If a provider returns HTTP 403/429 or a clear throttle message, the adapter is disabled for the current batch and the next independent source is tried. It is not repeatedly called during its cooldown. Ordinary transient network failures get bounded retry with jitter. The actual provider name is stored in daily_bars.provider_used; raw responses are kept under provider-specific paths.
+
+Tencent responses are paged backwards because one request returns at most 2,000 daily bars. Tencent's OHLCV adapter does not synthesize amount. If a provider does not provide a verified turnover amount field, amount remains NULL.
+
+TickFlow's anonymous SDK service is optional and intended only as a last fallback. It is distinct from the separately registered Free plan. To install it, use pip install -e '.[tickflow]'.
+
+### Local bulk history
+
+StooqArchiveProvider reads a user-downloaded HKEX daily archive from data/stooq_hk/raw or HKROCKET_STOOQ_DIR. It reads full OHLCV and makes no network calls. It is deliberately not filtered by the current HKEX list. Its real date coverage and delisted coverage must be audited from the files supplied by the user.
+
+### Renavon / Webb-site historical registry candidate
+
+The Renavon public website exposes separate listed and delisted share/unit pages with board filters. The stock-code links contain stable issue identifiers; this is essential because the same HKEX stock code can be recycled for another issuer. The open-source repository contains a pricesCSV.asp route backed by historical quotes and an adjustment function.
+
+The complete database dump is not distributed in the public GitHub repository; the website FAQ says to contact the operators for dump files and states that there is no formal API. Automated website access must be respectful. The CSV export route's source code was reviewed, but a real download response has not yet been validated locally. Its exported daily fields do not include an open price, so it cannot by itself support next-session-open executable MFE/MAE labels.
+
+Until the stable issue registry and CSV export have passed a local smoke test, this is documented as a candidate historical base, not as an ingested production data source.
+
+### Optional 369 API
+
+Provider369 reads HK369_API_KEY from the environment. Response parsing is defensive. Provider errors log only a bounded message rather than the complete response payload. The HTTP session is reused for batch downloads and closed after each batch. The adapter rejects a stock list when the API advertises a total larger than the returned list count. Missing amount stays NULL.
 ## Universe modes
 
 - \`current_survivors_backfill\`: current listing snapshot and its available historical bars. Survivor-biased.
@@ -23,7 +47,7 @@ Instrument type classification recognizes common simplified and traditional Chin
 
 ## Raw and normalized prices
 
-Raw provider frames are archived as timestamped Parquet files. Normalized rows keep adjustment type, source and pull timestamp. Missing amount remains NULL. Turnover-rate units are retained as supplied but are not used in v0.1 core features until verified.
+Raw provider frames are archived as timestamped Parquet files. Normalized rows keep adjustment type, logical source, actual provider and pull timestamp. Missing amount remains NULL. Turnover-rate units are retained as supplied but are not used in v0.1 core features until verified.
 
 Corporate actions are not fully modeled in v0.1. MFE/MAE labels use the selected provider adjustment type and are provisional until corporate actions are resolved and a consistent total-return/executable price convention is chosen.
 
