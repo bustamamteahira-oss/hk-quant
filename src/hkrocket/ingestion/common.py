@@ -125,7 +125,7 @@ def call_with_retries(
     raise RuntimeError(f"{label} failed after {max_retries + 1} attempts: {last_error}") from last_error
 
 
-def sync_universe(settings: Settings, source: str = "sina") -> pd.DataFrame:
+def sync_universe(settings: Settings, source: str = "auto") -> pd.DataFrame:
     source = normalize_source_name(source)
     provider = make_universe_provider(source)
     try:
@@ -134,13 +134,23 @@ def sync_universe(settings: Settings, source: str = "sina") -> pd.DataFrame:
                 provider.get_universe, settings.max_retries, settings.retry_backoff_seconds,
                 f"get_universe({provider.name})",
             )
-        except RateLimitError:
-            raise
-        except Exception:
-            if source != "sina":
+        except RateLimitError as exc:
+            LOG.warning(
+                "Official HKEX securities workbook was throttled; switching to Sina's independent current list: %s",
+                exc,
+            )
+            close_provider(provider)
+            provider = AkShareSinaProvider()
+            raw = call_with_retries(
+                provider.get_universe, settings.max_retries, settings.retry_backoff_seconds,
+                f"get_universe({provider.name})",
+            )
+        except Exception as exc:
+            if source == "stooq":
                 raise
             LOG.warning(
-                "Official HKEX securities workbook unavailable; falling back to Sina's current list."
+                "Official HKEX securities workbook unavailable; falling back to Sina's current list: %s",
+                exc,
             )
             close_provider(provider)
             provider = AkShareSinaProvider()
@@ -196,15 +206,21 @@ def fetch_and_store_one(
             )
             return 0
 
+        provider_used = str(getattr(raw, "attrs", {}).get("provider_name", provider.name))
         pulled_at = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        store.save_raw_frame(raw, f"{provider.name}/bars/{code}_{pulled_at}.parquet")
+        store.save_raw_frame(
+            raw,
+            f"{provider_used}/bars/{code}_{pulled_at}.parquet",
+        )
         bars = normalize_bars(raw, code)
         if bars.empty:
             store.set_ingestion_state(
                 code, provider.name, "no_data", rows=0, adjustment_type=adjustment_type
             )
             return 0
-        inserted = store.save_bars(bars, provider.name, adjustment_type)
+        inserted = store.save_bars(
+            bars, provider.name, adjustment_type, provider_used=provider_used
+        )
         store.set_ingestion_state(
             code, provider.name, "success", rows=inserted,
             first_date=bars.trade_date.min(),
