@@ -9,7 +9,7 @@ import pandas as pd
 COLUMN_ALIASES = {
     "trade_date": ["日期", "时间", "date", "trade_date", "datetime", "atdate"],
     "stock_code": ["代码", "证券代码", "股票代码", "stock_code", "code", "symbol"],
-    "name": ["名称", "股票名称", "name", "security_name"],
+    "name": ["名称", "股票名称", "中文名称", "英文名称", "name", "security_name"],
     "open": ["开盘", "开盘价", "open", "opening", "开"],
     "high": ["最高", "最高价", "high", "高"],
     "low": ["最低", "最低价", "low", "低"],
