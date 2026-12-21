@@ -7,6 +7,8 @@ from hkrocket.config import load_settings
 def test_source_aliases_map_to_storage_names():
     assert _provider_name("akshare") == "akshare_eastmoney"
     assert _provider_name("akshare_eastmoney") == "akshare_eastmoney"
+    assert _provider_name("sina") == "akshare_sina"
+    assert _provider_name("stooq") == "stooq_archive"
     assert _provider_name("369") == "provider_369"
     assert _provider_name("provider_369") == "provider_369"
 
