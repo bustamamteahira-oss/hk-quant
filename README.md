@@ -6,14 +6,14 @@
 
 ## 功能
 
-- AKShare / 东方财富当前港股证券清单与日 K 获取。
+- HKEX 官方当前证券清单 + 多源日 K：Tencent → Sina → Eastmoney → TickFlow。
 - 原始响应按 Parquet 留档，标准化数据写入 DuckDB。
 - 五位证券代码标准化、简繁体证券类型提示、未知证券类型保留、失败状态和断点续跑。
 - 数据覆盖与 OHLC、成交额、零成交、重复记录审计。
 - 量价特征：成交额/成交量异动、历史均量、收益、波动、活跃交易日、前高距离等。
 - 次日开盘入场的 10/20/30 日 MFE、MAE 标签；长停牌跳空和窗口内异常间隔单独标记。
 - 放量事件统计，输出事件频率、目标涨幅命中率、Lift、MFE/MAE 分布。
-- 可选 369 数据源 adapter；需自行注册并配置 API Key，默认不调用。
+- 可选 Stooq 本地历史归档、TickFlow SDK 和 369 API adapter。
 
 ## 安装
 
@@ -67,7 +67,11 @@ hkrocket status
 | \`scan\` | 导出全市场最新数据日期的规则型候选 CSV（不是模型概率） |
 | \`status\` | 查看本地库状态 |
 
-所有数据命令统一接受 \`--source akshare\`、\`--source 369\`，也兼容 provider 全名。默认来源读取 \`project.default_source\`。除 \`scan\` 和 \`status\` 外，相关命令支持 \`--dry-run\`。回补默认每个证券请求间隔 1 秒；provider 和 DuckDB 连接在批处理期间复用。成功证券会跳过，\`--force\` 强制重抓，\`--retry-failed\` 重试之前失败的证券。
+所有数据命令接受 --source auto、tencent、sina、eastmoney、tickflow、stooq、369，也兼容 provider 全名。默认来源为 auto，按 Tencent → Sina → Eastmoney → TickFlow 顺序自动回退。TickFlow 是可选依赖；不安装时会自动跳过。Stooq 只读取本地归档，不访问网络。
+
+sync-universe 默认下载 HKEX 官方当前证券清单；如官方表格不可用，则退回 Sina 当前证券列表。HKEX 表格里出现的 Category、Board、Board Lot、ISIN、Currency 字段会保留。
+
+auto 模式的逻辑来源记为 hk_auto，实际 provider 记录在 daily_bars.provider_used，原始响应按实际 provider 分目录归档。遇到 403/429 或明确限流时，该 provider 在本次批处理中熔断，不会继续重试。默认请求间隔 2 秒。成功证券会跳过，--force 强制重抓，--retry-failed 重试失败项。
 
 配置 \`provider.adjustment\` 可选择 provider 支持的价格口径。空字符串在库中统一记为 \`raw\`；设置复权方式后，采集、增量更新、审计、特征和标签查询都会使用同一个 adjustment type。369 adapter 仅支持 raw。
 
@@ -109,11 +113,11 @@ pytest
 
 ## 当前限制
 
-1. 免费主源是 AKShare 封装的东方财富接口，非 SLA 数据源，可能限流、字段变化或暂时不可用。
-2. 当前证券清单回补不包含完整退市证券历史，因此有幸存者偏差。
+1. Tencent、Sina、Eastmoney、TickFlow 都是公开服务或网站接口，没有交易所级 SLA；自动切源降低单点故障，但不保证全市场覆盖或零缺失。
+2. 当前默认股票池仍来自 HKEX 当前证券清单，回补模式有幸存者偏差。Renavon/Webb-site 的历史发行/退市清单是下一阶段候选底座，尚未导入。
 3. 证券类型分类是简繁体名称规则提示；仅依赖代码段会误伤普通股，因此代码不会单独触发剔除。无法确认的证券仍需权威主数据核验。
-4. 换手率在 v0.1 保留 provider 原始单位，不进入核心特征；确认单位后方可使用。
-5. 尚未接入历史自由流通股本、公告点时数据、估值、股息、回购和公司行动。
+4. Tencent 未提供经验证的成交额时，amount 保留 NULL；不以 close × volume 合成。
+5. Webb-site 的 issueID / 公司行动数据是历史底座候选；公开页面可查，但完整数据库 dump 需联系运营方，CSV 导出尚未做本地下载验证。
 6. MFE/MAE 是路径机会指标，不是保证能按目标价成交的利润；未建模价差、滑点、停牌复牌的全部细节和订单冲击。
 7. \`update-daily\` 面向当前股票池，建议收盘后运行，不是实时行情服务。
 8. 事件研究是描述性样本内统计，不是 walk-forward 模型验证。
