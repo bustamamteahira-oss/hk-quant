@@ -240,10 +240,13 @@ def test_tickflow_provider_normalizes_timestamp_and_metadata():
 def test_auto_fallback_skips_ohlcv_only_provider_for_amount_complete_source(monkeypatch):
     from hkrocket.providers import fallback
 
+    tencent_calls = []
+
     class TencentProvider:
         name = "tencent_finance"
 
         def get_daily_bars(self, *args, **kwargs):
+            tencent_calls.append(True)
             return pd.DataFrame({
                 "date": ["2024-01-02"], "open": [1.0], "high": [1.2],
                 "low": [0.9], "close": [1.1], "volume": [1000],
@@ -264,6 +267,7 @@ def test_auto_fallback_skips_ohlcv_only_provider_for_amount_complete_source(monk
     result = provider.get_daily_bars("00700", date(2024, 1, 1), date(2024, 1, 3))
     assert result.attrs["provider_name"] == "akshare_sina"
     assert result.amount.tolist() == [1100]
+    assert tencent_calls == []
 
 
 
