@@ -72,6 +72,9 @@ class AutoFallbackProvider:
         )
 
     def get_daily_bars(self, stock_code, start_date, end_date, adjustment=""):
+        if len(self._disabled) >= len(self.order):
+            summary = " | ".join(f"{key}: {value}" for key, value in self._disabled.items())
+            raise RateLimitError(f"All auto data providers are disabled for this run: {summary}")
         failures: list[str] = []
         saw_rate_limit = False
         for key in self.order:
@@ -127,7 +130,9 @@ class AutoFallbackProvider:
         if failures and all("no_data" in failure for failure in failures):
             return pd.DataFrame()
         summary = " | ".join(failures)
-        if saw_rate_limit and all(key in self._disabled for key in self.order):
+        if (saw_rate_limit or any("rate-limited" in value for value in self._disabled.values())) and all(
+            key in self._disabled for key in self.order
+        ):
             raise RateLimitError(
                 f"All auto data providers are temporarily unavailable or rate-limited: {summary}"
             )
