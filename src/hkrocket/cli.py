@@ -236,7 +236,16 @@ def _run(args: argparse.Namespace) -> int:
         source_name = _provider_name(_selected_source(args, settings))
         adjustment_type = settings.adjustment or "raw"
         if args.dry_run:
-            print(f"Would audit {source_name}/{adjustment_type} bars and sample {args.sample_size} securities.")
+            if args.codes_file:
+                manifest_codes = read_codes_file(args.codes_file)
+                with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+                    manifest_codes = validate_candidate_codes(store, manifest_codes)
+                print(
+                    f"Would audit {source_name}/{adjustment_type} bars for "
+                    f"{len(manifest_codes)} manifest securities."
+                )
+            else:
+                print(f"Would audit {source_name}/{adjustment_type} bars and sample {args.sample_size} securities.")
             return 0
         stock_codes = None
         report_tag = None
