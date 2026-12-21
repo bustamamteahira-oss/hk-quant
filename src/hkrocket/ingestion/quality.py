@@ -50,19 +50,24 @@ def audit_bars(
     return row
 
 
+def _safe_int(value: object) -> int:
+    """Convert nullable aggregate values (including NaN) to an integer."""
+    return 0 if value is None or pd.isna(value) else int(value)
+
+
 def _format_report(summary: dict, per_security: pd.DataFrame) -> str:
     lines = [
         "# Daily bar data quality report", "",
         f"- Universe mode: [{summary['universe_mode']}]",
         f"- Adjustment type: [{summary['adjustment_type']}]",
-        f"- Securities: {int(summary.get('securities') or 0):,}",
-        f"- Rows: {int(summary.get('rows') or 0):,}",
+        f"- Securities: {_safe_int(summary.get('securities')):,}",
+        f"- Rows: {_safe_int(summary.get('rows')):,}",
         f"- Date range: {summary.get('first_date')} to {summary.get('last_date')}",
         f"- Amount coverage: {summary.get('amount_coverage', 0):.2%}",
-        f"- Duplicate rows: {int(summary.get('duplicate_rows') or 0):,}",
-        f"- Invalid OHLC rows: {int(summary.get('invalid_ohlc_rows') or 0):,}",
-        f"- Negative activity rows: {int(summary.get('negative_activity_rows') or 0):,}",
-        f"- Zero-volume rows: {int(summary.get('zero_volume_rows') or 0):,}", "",
+        f"- Duplicate rows: {_safe_int(summary.get('duplicate_rows')):,}",
+        f"- Invalid OHLC rows: {_safe_int(summary.get('invalid_ohlc_rows')):,}",
+        f"- Negative activity rows: {_safe_int(summary.get('negative_activity_rows')):,}",
+        f"- Zero-volume rows: {_safe_int(summary.get('zero_volume_rows')):,}", "",
         "## Interpretation", "",
         "This report covers ingested provider data. The default universe is a current listing snapshot backfilled historically and is survivor-biased, not a point-in-time universe.",
         "Missing amount values remain NULL; amount is never synthesized from close × volume.", "",
