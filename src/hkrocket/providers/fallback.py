@@ -85,8 +85,9 @@ class AutoFallbackProvider:
                 if frame is None or frame.empty:
                     failures.append(f"{key}: no_data")
                     continue
+                attrs = dict(getattr(frame, "attrs", {}))
                 frame = pd.DataFrame(frame).copy()
-                frame.attrs.update(getattr(frame, "attrs", {}))
+                frame.attrs.update(attrs)
                 frame.attrs["provider_name"] = provider.name
                 self._consecutive_errors[key] = 0
                 LOG.info(
