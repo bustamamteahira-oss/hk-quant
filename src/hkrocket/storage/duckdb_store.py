@@ -451,11 +451,11 @@ class DuckDBStore:
         return len(data)
 
     def latest_bar_date(self, stock_code: str, source: str, adjustment_type: str = "raw"):
-        row = self.conn.execute("""
+        rows = self.conn.execute("""
             SELECT MAX(trade_date) FROM daily_bars
             WHERE stock_code = ? AND source = ? AND adjustment_type = ?
-        """, [stock_code, source, adjustment_type or "raw"]).fetchone()
-        return row[0] if row else None
+        """, [stock_code, source, adjustment_type or "raw"]).fetchall()
+        return rows[0][0] if rows else None
 
     def set_ingestion_state(
         self, stock_code: str, source: str, status: str, rows: int | None = None,
@@ -482,12 +482,12 @@ class DuckDBStore:
     def get_ingestion_status(
         self, stock_code: str, source: str, adjustment_type: str = "raw"
     ) -> str | None:
-        row = self.conn.execute(
+        rows = self.conn.execute(
             "SELECT status FROM ingestion_state "
             "WHERE stock_code = ? AND source = ? AND adjustment_type = ?",
             [stock_code, source, adjustment_type or "raw"],
-        ).fetchone()
-        return row[0] if row else None
+        ).fetchall()
+        return rows[0][0] if rows else None
 
     def query_df(self, sql: str, params: list[Any] | None = None) -> pd.DataFrame:
         return self.conn.execute(sql, params or []).df()
