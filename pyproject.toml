@@ -22,6 +22,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0.0", "ruff>=0.5.0"]
+tickflow = ["tickflow>=0.1.27"]
 
 [project.scripts]
 hkrocket = "hkrocket.cli:main"
