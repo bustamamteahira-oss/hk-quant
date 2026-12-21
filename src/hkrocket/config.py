@@ -20,7 +20,7 @@ class Settings:
     max_retries: int = 3
     retry_backoff_seconds: float = 2.0
     default_start_date: str = "2000-01-01"
-    default_source: str = "sina"
+    default_source: str = "auto"
     adjustment: str = ""
     universe_mode: str = "current_survivors_backfill"
     rolling_windows: tuple[int, ...] = (20, 60)
