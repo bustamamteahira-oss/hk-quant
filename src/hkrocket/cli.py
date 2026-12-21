@@ -138,7 +138,7 @@ def _run(args: argparse.Namespace) -> int:
             return 0
         counts = update_daily(settings, source=source, lookback_days=args.lookback_days)
         print(counts)
-        return 0 if counts["failed"] == 0 else 2
+        return 0 if counts["failed"] == 0 and counts.get("rate_limited", 0) == 0 else 2
 
     if args.command == "audit-bars":
         source_name = _provider_name(_selected_source(args, settings))
