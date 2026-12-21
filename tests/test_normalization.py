@@ -57,3 +57,27 @@ def test_normalize_universe_applies_name_and_code_hints():
     assert result.instrument_type.tolist() == [
         "ordinary_candidate", "review_required", "warrant_or_cbbc"
     ]
+
+
+def test_official_hkex_category_and_listing_metadata_take_precedence():
+    frame = pd.DataFrame(
+        {
+            "Stock Code": ["700", "12345", "2800"],
+            "Name of Securities": ["Tencent Holdings", "Example Warrant", "Tracker Fund"],
+            "Category": ["Equity", "Warrant", "ETF"],
+            "Board": ["Main Board", "GEM", "Main Board"],
+            "Board Lot": ["100", "10000", "500"],
+            "ISIN": ["KYG875721634", "HK0000000001", "HK2800000000"],
+            "Currency": ["HKD", "HKD", "HKD"],
+        }
+    )
+    result = normalize_universe(frame)
+    assert result.stock_code.tolist() == ["00700", "12345", "02800"]
+    assert result.instrument_type.tolist() == [
+        "ordinary_candidate", "warrant_or_cbbc", "etf"
+    ]
+    assert result.board.tolist() == ["Main Board", "GEM", "Main Board"]
+    assert result.security_category.tolist() == ["Equity", "Warrant", "ETF"]
+    assert result.board_lot.tolist() == [100, 10000, 500]
+    assert result.isin.iloc[0] == "KYG875721634"
+    assert result.currency.tolist() == ["HKD", "HKD", "HKD"]
