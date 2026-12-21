@@ -182,3 +182,16 @@ def test_legacy_daily_bars_schema_migrates_with_provider_provenance_column(tmp_p
         assert store.save_bars(
             _bar("2024-01-02"), "hk_auto", provider_used="akshare_sina"
         ) == 1
+
+
+def test_scalar_reads_release_duckdb_connection_before_next_upsert(tmp_path):
+    with DuckDBStore(tmp_path / "research.duckdb", tmp_path / "raw") as store:
+        store.set_ingestion_state("00001", "test", "success", rows=1)
+        assert store.get_ingestion_status("00001", "test") == "success"
+
+        # The status lookup must not leave an unfinished result on the shared connection.
+        assert store.save_bars(_bar("2024-01-02"), "test") == 1
+
+        # The max-date lookup must also fully consume its result before another write.
+        assert store.latest_bar_date("00001", "test").isoformat() == "2024-01-02"
+        assert store.save_bars(_bar("2024-01-03"), "test") == 1
