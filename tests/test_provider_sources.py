@@ -171,13 +171,13 @@ def test_auto_fallback_switches_provider_and_records_actual_source(monkeypatch):
     from hkrocket.providers import fallback
 
     class ThrottledProvider:
-        name = "tencent_finance"
+        name = "akshare_sina"
 
         def get_daily_bars(self, *args, **kwargs):
             raise RateLimitError("HTTP 429")
 
     class BackupProvider:
-        name = "akshare_sina"
+        name = "akshare_eastmoney"
 
         def get_daily_bars(self, *args, **kwargs):
             return pd.DataFrame(
@@ -192,13 +192,13 @@ def test_auto_fallback_switches_provider_and_records_actual_source(monkeypatch):
                 }
             )
 
-    monkeypatch.setitem(fallback._SOURCE_FACTORIES, "tencent", ThrottledProvider)
-    monkeypatch.setitem(fallback._SOURCE_FACTORIES, "sina", BackupProvider)
+    monkeypatch.setitem(fallback._SOURCE_FACTORIES, "sina", ThrottledProvider)
+    monkeypatch.setitem(fallback._SOURCE_FACTORIES, "eastmoney", BackupProvider)
     provider = AutoFallbackProvider()
     result = provider.get_daily_bars("00700", date(2024, 1, 1), date(2024, 1, 3))
 
-    assert result.attrs["provider_name"] == "akshare_sina"
-    assert "tencent" in provider.disabled_sources
+    assert result.attrs["provider_name"] == "akshare_eastmoney"
+    assert "sina" in provider.disabled_sources
     assert result.close.tolist() == [1.1]
 
 
