@@ -11,11 +11,15 @@ from .features.price_volume import compute_features_for_security
 from .ingestion import audit_bars, backfill_bars, sync_universe, update_daily
 from .ingestion.common import normalize_source_name, provider_storage_name
 from .labels.mfe_mae import compute_labels_for_security
+from .providers.base import RateLimitError
 from .research.event_study import run_event_study, write_event_study_report
 from .storage.duckdb_store import DuckDBStore
 
 
-SOURCE_CHOICES = ["akshare", "369", "akshare_eastmoney", "provider_369"]
+SOURCE_CHOICES = [
+    "sina", "akshare_sina", "eastmoney", "akshare", "akshare_eastmoney",
+    "stooq", "stooq_archive", "369", "provider_369",
+]
 
 
 def _date(value: str) -> date:
@@ -122,7 +126,7 @@ def _run(args: argparse.Namespace) -> int:
             force=args.force, retry_failed=args.retry_failed,
         )
         print(counts)
-        return 0 if counts["failed"] == 0 else 2
+        return 0 if counts["failed"] == 0 and counts.get("rate_limited", 0) == 0 else 2
 
     if args.command == "update-daily":
         source = _selected_source(args, settings)
@@ -328,6 +332,9 @@ def main() -> None:
     )
     try:
         raise SystemExit(_run(args))
+    except RateLimitError as exc:
+        logging.getLogger(__name__).error("%s", exc)
+        raise SystemExit(2) from exc
     except KeyboardInterrupt:
         logging.getLogger(__name__).warning("Interrupted. Progress is persisted; rerun to resume.")
         raise SystemExit(130)
