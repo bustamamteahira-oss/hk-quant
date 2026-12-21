@@ -6,6 +6,8 @@ import re
 import pandas as pd
 import requests
 
+from .base import RateLimitError
+
 
 class HKEXSecuritiesListProvider:
     """Download the official HKEX current List of Securities workbook."""
@@ -35,6 +37,10 @@ class HKEXSecuritiesListProvider:
 
     def get_universe(self) -> pd.DataFrame:
         response = self.session.get(self.url, timeout=self.timeout)
+        if response.status_code in (403, 429):
+            raise RateLimitError(
+                f"HKEX securities workbook returned HTTP {response.status_code}"
+            )
         response.raise_for_status()
         workbook = pd.ExcelFile(BytesIO(response.content))
         for sheet_name in workbook.sheet_names:
