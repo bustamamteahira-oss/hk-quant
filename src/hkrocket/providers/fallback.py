@@ -11,6 +11,7 @@ from .provider_369 import Provider369
 from .stooq_archive import StooqArchiveProvider
 from .tencent_hk import TencentHKProvider
 from .tickflow_hk import TickFlowHKProvider
+from ..normalization import invalid_ohlc_mask, normalize_bars
 
 LOG = logging.getLogger(__name__)
 
@@ -98,9 +99,41 @@ class AutoFallbackProvider:
                 frame.attrs.update(attrs)
                 frame.attrs["provider_name"] = provider.name
                 self._consecutive_errors[key] = 0
-                has_amount = "amount" in frame.columns and pd.to_numeric(
-                    frame["amount"], errors="coerce"
-                ).notna().any()
+
+                # Validate normalized OHLC before considering amount completeness.
+                normalized = normalize_bars(frame, stock_code)
+                if normalized.empty:
+                    saw_nonempty_error = True
+                    failures.append(f"{key}: response contains no normalizable OHLC rows")
+                    LOG.warning(
+                        "Auto data route rejected %s for %s: no normalizable OHLC rows",
+                        provider.name,
+                        stock_code,
+                    )
+                    continue
+                invalid_mask = invalid_ohlc_mask(normalized)
+                invalid_count = int(invalid_mask.sum())
+                if invalid_count:
+                    saw_nonempty_error = True
+                    invalid_dates = (
+                        normalized.loc[invalid_mask, "trade_date"]
+                        .astype(str)
+                        .head(5)
+                        .tolist()
+                    )
+                    failures.append(
+                        f"{key}: rejected {invalid_count} OHLC-invalid rows at {invalid_dates}"
+                    )
+                    LOG.warning(
+                        "Auto data route rejected %s for %s: %s OHLC-invalid rows at %s",
+                        provider.name,
+                        stock_code,
+                        invalid_count,
+                        invalid_dates,
+                    )
+                    continue
+
+                has_amount = normalized["amount"].notna().any()
                 if not has_amount:
                     if first_usable_without_amount is None:
                         first_usable_without_amount = frame

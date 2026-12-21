@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import pandas as pd
 
 from ..config import Settings
+from ..normalization import OHLC_PRICE_TOLERANCE
 from ..storage.duckdb_store import DuckDBStore
 
 
@@ -15,13 +16,19 @@ def audit_bars(
     adjustment_type: str | None = None,
 ) -> dict:
     adjustment_type = adjustment_type or settings.adjustment or "raw"
+    tolerance = OHLC_PRICE_TOLERANCE
+    invalid_condition = (
+        f"low > high + {tolerance} OR open < low - {tolerance} "
+        f"OR open > high + {tolerance} OR close < low - {tolerance} "
+        f"OR close > high + {tolerance}"
+    )
     with DuckDBStore(settings.db_path, settings.raw_dir) as store:
-        summary = store.query_df("""
+        summary = store.query_df(f"""
             SELECT COUNT(*) AS rows, COUNT(DISTINCT stock_code) AS securities,
                    COUNT(*) - COUNT(DISTINCT stock_code || '|' || CAST(trade_date AS VARCHAR)) AS duplicate_rows,
                    SUM(CASE WHEN amount IS NOT NULL THEN 1 ELSE 0 END) AS amount_rows,
                    SUM(CASE WHEN volume = 0 THEN 1 ELSE 0 END) AS zero_volume_rows,
-                   SUM(CASE WHEN low > high OR open < low OR open > high OR close < low OR close > high THEN 1 ELSE 0 END) AS invalid_ohlc_rows,
+                   SUM(CASE WHEN {invalid_condition} THEN 1 ELSE 0 END) AS invalid_ohlc_rows,
                    SUM(CASE WHEN volume < 0 OR (amount IS NOT NULL AND amount < 0) THEN 1 ELSE 0 END) AS negative_activity_rows,
                    MIN(trade_date) AS first_date, MAX(trade_date) AS last_date
             FROM daily_bars WHERE source = ? AND adjustment_type = ?
@@ -33,12 +40,19 @@ def audit_bars(
             FROM daily_bars WHERE source = ? AND adjustment_type = ?
             GROUP BY stock_code ORDER BY stock_code
         """, [source, adjustment_type])
+        invalid_rows = store.query_df(f"""
+            SELECT stock_code, trade_date, provider_used, open, high, low, close, volume, amount
+            FROM daily_bars
+            WHERE source = ? AND adjustment_type = ? AND ({invalid_condition})
+            ORDER BY stock_code, trade_date
+        """, [source, adjustment_type])
         if sample_size and len(per_security) > sample_size:
             per_security = per_security.sample(sample_size, random_state=17).sort_values("stock_code")
 
     settings.reports_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     per_security.to_csv(settings.reports_dir / f"bar_coverage_{stamp}.csv", index=False)
+    invalid_rows.to_csv(settings.reports_dir / "invalid_ohlc_latest.csv", index=False)
     row = summary.iloc[0].to_dict()
     for key in (
         "rows", "securities", "duplicate_rows", "amount_rows", "zero_volume_rows",
@@ -72,6 +86,8 @@ def _format_report(summary: dict, per_security: pd.DataFrame) -> str:
         f"- Amount coverage: {summary.get('amount_coverage', 0):.2%}",
         f"- Duplicate rows: {_safe_int(summary.get('duplicate_rows')):,}",
         f"- Invalid OHLC rows: {_safe_int(summary.get('invalid_ohlc_rows')):,}",
+        f"- OHLC floating-point tolerance: {OHLC_PRICE_TOLERANCE:g}",
+        f"- Invalid OHLC detail: invalid_ohlc_latest.csv ({_safe_int(summary.get('invalid_ohlc_rows')):,} rows)",
         f"- Negative activity rows: {_safe_int(summary.get('negative_activity_rows')):,}",
         f"- Zero-volume rows: {_safe_int(summary.get('zero_volume_rows')):,}", "",
         "## Interpretation", "",

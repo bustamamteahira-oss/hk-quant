@@ -264,3 +264,51 @@ def test_auto_fallback_skips_ohlcv_only_provider_for_amount_complete_source(monk
     result = provider.get_daily_bars("00700", date(2024, 1, 1), date(2024, 1, 3))
     assert result.attrs["provider_name"] == "akshare_sina"
     assert result.amount.tolist() == [1100]
+
+
+
+def test_auto_fallback_rejects_amount_complete_provider_with_invalid_ohlc(monkeypatch):
+    from hkrocket.providers import fallback
+
+    class TencentProvider:
+        name = "tencent_finance"
+
+        def get_daily_bars(self, *args, **kwargs):
+            return pd.DataFrame({
+                "date": ["2024-01-02"], "open": [1.0], "high": [1.2],
+                "low": [0.9], "close": [1.1], "volume": [1000],
+            })
+
+    class InvalidSinaProvider:
+        name = "akshare_sina"
+
+        def get_daily_bars(self, *args, **kwargs):
+            return pd.DataFrame({
+                "date": ["2024-01-02"], "open": [1.25], "high": [1.2],
+                "low": [0.9], "close": [1.1], "volume": [1000], "amount": [1100],
+            })
+
+    class NoDataProvider:
+        def __init__(self, name):
+            self.name = name
+
+        def get_daily_bars(self, *args, **kwargs):
+            return pd.DataFrame()
+
+    monkeypatch.setitem(fallback._SOURCE_FACTORIES, "tencent", TencentProvider)
+    monkeypatch.setitem(fallback._SOURCE_FACTORIES, "sina", InvalidSinaProvider)
+    monkeypatch.setitem(
+        fallback._SOURCE_FACTORIES, "eastmoney", lambda: NoDataProvider("akshare_eastmoney")
+    )
+    monkeypatch.setitem(
+        fallback._SOURCE_FACTORIES, "tickflow", lambda: NoDataProvider("tickflow_free")
+    )
+
+    provider = AutoFallbackProvider()
+    result = provider.get_daily_bars("00700", date(2024, 1, 1), date(2024, 1, 3))
+
+    assert result.attrs["provider_name"] == "tencent_finance"
+    normalized = normalize_bars(result, "00700")
+    assert normalized.open.tolist() == [1.0]
+    assert normalized.high.tolist() == [1.2]
+    assert normalized.amount.isna().all()

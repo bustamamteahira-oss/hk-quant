@@ -2,6 +2,7 @@ import pandas as pd
 
 from hkrocket.normalization import (
     classify_instrument,
+    invalid_ohlc_mask,
     normalize_bars,
     normalize_stock_code,
     normalize_universe,
@@ -87,3 +88,16 @@ def test_official_hkex_category_and_listing_metadata_take_precedence():
 def test_structured_hkex_categories_are_classified_after_whitespace_normalization():
     assert classify_instrument("Fund", "02800", "Exchange Traded Products") == "etf"
     assert classify_instrument("Property trust", "00823", "Real Estate Investment Trust") == "reit"
+
+
+
+def test_invalid_ohlc_mask_tolerates_tiny_float_error_but_rejects_real_violation():
+    frame = pd.DataFrame(
+        {
+            "open": [161.50, 26.58],
+            "high": [162.60, 26.48],
+            "low": [160.20, 25.98],
+            "close": [162.60001, 26.20],
+        }
+    )
+    assert invalid_ohlc_mask(frame).tolist() == [False, True]

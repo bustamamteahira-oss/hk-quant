@@ -6,6 +6,10 @@ from typing import Any
 import pandas as pd
 
 
+# Absolute price tolerance for floating-point serialization noise (HKD).
+OHLC_PRICE_TOLERANCE = 1e-4
+
+
 COLUMN_ALIASES = {
     "trade_date": ["日期", "时间", "date", "trade_date", "datetime", "atdate"],
     "stock_code": ["代码", "证券代码", "股票代码", "stock_code", "stock code", "stockcode", "security code", "code", "symbol"],
@@ -191,3 +195,30 @@ def normalize_bars(frame: pd.DataFrame, stock_code: str) -> pd.DataFrame:
     output = output.dropna(subset=["trade_date", "open", "high", "low", "close", "volume"])
     output["volume"] = output["volume"].round().astype("int64")
     return output.sort_values("trade_date").drop_duplicates("trade_date", keep="last")[columns_out].reset_index(drop=True)
+
+
+
+def invalid_ohlc_mask(
+    frame: pd.DataFrame, tolerance: float = OHLC_PRICE_TOLERANCE
+) -> pd.Series:
+    """Return rows whose OHLC prices violate the daily-bar range beyond float tolerance."""
+    if tolerance < 0:
+        raise ValueError("OHLC tolerance must be non-negative")
+    if frame.empty:
+        return pd.Series(False, index=frame.index, dtype=bool)
+    required = {"open", "high", "low", "close"}
+    missing = required - set(frame.columns)
+    if missing:
+        raise ValueError(f"OHLC frame is missing columns: {sorted(missing)}")
+    prices = {
+        column: pd.to_numeric(frame[column], errors="coerce")
+        for column in required
+    }
+    invalid = (
+        (prices["low"] > prices["high"] + tolerance)
+        | (prices["open"] < prices["low"] - tolerance)
+        | (prices["open"] > prices["high"] + tolerance)
+        | (prices["close"] < prices["low"] - tolerance)
+        | (prices["close"] > prices["high"] + tolerance)
+    )
+    return invalid.fillna(True).astype(bool)
