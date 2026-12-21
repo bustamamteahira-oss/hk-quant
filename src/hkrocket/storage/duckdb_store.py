@@ -65,26 +65,46 @@ class DuckDBStore:
             self.conn.execute("ROLLBACK")
             raise
 
+    def _ensure_column(self, table: str, column: str, sql_type: str) -> None:
+        columns = {
+            row[1]
+            for row in self.conn.execute(f"PRAGMA table_info('{table}')").fetchall()
+        }
+        if column not in columns:
+            self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {sql_type}")
+
     def _init_schema(self) -> None:
         self.conn.execute("""
             CREATE TABLE IF NOT EXISTS security_master (
                 stock_code VARCHAR PRIMARY KEY, name VARCHAR, board VARCHAR, instrument_type VARCHAR,
-                first_seen DATE, last_seen DATE, source VARCHAR, updated_at TIMESTAMP
+                first_seen DATE, last_seen DATE, source VARCHAR, updated_at TIMESTAMP,
+                security_category VARCHAR, board_lot BIGINT, isin VARCHAR, currency VARCHAR
             )
         """)
         self.conn.execute("""
             CREATE TABLE IF NOT EXISTS universe_snapshot (
                 stock_code VARCHAR, name VARCHAR, snapshot_date DATE, instrument_type VARCHAR,
-                source VARCHAR, universe_mode VARCHAR
+                source VARCHAR, universe_mode VARCHAR, security_category VARCHAR,
+                board_lot BIGINT, isin VARCHAR, currency VARCHAR
             )
         """)
         self.conn.execute("""
             CREATE TABLE IF NOT EXISTS daily_bars (
                 stock_code VARCHAR, trade_date DATE, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE,
                 volume BIGINT, amount DOUBLE, turnover_rate DOUBLE, adjustment_type VARCHAR,
-                source VARCHAR, pulled_at TIMESTAMP
+                source VARCHAR, pulled_at TIMESTAMP, provider_used VARCHAR
             )
         """)
+        # Additive migrations keep existing local databases usable.
+        self._ensure_column("security_master", "security_category", "VARCHAR")
+        self._ensure_column("security_master", "board_lot", "BIGINT")
+        self._ensure_column("security_master", "isin", "VARCHAR")
+        self._ensure_column("security_master", "currency", "VARCHAR")
+        self._ensure_column("universe_snapshot", "security_category", "VARCHAR")
+        self._ensure_column("universe_snapshot", "board_lot", "BIGINT")
+        self._ensure_column("universe_snapshot", "isin", "VARCHAR")
+        self._ensure_column("universe_snapshot", "currency", "VARCHAR")
+        self._ensure_column("daily_bars", "provider_used", "VARCHAR")
         self._create_ingestion_state_table()
         self._migrate_ingestion_state()
         self.conn.execute("""
@@ -124,6 +144,15 @@ class DuckDBStore:
         """Idempotently replace one provider's snapshot for a given date."""
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         snap = frame.copy()
+        optional_defaults = {
+            "security_category": None,
+            "board_lot": None,
+            "isin": None,
+            "currency": None,
+        }
+        for column, default in optional_defaults.items():
+            if column not in snap.columns:
+                snap[column] = default
         snap["snapshot_date"] = snapshot_date
         snap["source"] = source
         snap["universe_mode"] = universe_mode
@@ -135,19 +164,34 @@ class DuckDBStore:
                 [snapshot_date, source],
             )
             self.conn.execute("""
-                INSERT INTO universe_snapshot
-                SELECT stock_code, name, snapshot_date, instrument_type, source, universe_mode FROM _universe_df
+                INSERT INTO universe_snapshot (
+                    stock_code, name, snapshot_date, instrument_type, source, universe_mode,
+                    security_category, board_lot, isin, currency
+                )
+                SELECT
+                    stock_code, name, snapshot_date, instrument_type, source, universe_mode,
+                    security_category, board_lot, isin, currency
+                FROM _universe_df
             """)
             self.conn.execute("""
                 UPDATE security_master AS sm
                 SET name = u.name, board = u.board, instrument_type = u.instrument_type,
+                    security_category = COALESCE(u.security_category, sm.security_category),
+                    board_lot = COALESCE(u.board_lot, sm.board_lot),
+                    isin = COALESCE(u.isin, sm.isin),
+                    currency = COALESCE(u.currency, sm.currency),
                     last_seen = ?, source = ?, updated_at = ?
                 FROM _universe_df AS u
                 WHERE sm.stock_code = u.stock_code
             """, [snapshot_date, source, now])
             self.conn.execute("""
-                INSERT INTO security_master
-                SELECT u.stock_code, u.name, u.board, u.instrument_type, ?, ?, ?, ?
+                INSERT INTO security_master (
+                    stock_code, name, board, instrument_type, first_seen, last_seen, source,
+                    updated_at, security_category, board_lot, isin, currency
+                )
+                SELECT
+                    u.stock_code, u.name, u.board, u.instrument_type, ?, ?, ?, ?,
+                    u.security_category, u.board_lot, u.isin, u.currency
                 FROM _universe_df AS u
                 WHERE NOT EXISTS (SELECT 1 FROM security_master sm WHERE sm.stock_code = u.stock_code)
             """, [snapshot_date, snapshot_date, source, now])
@@ -172,7 +216,13 @@ class DuckDBStore:
             """).fetchall()
         return [row[0] for row in rows]
 
-    def save_bars(self, frame: pd.DataFrame, source: str, adjustment_type: str = "raw") -> int:
+    def save_bars(
+        self,
+        frame: pd.DataFrame,
+        source: str,
+        adjustment_type: str = "raw",
+        provider_used: str | None = None,
+    ) -> int:
         """Atomically upsert only dates actually returned in this batch.
 
         Exact-key replacement is safer than deleting a min/max date range: an incomplete
@@ -186,9 +236,10 @@ class DuckDBStore:
         data["adjustment_type"] = normalized_adjustment
         data["source"] = source
         data["pulled_at"] = now
+        data["provider_used"] = provider_used or source
         fields = [
             "stock_code", "trade_date", "open", "high", "low", "close", "volume", "amount",
-            "turnover_rate", "adjustment_type", "source", "pulled_at",
+            "turnover_rate", "adjustment_type", "source", "pulled_at", "provider_used",
         ]
         data = data[fields]
         data = data.sort_values(["stock_code", "trade_date"]).drop_duplicates(
@@ -207,7 +258,16 @@ class DuckDBStore:
                       AND daily_bars.adjustment_type = _bars_df.adjustment_type
                 )
             """)
-            self.conn.execute("INSERT INTO daily_bars SELECT * FROM _bars_df")
+            self.conn.execute("""
+                INSERT INTO daily_bars (
+                    stock_code, trade_date, open, high, low, close, volume, amount,
+                    turnover_rate, adjustment_type, source, pulled_at, provider_used
+                )
+                SELECT
+                    stock_code, trade_date, open, high, low, close, volume, amount,
+                    turnover_rate, adjustment_type, source, pulled_at, provider_used
+                FROM _bars_df
+            """)
             self.conn.execute("COMMIT")
         except Exception:
             self.conn.execute("ROLLBACK")
