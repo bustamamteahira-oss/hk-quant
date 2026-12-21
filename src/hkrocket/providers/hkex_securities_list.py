@@ -84,7 +84,7 @@ class HKEXSecuritiesListProvider:
 
             optional_columns = {
                 "category": find_column("category", "securitycategory", "type"),
-                "board": find_column("board", "listingboard", "market"),
+                "board": find_column("board", "listingboard", "market", "sub-category", "subcategory"),
                 "board_lot": find_column("boardlot", "boardlotsize", "boardlotshares"),
                 "isin": find_column("isin", "isin code"),
                 "currency": find_column("currency", "tradingcurrency", "issuecurrency"),
@@ -97,10 +97,10 @@ class HKEXSecuritiesListProvider:
             for row_index, (raw_code, raw_name) in enumerate(
                 zip(frame.iloc[:, code_index], frame.iloc[:, name_index])
             ):
-                match = re.search(r"\d{1,5}", str(raw_code))
-                if not match:
+                code_value = re.sub(r"\.0+$", "", clean(raw_code))
+                if not re.fullmatch(r"\d{1,5}", code_value):
                     continue
-                record = {"代码": match.group(0), "名称": clean(raw_name)}
+                record = {"代码": code_value, "名称": clean(raw_name)}
                 for target, column in optional_columns.items():
                     record[target] = clean(frame.iloc[row_index][column]) if column is not None else None
                 rows.append(record)
