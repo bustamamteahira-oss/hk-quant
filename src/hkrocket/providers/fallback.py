@@ -51,8 +51,8 @@ class AutoFallbackProvider:
     """
 
     name = "hk_auto"
-    # Prefer sources that include traded value; Tencent remains an OHLCV fallback.
-    order = ("sina", "eastmoney", "tencent", "tickflow")
+    # Continue past OHLCV-only results so amount-complete sources can be preferred.
+    order = ("tencent", "sina", "eastmoney", "tickflow")
 
     def __init__(self) -> None:
         self._instances = {}
