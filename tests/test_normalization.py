@@ -79,5 +79,5 @@ def test_official_hkex_category_and_listing_metadata_take_precedence():
     assert result.board.tolist() == ["Main Board", "GEM", "Main Board"]
     assert result.security_category.tolist() == ["Equity", "Warrant", "ETF"]
     assert result.board_lot.tolist() == [100, 10000, 500]
-    assert result.isin.iloc[0] == "KYG875721634"
+    assert result["isin"].iloc[0] == "KYG875721634"
     assert result.currency.tolist() == ["HKD", "HKD", "HKD"]
