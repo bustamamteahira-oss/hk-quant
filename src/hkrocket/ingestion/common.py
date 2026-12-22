@@ -234,7 +234,8 @@ def fetch_and_store_one(
 
         if raw.empty:
             store.set_ingestion_state(
-                code, provider.name, "no_data", rows=0, adjustment_type=adjustment_type
+                code, provider.name, "no_data", rows=0, adjustment_type=adjustment_type,
+                requested_start_date=start_date, requested_end_date=end_date,
             )
             return 0
 
@@ -247,7 +248,8 @@ def fetch_and_store_one(
         bars = normalize_bars(raw, code)
         if bars.empty:
             store.set_ingestion_state(
-                code, provider.name, "no_data", rows=0, adjustment_type=adjustment_type
+                code, provider.name, "no_data", rows=0, adjustment_type=adjustment_type,
+                requested_start_date=start_date, requested_end_date=end_date,
             )
             return 0
         if "adj_close" in raw.columns:
@@ -272,6 +274,8 @@ def fetch_and_store_one(
             last_date=bars.trade_date.max(),
             last_error=None,
             adjustment_type=adjustment_type,
+            requested_start_date=start_date,
+            requested_end_date=end_date,
         )
         return inserted
     finally:

@@ -110,8 +110,10 @@ def sync_hkex_quotations(
                 continue
             dated_files.append((trade_date, board, archive_version_sort_key(path), path))
         dated_files.sort(key=lambda item: (item[0], item[1], item[2]))
+        total_files = len(dated_files)
         with DuckDBStore(settings.db_path, settings.raw_dir) as store:
-            for trade_date, board, _, path in dated_files:
+            for done_files, (trade_date, board, _, path) in enumerate(dated_files, start=1):
+                t0 = time.monotonic()
                 html = path.read_bytes().decode("iso-8859-1", errors="replace")
                 parsed = parse_daily_quotation_html(
                     html, trade_date, board, raw_file_path=str(path)
@@ -119,12 +121,26 @@ def sync_hkex_quotations(
                 if code_filter is not None and not parsed.empty:
                     parsed = parsed[parsed["stock_code"].isin(code_filter)].copy()
                 summary["files_processed"] += 1
+                row_n = len(parsed)
+                saved = 0
+                susp_n = int(parsed["suspended"].sum()) if not parsed.empty else 0
                 if not parsed.empty:
                     saved = store.save_hkex_official_quotes(parsed)
                     _mirror_hkex_quotes_to_provider_bars(store, parsed)
                     summary["rows_saved"] += saved
-                    summary["suspended_rows"] += int(parsed["suspended"].sum())
+                    summary["suspended_rows"] += susp_n
                     summary["active_rows"] += int((~parsed["suspended"]).sum())
+                LOG.info(
+                    "HKEX local %d/%d (%s %s): parsed=%d saved=%d suspended=%d in %.1fs",
+                    done_files,
+                    total_files,
+                    trade_date.isoformat(),
+                    board,
+                    row_n,
+                    saved,
+                    susp_n,
+                    time.monotonic() - t0,
+                )
         return summary
 
     if start_date is None or end_date is None:
@@ -152,11 +168,21 @@ def sync_hkex_quotations(
                     )
                     if parsed is None:
                         summary["files_missing"] += 1
+                        LOG.info(
+                            "HKEX %d/%d (%s %s): missing (missing_total=%d) in %.1fs",
+                            done_tasks,
+                            total_tasks,
+                            session_date.isoformat(),
+                            board,
+                            summary["files_missing"],
+                            time.monotonic() - t0,
+                        )
                         continue
                     summary["files_processed"] += 1
                     if code_filter is not None and not parsed.empty:
                         parsed = parsed[parsed["stock_code"].isin(code_filter)].copy()
                     row_n = len(parsed)
+                    saved = 0
                     susp_n = int(parsed["suspended"].sum()) if not parsed.empty else 0
                     if not parsed.empty:
                         saved = store.save_hkex_official_quotes(parsed)
@@ -165,12 +191,13 @@ def sync_hkex_quotations(
                         summary["suspended_rows"] += susp_n
                         summary["active_rows"] += int((~parsed["suspended"]).sum())
                     LOG.info(
-                        "HKEX %d/%d (%s %s): %d rows (suspended=%d) in %.1fs",
+                        "HKEX %d/%d (%s %s): parsed=%d saved=%d suspended=%d in %.1fs",
                         done_tasks,
                         total_tasks,
                         session_date.isoformat(),
                         board,
                         row_n,
+                        saved,
                         susp_n,
                         time.monotonic() - t0,
                     )

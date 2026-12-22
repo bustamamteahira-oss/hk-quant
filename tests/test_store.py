@@ -195,3 +195,93 @@ def test_scalar_reads_release_duckdb_connection_before_next_upsert(tmp_path):
         # The max-date lookup must also fully consume its result before another write.
         assert store.latest_bar_date("00001", "test").isoformat() == "2024-01-02"
         assert store.save_bars(_bar("2024-01-03"), "test") == 1
+
+
+def test_ingestion_state_requested_range_union_and_disjoint_reset(tmp_path):
+    from datetime import date
+
+    with DuckDBStore(tmp_path / "research.duckdb", tmp_path / "raw") as store:
+        store.set_ingestion_state(
+            "00001", "tencent_finance", "success", rows=10,
+            first_date=date(2024, 1, 2), last_date=date(2024, 12, 31),
+            requested_start_date=date(2024, 1, 1), requested_end_date=date(2024, 12, 31),
+        )
+        # Contiguous/overlapping expansion merges the covered interval.
+        store.set_ingestion_state(
+            "00001", "tencent_finance", "success", rows=20,
+            first_date=date(2024, 1, 2), last_date=date(2026, 12, 22),
+            requested_start_date=date(2024, 12, 1), requested_end_date=date(2026, 12, 22),
+        )
+        row = store.query_df(
+            "SELECT requested_start_date, requested_end_date FROM ingestion_state WHERE stock_code = '00001'"
+        ).iloc[0]
+        assert pd.Timestamp(row["requested_start_date"]).date() == date(2024, 1, 1)
+        assert pd.Timestamp(row["requested_end_date"]).date() == date(2026, 12, 22)
+
+        # Later failure with NULL requested bounds preserves existing coverage.
+        store.set_ingestion_state("00001", "tencent_finance", "failed", last_error="boom")
+        row2 = store.query_df(
+            "SELECT requested_start_date, requested_end_date FROM ingestion_state WHERE stock_code = '00001'"
+        ).iloc[0]
+        assert pd.Timestamp(row2["requested_start_date"]).date() == date(2024, 1, 1)
+        assert pd.Timestamp(row2["requested_end_date"]).date() == date(2026, 12, 22)
+
+        # Disjoint pull (2020) does NOT bridge the 2021..2023 gap.
+        store.set_ingestion_state(
+            "00001", "tencent_finance", "success", rows=5,
+            first_date=date(2020, 1, 2), last_date=date(2020, 12, 31),
+            requested_start_date=date(2020, 1, 1), requested_end_date=date(2020, 12, 31),
+        )
+        row3 = store.query_df(
+            "SELECT requested_start_date, requested_end_date FROM ingestion_state WHERE stock_code = '00001'"
+        ).iloc[0]
+        assert pd.Timestamp(row3["requested_start_date"]).date() == date(2020, 1, 1)
+        assert pd.Timestamp(row3["requested_end_date"]).date() == date(2020, 12, 31)
+
+
+def test_save_provider_bars_500_501_2000_code_join_equivalence(tmp_path):
+    with DuckDBStore(tmp_path / "research.duckdb", tmp_path / "raw") as store:
+        # Seed 5 extra unrelated securities on the same trade_date to confirm JOIN filters properly.
+        unrelated = pd.DataFrame([
+            {
+                "stock_code": f"9{i:04d}", "trade_date": pd.Timestamp("2026-12-21").date(),
+                "open": 1.0, "high": 1.1, "low": 0.9, "close": 1.0,
+                "volume": 100, "amount": 100.0, "turnover_rate": 0.01,
+            }
+            for i in range(5)
+        ])
+        assert store.save_provider_bars(unrelated, "hkex_daily_quotations", "raw", currency="HKD") == 5
+
+        for batch_size in (500, 501, 2000):
+            batch = pd.DataFrame([
+                {
+                    "stock_code": f"{i:05d}", "trade_date": pd.Timestamp("2026-12-21").date(),
+                    "open": 10.0, "high": 10.5, "low": 9.8, "close": 10.2,
+                    "volume": 1000, "amount": 10200.0, "turnover_rate": 0.1,
+                }
+                for i in range(batch_size)
+            ])
+            inserted_first = store.save_provider_bars(batch, "hkex_daily_quotations", "raw", currency="HKD")
+            # 500 inserts 500 new; 501 inserts 00500 + appends revert (10.9->10.2) for 00499;
+            # 2000 inserts 1499 new + appends revert (10.9->10.2) for 00500.
+            expected_new = {500: 500, 501: 2, 2000: 1500}[batch_size]
+            assert inserted_first == expected_new
+            # Re-saving identical batch must be a complete no-op on both IN (<=500) and JOIN (>500) paths.
+            assert store.save_provider_bars(batch, "hkex_daily_quotations", "raw", currency="HKD") == 0
+            # Revising a single code must append exactly 1 new version with incremented version_num.
+            revised = batch.copy()
+            target_code = f"{batch_size - 1:05d}"
+            revised.loc[revised["stock_code"] == target_code, "close"] = 10.9
+            assert store.save_provider_bars(revised, "hkex_daily_quotations", "raw", currency="HKD") == 1
+            ver = store.query_df(
+                "SELECT version_num FROM provider_daily_bars_latest "
+                "WHERE provider_name = 'hkex_daily_quotations' AND stock_code = ?",
+                [target_code],
+            ).iloc[0, 0]
+            assert int(ver) == 2
+        unrelated_max_ver = store.query_df(
+            "SELECT MAX(version_num) FROM provider_daily_bars_latest "
+            "WHERE provider_name = 'hkex_daily_quotations' AND stock_code LIKE '9%'"
+        ).iloc[0, 0]
+        assert int(unrelated_max_ver) == 1
+

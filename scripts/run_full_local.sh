@@ -40,6 +40,8 @@ USE_CAFFEINATE="${USE_CAFFEINATE:-1}"
 MIN_FREE_GB="${MIN_FREE_GB:-5}"
 
 WARNINGS=()
+PARTIAL_FAILURE=0
+UNEXPECTED_FAILURE=0
 LOG_FILE=""
 PYTHON_BIN=""
 HKROCKET_BIN=""
@@ -114,9 +116,11 @@ run_allow_partial() {
   if [ "${rc}" -eq 0 ]; then
     return 0
   elif [ "${rc}" -eq 2 ]; then
+    PARTIAL_FAILURE=1
     log_warn "${desc} 部分失败或触发限流（退出码 2）。已完成进度已落盘，稍后重跑会自动断点续跑（--retry-failed）。"
     return 0
   else
+    UNEXPECTED_FAILURE=1
     log_warn "${desc} 异常退出（退出码 ${rc}），继续执行后续步骤以保留已有验证结果。"
     return 0
   fi
@@ -295,26 +299,28 @@ PYTEST_BIN="${REPO_ROOT}/.venv/bin/pytest"
 PY_VER="$("${PYTHON_BIN}" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")')"
 log_msg "Python: ${PYTHON_BIN} (${PY_VER})"
 
-MISSING_DEPS="$("${PYTHON_BIN}" -c '
+MISSING_DEPS="$("${PYTHON_BIN}" -c "
 import importlib.util
 required = [
-    "akshare",
-    "duckdb",
-    "exchange_calendars",
-    "numpy",
-    "openpyxl",
-    "pandas",
-    "pyarrow",
-    "yaml",
-    "requests",
-    "dotenv",
-    "hkrocket",
+    'akshare',
+    'duckdb',
+    'exchange_calendars',
+    'numpy',
+    'openpyxl',
+    'pandas',
+    'pyarrow',
+    'yaml',
+    'requests',
+    'dotenv',
+    'hkrocket',
 ]
+if '${RUN_CHECKS}' == '1':
+    required.extend(['ruff', 'pytest'])
 missing = [m for m in required if importlib.util.find_spec(m) is None]
-print(" ".join(missing))
-' || true)"
+print(' '.join(missing))
+" || true)"
 
-if [ ! -x "${HKROCKET_BIN}" ] || [ "${FORCE_INSTALL}" = "1" ] || [ -n "${MISSING_DEPS}" ]; then
+if [ ! -x "${HKROCKET_BIN}" ] || [ "${FORCE_INSTALL}" = "1" ] || [ -n "${MISSING_DEPS}" ] || { [ "${RUN_CHECKS}" = "1" ] && { [ ! -x "${RUFF_BIN}" ] || [ ! -x "${PYTEST_BIN}" ]; }; }; then
   if [ -n "${MISSING_DEPS}" ]; then
     log_msg "检测到 .venv 缺少依赖: ${MISSING_DEPS}，自动执行 pip install -e .[dev] 补齐..."
   fi
@@ -386,12 +392,12 @@ EOF
 
 # ------------------------------ 代码自检 ------------------------------
 if [ "${RUN_CHECKS}" = "1" ]; then
-  if [ -x "${RUFF_BIN}" ] && [ -x "${PYTEST_BIN}" ]; then
-    run_required "静态检查 (ruff check src tests)" "${RUFF_BIN}" check src tests
-    run_required "单元测试 (pytest -q)" "${PYTEST_BIN}" -q
-  else
-    log_warn "未找到 ruff 或 pytest，跳过代码自检。"
+  if [ ! -x "${RUFF_BIN}" ] || [ ! -x "${PYTEST_BIN}" ]; then
+    log_msg "[ERROR] RUN_CHECKS=1 但缺少 ruff (${RUFF_BIN}) 或 pytest (${PYTEST_BIN})。如需跳过请显式设置 RUN_CHECKS=0。"
+    exit 1
   fi
+  run_required "静态检查 (ruff check src tests)" "${RUFF_BIN}" check src tests
+  run_required "单元测试 (pytest -q)" "${PYTEST_BIN}" -q
 fi
 
 # ------------------------------ 架构不变量验证 ------------------------------
@@ -813,4 +819,10 @@ if [ "${WARN_N}" -gt 0 ]; then
   log_msg "如需补拉失败/限流标的，直接重跑同一命令即可（脚本默认开启 --retry-failed 且不加 --force）。"
 fi
 set -u
+if [ "${FINAL_RC}" -eq 0 ] && [ "${UNEXPECTED_FAILURE}" -eq 1 ]; then
+  FINAL_RC=1
+elif [ "${FINAL_RC}" -eq 0 ] && [ "${PARTIAL_FAILURE}" -eq 1 ]; then
+  FINAL_RC=2
+fi
+log_msg "最终退出码: ${FINAL_RC} (0=完整成功, 2=部分回补失败/限流, 1=硬不变量失败或异常)"
 exit "${FINAL_RC}"

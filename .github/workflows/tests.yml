@@ -18,3 +18,16 @@ jobs:
       - run: pip install -e ".[dev]"
       - run: ruff check src tests
       - run: pytest
+      - run: |
+          bash -n scripts/run_full_local.sh
+          bash -n scripts/run_full_local.command
+
+  shell-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          /bin/bash --version
+          /bin/bash -n scripts/run_full_local.sh
+          /bin/bash -n scripts/run_full_local.command
+

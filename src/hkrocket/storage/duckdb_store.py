@@ -104,7 +104,7 @@ class DuckDBStore:
             CREATE TABLE IF NOT EXISTS ingestion_state (
                 stock_code VARCHAR, source VARCHAR, adjustment_type VARCHAR DEFAULT 'raw',
                 status VARCHAR, rows BIGINT, first_date DATE, last_date DATE, last_error VARCHAR,
-                updated_at TIMESTAMP,
+                updated_at TIMESTAMP, requested_start_date DATE, requested_end_date DATE,
                 PRIMARY KEY (stock_code, source, adjustment_type)
             )
         """)
@@ -114,6 +114,8 @@ class DuckDBStore:
             row[1] for row in self.conn.execute("PRAGMA table_info('ingestion_state')").fetchall()
         }
         if "adjustment_type" in columns:
+            self._ensure_column("ingestion_state", "requested_start_date", "DATE")
+            self._ensure_column("ingestion_state", "requested_end_date", "DATE")
             return
 
         self.conn.execute("BEGIN TRANSACTION")
@@ -123,10 +125,10 @@ class DuckDBStore:
             self.conn.execute("""
                 INSERT INTO ingestion_state (
                     stock_code, source, adjustment_type, status, rows, first_date,
-                    last_date, last_error, updated_at
+                    last_date, last_error, updated_at, requested_start_date, requested_end_date
                 )
                 SELECT stock_code, source, 'raw', status, rows, first_date,
-                       last_date, last_error, updated_at
+                       last_date, last_error, updated_at, NULL, NULL
                 FROM ingestion_state_legacy
             """)
             self.conn.execute("DROP TABLE ingestion_state_legacy")
@@ -1000,21 +1002,22 @@ class DuckDBStore:
                 [provider_name, norm_adj, *codes, min_d, max_d],
             ).fetchall()
         else:
-            code_set = set(codes)
-            existing_rows = [
-                r
-                for r in self.conn.execute(
+            req_codes_df = pd.DataFrame({"stock_code": codes})
+            self.conn.register("_provider_bars_req_codes", req_codes_df)
+            try:
+                existing_rows = self.conn.execute(
                     """
-                    SELECT stock_code, trade_date, version_num, content_hash, raw_file_sha256
-                    FROM provider_daily_bars_latest
-                    WHERE provider_name = ?
-                      AND adjustment_type = ?
-                      AND trade_date BETWEEN ? AND ?
+                    SELECT p.stock_code, p.trade_date, p.version_num, p.content_hash, p.raw_file_sha256
+                    FROM provider_daily_bars_latest p
+                    INNER JOIN _provider_bars_req_codes c ON p.stock_code = c.stock_code
+                    WHERE p.provider_name = ?
+                      AND p.adjustment_type = ?
+                      AND p.trade_date BETWEEN ? AND ?
                     """,
                     [provider_name, norm_adj, min_d, max_d],
                 ).fetchall()
-                if str(r[0]) in code_set
-            ]
+            finally:
+                self.conn.unregister("_provider_bars_req_codes")
         latest_map: dict[tuple[str, Any], tuple[int, str, str | None]] = {
             (str(r[0]), r[1]): (int(r[2]), str(r[3]), None if r[4] is None else str(r[4]))
             for r in existing_rows
@@ -1350,22 +1353,47 @@ class DuckDBStore:
         self, stock_code: str, source: str, status: str, rows: int | None = None,
         first_date=None, last_date=None, last_error: str | None = None,
         adjustment_type: str = "raw",
+        requested_start_date=None, requested_end_date=None,
     ) -> None:
         """Update status without erasing successful coverage metadata on a later failure."""
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         adjustment_type = adjustment_type or "raw"
         self.conn.execute("""
-            INSERT INTO ingestion_state
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO ingestion_state (
+                stock_code, source, adjustment_type, status, rows, first_date,
+                last_date, last_error, updated_at, requested_start_date, requested_end_date
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (stock_code, source, adjustment_type) DO UPDATE SET
                 status = EXCLUDED.status,
                 rows = COALESCE(EXCLUDED.rows, ingestion_state.rows),
                 first_date = COALESCE(EXCLUDED.first_date, ingestion_state.first_date),
                 last_date = COALESCE(EXCLUDED.last_date, ingestion_state.last_date),
                 last_error = EXCLUDED.last_error,
-                updated_at = EXCLUDED.updated_at
+                updated_at = EXCLUDED.updated_at,
+                requested_start_date = CASE
+                    WHEN EXCLUDED.requested_start_date IS NULL OR EXCLUDED.requested_end_date IS NULL
+                        THEN ingestion_state.requested_start_date
+                    WHEN ingestion_state.requested_start_date IS NULL OR ingestion_state.requested_end_date IS NULL
+                        THEN EXCLUDED.requested_start_date
+                    WHEN EXCLUDED.requested_start_date <= ingestion_state.requested_end_date + 1
+                         AND EXCLUDED.requested_end_date >= ingestion_state.requested_start_date - 1
+                        THEN LEAST(ingestion_state.requested_start_date, EXCLUDED.requested_start_date)
+                    ELSE EXCLUDED.requested_start_date
+                END,
+                requested_end_date = CASE
+                    WHEN EXCLUDED.requested_start_date IS NULL OR EXCLUDED.requested_end_date IS NULL
+                        THEN ingestion_state.requested_end_date
+                    WHEN ingestion_state.requested_start_date IS NULL OR ingestion_state.requested_end_date IS NULL
+                        THEN EXCLUDED.requested_end_date
+                    WHEN EXCLUDED.requested_start_date <= ingestion_state.requested_end_date + 1
+                         AND EXCLUDED.requested_end_date >= ingestion_state.requested_start_date - 1
+                        THEN GREATEST(ingestion_state.requested_end_date, EXCLUDED.requested_end_date)
+                    ELSE EXCLUDED.requested_end_date
+                END
         """, [
-            stock_code, source, adjustment_type, status, rows, first_date, last_date, last_error, now,
+            stock_code, source, adjustment_type, status, rows, first_date, last_date,
+            last_error, now, requested_start_date, requested_end_date,
         ])
 
     def get_ingestion_status(
