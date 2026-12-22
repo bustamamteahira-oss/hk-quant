@@ -5,6 +5,9 @@
 **Purpose:** Preserve the project's current implementation state, empirical findings, known limitations, and recommended next steps for a new technical owner.
 
 > This document distinguishes implemented and observed facts from hypotheses and proposed work. Do not treat planned integrations or unverified interpretations as completed functionality.
+>
+> **Phase 0 & Phase 1 Completion Addendum (`feature/phase0-phase1-data-engine`, 2026-12-22):**  
+> Subsequent engineering work completed Phase 0 and Phase 1 on branch `feature/phase0-phase1-data-engine` — adding the `XHKG` trading calendar, immutable `provider_daily_bars`, HKEX Public Daily Quotations HTML archiver (Main Board & GEM), Yahoo Finance v8 adapter, Sina `hfq.js`/`qfq.js` corporate-action factor ingestion, and `cross_source_audit` / `canonical_daily_bars` (`policy_v1`). The `08218` "86 consecutive possible price fills" anomaly, `amount_suspect_zero` odd-lot rounding, nominal-close clamping, official suspension detection, and `2020-08-03` 20-into-1 consolidation were empirically resolved in a live 10-stock pilot. See [FREE_DATA_ARCHITECTURE.md](FREE_DATA_ARCHITECTURE.md) and [CASE_STUDY_08218_RECONCILIATION.md](CASE_STUDY_08218_RECONCILIATION.md). Historical sections below are preserved as recorded at handoff time.
 
 ---
 

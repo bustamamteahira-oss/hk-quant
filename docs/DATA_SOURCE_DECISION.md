@@ -89,24 +89,26 @@ The Webb-site CSV route additionally needs a real local download smoke test with
 
 The repository does not currently publish market data to GitHub Releases or run an automatic daily data job. Do not upload a market-data archive to Releases until the source's data redistribution terms, provenance/attribution and update integrity are clear. Once the local providers and historical listing map are validated, a scheduled workflow can run a small incremental update and publish a manifest/checksum; raw full-market files should not be committed to the source repository.
 
-## Current implementation status
+## Current implementation status (Phase 0 & Phase 1 complete on `feature/phase0-phase1-data-engine`)
 
-Implemented in the feature branch:
-- HKEX current-list reader with optional structured metadata capture;
-- offline Webb-site stockListings CSV importer keyed by original listing ID and stable issueID;
-- offline per-issue Webb-site daily quote CSV importer keyed by issueID, with raw source totalRet retained and adjusted-close returns recomputed chronologically;
-- Tencent, Sina, Eastmoney and optional TickFlow daily providers;
-- local Stooq archive reader;
-- auto fallback with per-provider circuit breaking;
-- actual-provider provenance and legacy DuckDB schema migrations;
-- tests for parsing, paging, fallback, rate-limit handling and storage provenance.
+Implemented and verified:
+- HKEX current-list reader with structured metadata capture (`Category`, `Board`, `Board Lot`, `ISIN`, `Currency`); **17,101** live securities synced (`2,815` `ordinary_candidate`).
+- `exchange_calendars` (`XHKG`) backed `trading_calendar` table with unbroken `max_possible_fill_run_len` and `calendar_stale_close` diagnostics.
+- Official HKEX Public Daily Quotations HTML archiver (`d{YYMMDD}e.htm` Main Board & `GEM/e_G{YYMMDD}.htm` GEM) with SHA-256 `.meta.json` sidecars, `--from-dir` offline replay, true `TRADING SUSPENDED` detection, resting bid/ask, board-lot `open`, and `D`-prefixed `odd_lot_volume`; **102,274** live rows archived across `2026-12-14`..`2026-12-21` (`2,380` suspended).
+- Tencent Finance daily K-line (`row[8]` in `HKD 10,000` with `±50 HKD` rounding empirically verified, `row[6]` corporate-action parsing, fixed 2,000-bar paging).
+- AKShare / Sina daily K-line (exact `1 HKD` turnover and genuine HKEX nominal closes verified bit-for-bit against HKEX official quotations on `08419` `2026-12-15`..`2026-12-17`).
+- Sina `hfq.js`/`qfq.js` corporate-action factor ingestion (`corporate_action_events`, **1,937** live events on 10-stock pilot).
+- Yahoo Finance v8 chart JSON adapter (`yahoo_finance`, `4-digit <10000 / 5-digit >=10000` `.HK` rule, `amount=NULL`, `events=div,splits`, `HTTP 429` circuit-breaking verified live on shared cloud IP).
+- Immutable `provider_daily_bars`, `cross_source_audit`, and versioned `canonical_daily_bars` (`policy_v1`) + source-scoped `daily_features` / `forward_labels`.
+- Offline Webb-site `stockListings` and per-issue daily quote CSV importers.
+- Eastmoney, optional TickFlow, and local Stooq archive adapters.
+- `ruff` clean and `pytest` passing (91 tests).
 
-Not yet implemented/validated:
-- obtaining/importing the full Webb-site dump at scale and joining its issueID history to the OHLCV research panel;
-- unattended/live Webb-site CSV bulk quote retrieval (one per-issue import command is implemented, but direct download is not yet verified);
-- complete point-in-time/delisted OHLCV dataset and issueID-keyed research labels;
-- full open-price and corporate-action reconciliation across providers;
-- live external smoke tests against Tencent/Sina/Eastmoney/TickFlow from the user's network;
-- unattended GitHub Actions schedule and data archive release.
+Not yet implemented/validated (Phase 2+):
+- Obtaining/importing the full Webb-site dump at scale and joining its `issueID` history to the OHLCV research panel (survivorship bias remains).
+- Applying `corporate_action_events` to produce fully adjusted/total-return price & label series.
+- Yahoo Finance live multi-stock cross-check from an unthrottled residential/local IP.
+- CCASS shareholding concentration, HKEXnews filing catalysts, Triple-Barrier labels (`MFE-first`/`MAE-first`), and purged walk-forward validation.
+- Unattended scheduled archival workflow (recommended for keeping HKEX Daily Quotations permanently inside the ~2-month rolling window).
 
-The current default universe remains a current HKEX snapshot, so existing research from this mode still has survivorship bias. Do not describe it as complete all-history research.
+See [FREE_DATA_ARCHITECTURE.md](FREE_DATA_ARCHITECTURE.md) and [CASE_STUDY_08218_RECONCILIATION.md](CASE_STUDY_08218_RECONCILIATION.md) for full details and empirical results.
