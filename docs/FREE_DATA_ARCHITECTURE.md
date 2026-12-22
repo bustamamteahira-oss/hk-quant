@@ -41,11 +41,12 @@ Tencent / Sina / Yahoo / 备用源 ────► data/raw/<provider>/       �
                                                                                  仅限明确 HKD; 保留 observation_id 溯源)
                                                                       │ (事务性清理范围后同步)
                                                                       ▼
-                                                     daily_bars (source='canonical', 含 currency)
+                                                      daily_bars (source='canonical', 含 currency + policy_version)
                                                                       │
                                                                       ▼
-                                          daily_features / forward_labels (按 source + adjustment_type 隔离;
-                                                                           build-labels 严格按 XHKG 交易日窗口切片)
+                                  daily_features / forward_labels (按 source + adjustment_type + policy_version 隔离;
+                                                                   build-labels 严格按 XHKG 窗口与 min_window_coverage=1.0 门禁;
+                                                                   event-study 使用完整 XHKG 日历冷却)
 ```
 
 核心新增表与视图（均位于 [`duckdb_store.py`](../src/hkrocket/storage/duckdb_store.py)）：
@@ -54,7 +55,7 @@ Tencent / Sina / Yahoo / 备用源 ────► data/raw/<provider>/       �
 2. **`provider_daily_bars`（append-only 版本账本）+ `provider_daily_bars_latest` 视图**: 主键 `observation_id`（SHA-256）。包含 `version_num`、`content_hash`、`currency`（可空，不默认填 HKD）、`raw_file_path`、`raw_file_sha256`、`pulled_at`。**严禁 `DELETE` 或 `UPDATE`**：仅当 `content_hash` 与 `raw_file_sha256` **同时不变**时才为 no-op；标准化值变更或原始文件 SHA 变更均追加新版本。支持旧表自动无损迁移（含空值/`NaN` 防护）。
 3. **`hkex_official_quotes`**: 主键 `(trade_date, stock_code)`。区分 `suspended=TRUE` 与活跃零成交（`high/low/open=NULL`、`close=名义收盘价`、保留 `bid`/`ask` 与 `odd_lot_volume`）。
 4. **`corporate_action_events`**: 主键 `(provider_name, stock_code, ex_date, action_type)`。汇总 Sina 复权因子、Tencent `row[6]` 事件（含 `每(\d+)股合并为(\d+)股` 合股解析）与 Yahoo 分红拆股事件。
-5. **`cross_source_audit`**: 主键 **`(stock_code, trade_date, adjustment_type)`**（支持 `raw` 与 `qfq` 并存互不覆盖，旧表自动迁移）。记录跨源对账分类（含新增 `amount_conflict_zero_vs_positive`）及极差指标。
+5. **`cross_source_audit`**: 主键 **`(stock_code, trade_date, adjustment_type)`**（支持 `raw` 与 `qfq` 并存互不覆盖，旧表自动迁移）。记录跨源对账分类（含 `amount_conflict_zero_vs_positive` 与 `non_session_date`）及极差指标。
 6. **`canonical_daily_bars`**: 主键 **`(stock_code, trade_date, adjustment_type, policy_version)`**（支持 `policy_v1`、`policy_v2` 并存，旧表自动迁移）。显式记录 `primary_provider`、`primary_observation_id`、`primary_version_num`、`amount_provider`、`amount_observation_id`、`amount_version_num`、`selection_reason`、`suspended`、`is_zero_trade`、`is_odd_lot_only`、`nominal_close_outside_hl`。
 
 ---
@@ -63,8 +64,8 @@ Tencent / Sina / Yahoo / 备用源 ────► data/raw/<provider>/       �
 
 对每个 `(stock_code, trade_date)` 组合：
 
-1. **币种 fail-closed 严格拦截**: 联合检查 `security_master.currency`、各供应商 `currency` 与 `hkex_official_quotes.currency`。任何**未知（`NULL`/空/`UNKNOWN`）、非 HKD 或币种冲突**记录仅记入 `cross_source_audit`（`currency_mismatch_or_non_hkd`），**严禁进入 `canonical_daily_bars` 与 `daily_bars`**。
-2. **停牌判定与全范围旧记录清理**: 仅当 `hkex_official_quotes.suspended = TRUE` 时才标记 `suspended = TRUE`；`save_canonical_bars()` 在同一事务内先按 `policy_version` 和 `purge_scope` 清理 `canonical_daily_bars` 与 `daily_bars (source='canonical')`（包括 `pbars.empty` 或部分 `stock_codes` 缺失的情形），再写入符合条件（非停牌、OHLCV 完整、明确 HKD）的记录。
+1. **币种 fail-closed 与非交易日严格拦截**: 联合检查 `security_master.currency`、各供应商 `currency` 与 `hkex_official_quotes.currency`。任何**未知（`NULL`/空/`UNKNOWN`）、非 HKD 或币种冲突**记录（`currency_mismatch_or_non_hkd`）以及**非 `XHKG` 交易日**记录（`non_session_date`）仅记入 `cross_source_audit`，**严禁进入 `canonical_daily_bars` 与 `daily_bars`**。
+2. **停牌判定与全范围旧记录清理**: 仅当 `hkex_official_quotes.suspended = TRUE` 时才标记 `suspended = TRUE`；`save_canonical_bars()` 在同一事务内先按 `policy_version` 和 `purge_scope` 清理 `canonical_daily_bars` 与 `daily_bars (source='canonical')`（包括 `pbars.empty` 或部分 `stock_codes` 缺失的情形），再写入符合条件（非停牌、OHLCV 完整、明确 HKD、属于 `XHKG` 交易日）的记录。
 3. **OHLC 主源优先级**: `hkex_daily_quotations`（仅当存在真实整手 `open/high/low`）→ `akshare_sina`（保留精确成交额与港交所真实名义收盘价）→ `tencent_finance`（补齐零成交与纯碎股交易日）→ `yahoo_finance` → 其余可用源。
 4. **成交额补全与零值升级**: 若主源 `amount` 为空，或 **`volume > 0` 但主源 `amount == 0`**，按 `_AMOUNT_PROVIDER_ORDER`（`hkex_daily_quotations` → `akshare_sina` → `tencent_finance`）查找成交量一致的有效（升级场景要求 `> 0`）成交额，并记录实际 `amount_provider`、`amount_observation_id` 与 `amount_version_num`；找不到则保留原值并标记，**严禁使用 `close × volume` 合成成交额**。
 5. **合法名义收盘价保护**: 港股允许名义收盘价（依据收市时最优买/卖盘）落在日内成交区间 `[low, high]` 之外（实测 `08419` 于 2026-12-16 成交区间为 `0.066`，官方名义收盘为 `0.068`）。`policy_v1` 和 [`audit-bars`](../src/hkrocket/ingestion/quality.py) 将其单独标为 `nominal_close_outside_hl_rows`，不再与错误 OHLC 混为一谈。
@@ -74,9 +75,9 @@ Tencent / Sina / Yahoo / 备用源 ────► data/raw/<provider>/       �
 ## 4. 标准化、严格 XHKG 标签窗口与数据安全防护
 
 - **五位代码严格校验**: [`normalize_stock_code`](../src/hkrocket/normalization.py) 剥离 `.HK` 后缀与 `^HK` 前缀，拒绝超过 5 位（如 A 股 `600519`）或 `<= 0` 的代码，不再静默截取 `raw[-5:]`。
-- **严格 XHKG 固定交易日窗口标签**: [`mfe_mae.py`](../src/hkrocket/labels/mfe_mae.py) 在传入 `HKEXCalendar`（`hkrocket build-labels` 默认启用）时严格按 **`[entry_session, entry_session + horizon - 1]`** 固定交易日区间切片，避免稀疏观测把 `horizon=20` 拉长到近 100 个交易日；同时持久化 `window_end_date`、`window_obs_count`、`window_span_sessions` 与 `window_mode`（`xhkg_sessions` 或无日历回退时的 `observations`）。
+- **严格 XHKG 固定交易日窗口与覆盖率门禁**: [`mfe_mae.py`](../src/hkrocket/labels/mfe_mae.py) 在传入 `HKEXCalendar`（`hkrocket build-labels` 默认启用）时严格按 **`[entry_session, entry_session + horizon - 1]`** 固定交易日区间切片，拒绝非交易日与重复日期；同时分离“窗口已走完”与“观测覆盖完整”（持久化 `window_end_date`、`window_obs_count`、`window_span_sessions`、`window_mode`、`window_coverage_ratio`、`window_coverage_status`）。默认 `min_window_coverage=1.0`，观测不足的窗口标为 `incomplete_window_coverage`（`mfe`/`mae` 留空），不得混入 `complete_*`；[`event_study.py`](../src/hkrocket/research/event_study.py) 同步强制 `min_window_coverage` 并直接使用完整 `XHKG` 官方日历计算 cooldown。
 - **Parquet 原始元数据安全序列化**: `save_raw_frame()` 会将已独立落盘的大体积/含 `date` 对象的 `raw_payload`、`raw_payloads`、`corporate_actions` 从 Parquet metadata 中剥离，并对其余 attrs 执行 JSON 安全序列化。
-- **按 `(source, adjustment_type)` 严格隔离衍生表**: `daily_features` 与 `forward_labels` 均包含 `source` 与 `adjustment_type` 列；`daily_bars` 新增并同步 `currency` 字段。
+- **按 `(source, adjustment_type, policy_version)` 严格隔离下游研究层**: `daily_bars`、`daily_features`、`forward_labels`、`event-study` 与 `scan` 均携带并按 `policy_version` 隔离（`canonical` 默认 `policy_v1`，直接供应商源为 `''`）。
 - **完整交易序列上的连续停摆统计**: `audit-bars` 在过滤任何 flag 之前先在完整交易日序列上计算 `max_possible_fill_run_len`。
 
 ---

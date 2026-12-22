@@ -66,12 +66,12 @@ hkrocket status
 | `backfill-bars` | 历史日 K 回补，支持断点续跑、`--codes-file`、`--allow-unlisted`、`--force`、`--retry-failed` |
 | `update-daily` | 更新当前股票池和最近日 K |
 | `reconcile-bars` | 对 `provider_daily_bars` 执行跨源对账（按 `adjustment_type` 隔离），可选 `--build-canonical` 与 `--policy-version` 构建版本化研究主线 |
-| `audit-bars` | 基于 `XHKG` 官方交易日历输出数据覆盖、质量标记、名义收盘价偏离与最大连续疑似填充时长 |
-| `build-features` | 按 `(source, adjustment_type)` 隔离生成量价特征 |
-| `build-labels` | 按 `(source, adjustment_type)` 隔离生成前瞻 MFE/MAE 标签（严格按 `XHKG` 固定交易日窗口切片，`window_mode='xhkg_sessions'`，支持 `--max-entry-session-gap`） |
-| `event-study --horizon N` | 统计指定 N 日标签与数据源的放量异动条件 |
-| `scan` | 导出指定数据源最新交易日的规则型候选 CSV（不是模型概率） |
-| `status` | 查看本地库各层表（含版本账本 `provider_daily_bars`、官方报价单、公司行动、跨源对账与 canonical）覆盖状态 |
+| `audit-bars` | 基于 `XHKG` 官方交易日历输出数据覆盖、质量标记、名义收盘价偏离与最大连续疑似填充时长（支持 `--policy-version`） |
+| `build-features` | 按 `(source, adjustment_type, policy_version)` 隔离生成量价特征 |
+| `build-labels` | 按 `(source, adjustment_type, policy_version)` 隔离生成前瞻 MFE/MAE 标签（严格按 `XHKG` 固定交易日窗口切片，`window_mode='xhkg_sessions'`，默认 `--min-window-coverage 1.0`，支持 `--max-entry-session-gap`） |
+| `event-study --horizon N` | 统计指定 N 日标签与数据源的放量异动条件（cooldown 直接使用 `XHKG` 官方日历，支持 `--policy-version` 与 `--min-window-coverage`） |
+| `scan` | 导出指定数据源最新交易日的规则型候选 CSV（支持 `--policy-version`，不是模型概率） |
+| `status` | 查看本地库各层表（含版本账本 `provider_daily_bars`、官方报价单、公司行动、跨源对账、`canonical` 与 `policy_version`）覆盖状态 |
 | `import-webbsite-registry --file PATH` | 导入用户提供的 Webb-site stockListings CSV（先用 `--dry-run`） |
 | `import-webbsite-quotes --file PATH --issue-id ID` | 导入单只历史证券的 Webb-site 日线 CSV（不含开盘价） |
 
@@ -79,9 +79,9 @@ hkrocket status
 
 `sync-universe` 默认下载 HKEX 官方当前证券清单；如官方表格不可用，则退回 Sina 当前证券列表。HKEX 表格里出现的 Category、Board、Board Lot、ISIN、Currency 字段会保留。
 
-`auto` 模式的逻辑来源记为 `hk_auto`，实际 provider 记录在 `daily_bars.provider_used`，同时所有单源观测会自动追加到 append-only 版本账本 `provider_daily_bars`（配合 `provider_daily_bars_latest` 视图查询最新观测；标准化值或 `raw_file_sha256` 任一变化都会追加新版本）。币种检查为 **fail-closed**：非 HKD、未知（`NULL`/空/`UNKNOWN`）或币种冲突记录严禁进入 `canonical_daily_bars` 与 `daily_bars`；`cross_source_audit` 按 `(stock_code, trade_date, adjustment_type)` 隔离，`canonical_daily_bars` 按 `(stock_code, trade_date, adjustment_type, policy_version)` 隔离并保留 `primary_observation_id`/`amount_observation_id`，重算时即便标的缺失或为空也会事务性清理范围内过期研究 bar。遇到 403/429 或明确限流时，该 provider 在本次批处理中熔断（Yahoo 在共享云端 IP 实测会返回 HTTP 429 并立即熔断），不会继续重试。
+`auto` 模式的逻辑来源记为 `hk_auto`，实际 provider 记录在 `daily_bars.provider_used`，同时所有单源观测会自动追加到 append-only 版本账本 `provider_daily_bars`（配合 `provider_daily_bars_latest` 视图查询最新观测；标准化值或 `raw_file_sha256` 任一变化都会追加新版本）。币种检查为 **fail-closed**：非 HKD、未知（`NULL`/空/`UNKNOWN`）、币种冲突以及**非 `XHKG` 交易日（`non_session_date`）**记录均严禁进入 `canonical_daily_bars` 与 `daily_bars`；`cross_source_audit` 按 `(stock_code, trade_date, adjustment_type)` 隔离，`canonical_daily_bars` 按 `(stock_code, trade_date, adjustment_type, policy_version)` 隔离并保留 `primary_observation_id`/`amount_observation_id`，且 `policy_version` 已贯通至 `daily_bars`、`daily_features`、`forward_labels`、`event-study` 与 `scan`（非 `canonical` 源使用 `''`）。重算时即便标的缺失或为空也会事务性清理该 `policy_version` 范围内过期研究 bar。遇到 403/429 或明确限流时，该 provider 在本次批处理中熔断（Yahoo 在共享云端 IP 实测会返回 HTTP 429 并立即熔断），不会继续重试。
 
-配置 `provider.adjustment` 可选择 provider 支持的价格口径。空字符串在库中统一记为 `raw`；`daily_features` 与 `forward_labels` 按 `(source, adjustment_type)` 严格隔离。369 adapter 仅支持 `raw`。
+配置 `provider.adjustment` 可选择 provider 支持的价格口径。空字符串在库中统一记为 `raw`；`daily_features` 与 `forward_labels` 按 `(source, adjustment_type, policy_version)` 严格隔离。369 adapter 仅支持 `raw`。
 
 可以通过 `HKROCKET_DATA_DIR` 一次性迁移数据库、raw 和 reports 默认目录；也可以分别设置 `HKROCKET_DB_PATH`、`HKROCKET_RAW_DIR`、`HKROCKET_REPORTS_DIR`。
 
@@ -104,7 +104,7 @@ tests/                  单元与集成测试
 - 信号：交易日 `t` 收盘后。
 - 入场：下一条观测日线的开盘价，且入场日有正成交量。
 - 交易日历已接入 `exchange_calendars`（`XHKG`），写入 `trading_calendar`（含全局稳定 `session_index`、真实边界 `prev_trade_date`/`next_trade_date`、`calendar_source`、`is_approximate`）；当前版本权威覆盖 **`2006-12-22` ~ `2027-12-22`**，范围外明确标记为 `approx_mon_fri`。审计在完整未过滤序列上计算 `max_possible_fill_run_len`。
-- `hkrocket build-labels` 默认接入 `XHKG` 交易日历并严格按固定交易日窗口 `[entry_session, entry_session + horizon - 1]` 切片（`window_mode='xhkg_sessions'`，同时记录 `window_end_date`、`window_obs_count`、`window_span_sessions`），配置项 `features.max_entry_session_gap` 默认 `5`（支持 `--max-entry-session-gap` 覆盖），超出阈值的入场或窗口内间隔分别标为 `suspended_or_gap_entry` 与 `suspended_or_gap_window`。无日历直接调用函数时回退为按后续观测条数计算（`window_mode='observations'`）。
+- `hkrocket build-labels` 默认接入 `XHKG` 交易日历并严格按固定交易日窗口 `[entry_session, entry_session + horizon - 1]` 切片（`window_mode='xhkg_sessions'`，拒绝非交易日与重复日期，同时记录 `window_end_date`、`window_obs_count`、`window_span_sessions`、`window_coverage_ratio` 与 `window_coverage_status`）。配置项 `features.max_entry_session_gap` 默认 `5`（支持 `--max-entry-session-gap` 覆盖），`features.min_window_coverage` 默认 **`1.0`**（支持 `--min-window-coverage` 覆盖）；窗口已走完但观测覆盖率不足时标为 `incomplete_window_coverage`（`mfe`/`mae` 留空），不得混入 `complete_*`。`event-study` 同样按 `min_window_coverage` 过滤并使用完整 `XHKG` 日历计算 cooldown。无日历直接调用函数时回退为按后续观测条数计算（`window_mode='observations'`）。
 - `MFE_N = max(high[entry_session : entry_session + N - 1]) / entry_open - 1`。
 - `MAE_N = min(low[entry_session : entry_session + N - 1]) / entry_open - 1`。
 - 未完成的未来窗口标记为 `insufficient_future_window`，不误记为负样本。
