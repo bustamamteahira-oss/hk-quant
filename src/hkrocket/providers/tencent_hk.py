@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from datetime import date, timedelta
 
 import pandas as pd
 import requests
 
+from ..normalization import normalize_stock_code
 from .base import RateLimitError
 
 LOG = logging.getLogger(__name__)
@@ -16,14 +18,62 @@ _RAW_HK_KLINE_URL = (
     "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get"
 )
 _MAX_BARS_PER_REQUEST = 2000
+_CONSOLIDATION_RE = re.compile(r"每\s*(\d+(?:\.\d+)?)\s*股合并为\s*(\d+(?:\.\d+)?)\s*股")
+_SPLIT_RE = re.compile(r"每\s*(\d+(?:\.\d+)?)\s*股(?:拆细|分拆|拆|送)为?\s*(\d+(?:\.\d+)?)\s*股")
+
+
+def _extract_corporate_action(code: str, row_date: str, meta: object) -> dict | None:
+    if not isinstance(meta, dict) or not meta:
+        return None
+    parts = [
+        str(meta.get(key) or "").strip()
+        for key in ("hgcgContent", "FHcontent", "HGcontent", "ggContent")
+    ]
+    desc = "; ".join(part for part in parts if part)
+    if not desc and not meta.get("cqr"):
+        return None
+    ex_date_raw = str(meta.get("cqr") or row_date).strip()
+    ex_date_ts = pd.to_datetime(ex_date_raw, errors="coerce")
+    if pd.isna(ex_date_ts):
+        return None
+    action_type = "notice"
+    split_ratio = None
+    hgcg = str(meta.get("hgcgContent") or "")
+    m_cons = _CONSOLIDATION_RE.search(hgcg)
+    m_split = _SPLIT_RE.search(hgcg)
+    if m_cons:
+        old_shares, new_shares = float(m_cons.group(1)), float(m_cons.group(2))
+        if old_shares > 0:
+            action_type = "consolidation"
+            split_ratio = new_shares / old_shares
+    elif m_split:
+        old_shares, new_shares = float(m_split.group(1)), float(m_split.group(2))
+        if old_shares > 0:
+            action_type = "split"
+            split_ratio = new_shares / old_shares
+    elif meta.get("FHcontent"):
+        action_type = "dividend"
+    elif meta.get("HGcontent"):
+        action_type = "bonus_or_rights"
+    return {
+        "provider_name": "tencent_finance",
+        "stock_code": code,
+        "ex_date": ex_date_ts.date(),
+        "action_type": action_type,
+        "split_ratio": split_ratio,
+        "cash_dividend": None,
+        "raw_factor": None,
+        "description": desc or str(meta)[:300],
+    }
 
 
 class TencentHKProvider:
-    """Tencent Finance raw daily K-line adapter for HKEX stocks.
+    """Tencent Finance daily K-line adapter for HKEX stocks.
 
-    Tencent's HK raw daily route accepts hkNNNNN symbols. The endpoint is
+    Tencent's HK daily route accepts ``hkNNNNN`` symbols. The endpoint is
     end-anchored and caps one response at 2,000 bars, so older periods are
-    fetched in sequential, overlapping-safe segments.
+    fetched in sequential, overlapping-safe segments using ``_MAX_BARS_PER_REQUEST``
+    to avoid premature truncation from business-day count heuristics.
     """
 
     name = "tencent_finance"
@@ -56,15 +106,14 @@ class TencentHKProvider:
             "for universe discovery."
         )
 
-    def _request_rows(self, code: str, start_date: date, end_date: date) -> list[list]:
-        days = max((end_date - start_date).days, 0)
-        estimated_bars = days * 5 // 7 + 10
-        count = min(max(estimated_bars, 30), _MAX_BARS_PER_REQUEST)
+    def _request_rows(
+        self, code: str, start_date: date, end_date: date, adjust_suffix: str = ""
+    ) -> tuple[list[list], dict]:
         symbol = f"hk{code}"
         params = {
             "param": (
                 f"{symbol},day,{start_date.isoformat()},{end_date.isoformat()},"
-                f"{count},"
+                f"{_MAX_BARS_PER_REQUEST},{adjust_suffix}"
             )
         }
 
@@ -103,16 +152,21 @@ class TencentHKProvider:
 
         data = payload.get("data") or {}
         stock = data.get(symbol) or {}
-        rows = stock.get("day")
+        series_key = f"{adjust_suffix}day" if adjust_suffix else "day"
+        rows = stock.get(series_key)
         if rows is None:
-            # Do not fall through to qfq/hfq arrays: this provider promises raw bars.
             if not stock:
-                return []
+                return [], payload
+            if not adjust_suffix:
+                raise ValueError(
+                    f"Tencent response for {symbol} has no raw 'day' series; "
+                    f"available keys={sorted(stock.keys())[:20]}"
+                )
             raise ValueError(
-                f"Tencent response for {symbol} has no raw 'day' series; "
+                f"Tencent response for {symbol} has no {series_key!r} series; "
                 f"available keys={sorted(stock.keys())[:20]}"
             )
-        return rows
+        return rows, payload
 
     def get_daily_bars(
         self,
@@ -121,23 +175,25 @@ class TencentHKProvider:
         end_date: date,
         adjustment: str = "",
     ) -> pd.DataFrame:
-        if adjustment:
-            raise ValueError("Tencent HK adapter currently stores raw/unadjusted daily bars only")
+        norm_adj = (adjustment or "").strip().lower()
+        if norm_adj in ("", "raw"):
+            adjust_suffix = ""
+        elif norm_adj in ("qfq", "hfq"):
+            adjust_suffix = norm_adj
+        else:
+            raise ValueError(f"Unsupported Tencent HK adjustment mode: {adjustment!r}")
         if end_date < start_date:
             raise ValueError("end_date must be on or after start_date")
 
-        code = str(stock_code).strip()
-        code = code.replace(".HK", "").replace("hk", "")
-        if not code.isdigit() or not (1 <= len(code) <= 5):
-            raise ValueError(f"Invalid HKEX stock code for Tencent: {stock_code!r}")
-        code = code.zfill(5)
+        code = normalize_stock_code(stock_code)
 
         frames: list[pd.DataFrame] = []
+        raw_payloads: list[dict] = []
+        corporate_actions: list[dict] = []
         segment_end = end_date
-        for segment_index in range(200):
-            request_days = max((segment_end - start_date).days, 0)
-            requested_count = min(max(request_days * 5 // 7 + 10, 30), _MAX_BARS_PER_REQUEST)
-            rows = self._request_rows(code, start_date, segment_end)
+        for _ in range(200):
+            rows, payload = self._request_rows(code, start_date, segment_end, adjust_suffix)
+            raw_payloads.append(payload)
             if not rows:
                 break
 
@@ -145,9 +201,13 @@ class TencentHKProvider:
             for row in rows:
                 if not isinstance(row, (list, tuple)) or len(row) < 6:
                     continue
-                # Tencent HK raw daily row fields: date, open, close, high, low,
-                # volume, reserved, turnover rate (%), amount (HKD 10k).
+                # Tencent HK daily row fields: date, open, close, high, low,
+                # volume, corporate-action metadata dict, turnover rate (%), amount (HKD 10k).
                 # Cross-checked against Sina for 6,451 observations across 9 HK stocks.
+                if len(row) > 6:
+                    action = _extract_corporate_action(code, str(row[0]), row[6])
+                    if action is not None:
+                        corporate_actions.append(action)
                 try:
                     amount = float(row[8]) * 10_000 if len(row) > 8 and row[8] not in (None, "") else None
                 except (TypeError, ValueError):
@@ -186,9 +246,9 @@ class TencentHKProvider:
                 frames.append(requested)
 
             oldest_date = raw["date"].min()
-            # A short response means the API has no more rows to page through
-            # (for example, the security IPO'd after the requested start date).
-            if oldest_date <= start_date or len(raw) < requested_count:
+            # Only stop early when the server returned fewer rows than its hard page cap
+            # or we already reached/passed the requested start_date.
+            if oldest_date <= start_date or len(raw) < _MAX_BARS_PER_REQUEST:
                 break
 
             next_end = oldest_date - timedelta(days=1)
@@ -201,9 +261,13 @@ class TencentHKProvider:
             )
 
         if not frames:
-            return pd.DataFrame(
+            empty = pd.DataFrame(
                 columns=["date", "open", "high", "low", "close", "volume", "amount", "turnover_rate"]
             )
+            empty.attrs["provider_name"] = self.name
+            empty.attrs["raw_payloads"] = raw_payloads
+            empty.attrs["corporate_actions"] = corporate_actions
+            return empty
         result = pd.concat(frames, ignore_index=True)
         result = (
             result.drop_duplicates("date", keep="last")
@@ -211,4 +275,6 @@ class TencentHKProvider:
             .reset_index(drop=True)
         )
         result.attrs["provider_name"] = self.name
+        result.attrs["raw_payloads"] = raw_payloads
+        result.attrs["corporate_actions"] = corporate_actions
         return result

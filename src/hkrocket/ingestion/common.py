@@ -11,24 +11,19 @@ import pandas as pd
 from ..config import Settings, hong_kong_today
 from ..normalization import normalize_bars, normalize_stock_code, normalize_universe
 from ..providers.akshare_eastmoney import AkShareEastmoneyProvider
-from ..providers.fallback import AutoFallbackProvider
 from ..providers.akshare_sina import AkShareSinaProvider
-from ..providers.base import ProviderChainError, RateLimitError
+from ..providers.base import ProviderChainError, RateLimitError, is_rate_limited_error
+from ..providers.fallback import AutoFallbackProvider
 from ..providers.hkex_securities_list import HKEXSecuritiesListProvider
 from ..providers.provider_369 import Provider369
 from ..providers.stooq_archive import StooqArchiveProvider
 from ..providers.tencent_hk import TencentHKProvider
 from ..providers.tickflow_hk import TickFlowHKProvider
+from ..providers.yahoo_hk import YahooFinanceProvider
 from ..storage.duckdb_store import DuckDBStore
 
 T = TypeVar("T")
 LOG = logging.getLogger(__name__)
-
-
-RATE_LIMIT_MARKERS = (
-    "rate limit", "ratelimit", "too many requests", "429", "403 forbidden",
-    "频率限制", "访问频率", "请求过多", "临时限流", "被限流", "被封",
-)
 
 
 def normalize_source_name(name: str) -> str:
@@ -37,6 +32,8 @@ def normalize_source_name(name: str) -> str:
         return "auto"
     if value in {"tencent", "tencent_finance"}:
         return "tencent"
+    if value in {"yahoo", "yahoo_finance"}:
+        return "yahoo"
     if value in {"tickflow", "tickflow_free"}:
         return "tickflow"
     if value in {"sina", "akshare_sina"}:
@@ -47,6 +44,8 @@ def normalize_source_name(name: str) -> str:
         return "369"
     if value in {"stooq", "stooq_archive"}:
         return "stooq"
+    if value == "canonical":
+        return "canonical"
     raise ValueError(f"Unknown data source: {name}")
 
 
@@ -54,11 +53,13 @@ def provider_storage_name(name: str) -> str:
     return {
         "auto": "hk_auto",
         "tencent": "tencent_finance",
+        "yahoo": "yahoo_finance",
         "sina": "akshare_sina",
         "eastmoney": "akshare_eastmoney",
         "tickflow": "tickflow_free",
         "369": "provider_369",
         "stooq": "stooq_archive",
+        "canonical": "canonical",
     }[normalize_source_name(name)]
 
 
@@ -68,6 +69,8 @@ def make_provider(name: str):
         return AutoFallbackProvider()
     if canonical == "tencent":
         return TencentHKProvider()
+    if canonical == "yahoo":
+        return YahooFinanceProvider()
     if canonical == "tickflow":
         return TickFlowHKProvider()
     if canonical == "sina":
@@ -76,6 +79,11 @@ def make_provider(name: str):
         return AkShareEastmoneyProvider()
     if canonical == "stooq":
         return StooqArchiveProvider()
+    if canonical == "canonical":
+        raise ValueError(
+            "'canonical' is a reconciled storage dataset, not a network provider. "
+            "Run 'hkrocket reconcile-bars --build-canonical' to build it."
+        )
     return Provider369()
 
 
@@ -94,9 +102,7 @@ def close_provider(provider) -> None:
         close()
 
 
-def _is_rate_limited(exc: Exception) -> bool:
-    message = f"{type(exc).__name__}: {exc}".lower()
-    return any(marker in message for marker in RATE_LIMIT_MARKERS)
+_is_rate_limited = is_rate_limited_error
 
 
 def call_with_retries(
@@ -205,25 +211,60 @@ def fetch_and_store_one(
             raw = pd.DataFrame(raw)
         raw.attrs.update(response_attrs)
         provider_used = str(raw.attrs.get("provider_name", provider.name))
+        pulled_at = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+        # Archive untouched raw JSON payload(s) whenever a provider supplies them.
+        raw_file_path: str | None = None
+        raw_payloads = raw.attrs.get("raw_payloads")
+        raw_payload = raw.attrs.get("raw_payload")
+        if raw_payloads:
+            raw_file_path = store.save_raw_json(
+                {"stock_code": code, "provider": provider_used, "segments": raw_payloads},
+                f"{provider_used}/raw_json/{code}_{pulled_at}.json",
+            )
+        elif raw_payload is not None:
+            raw_file_path = store.save_raw_json(
+                raw_payload,
+                f"{provider_used}/raw_json/{code}_{pulled_at}.json",
+            )
+
+        corporate_actions = raw.attrs.get("corporate_actions") or []
+        if corporate_actions:
+            store.save_corporate_actions(pd.DataFrame(corporate_actions))
+
         if raw.empty:
             store.set_ingestion_state(
                 code, provider.name, "no_data", rows=0, adjustment_type=adjustment_type
             )
             return 0
 
-        pulled_at = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        store.save_raw_frame(
+        parquet_path = store.save_raw_frame(
             raw,
             f"{provider_used}/bars/{code}_{pulled_at}.parquet",
         )
+        raw_file_path = raw_file_path or parquet_path
+
         bars = normalize_bars(raw, code)
         if bars.empty:
             store.set_ingestion_state(
                 code, provider.name, "no_data", rows=0, adjustment_type=adjustment_type
             )
             return 0
+        if "adj_close" in raw.columns:
+            adj_map = pd.DataFrame({
+                "trade_date": pd.to_datetime(raw.get("date", raw.get("trade_date")), errors="coerce").dt.date,
+                "adj_close": pd.to_numeric(raw["adj_close"], errors="coerce"),
+            }).dropna(subset=["trade_date"]).drop_duplicates("trade_date", keep="last")
+            bars = bars.merge(adj_map, on="trade_date", how="left")
+        raw_ccy = raw.attrs.get("currency") or store.get_security_currency(code)
+        currency = None if raw_ccy is None or pd.isna(raw_ccy) else (str(raw_ccy).strip().upper() or None)
         inserted = store.save_bars(
-            bars, provider.name, adjustment_type, provider_used=provider_used
+            bars,
+            provider.name,
+            adjustment_type,
+            provider_used=provider_used,
+            currency=currency,
+            raw_file_path=raw_file_path,
         )
         store.set_ingestion_state(
             code, provider.name, "success", rows=inserted,

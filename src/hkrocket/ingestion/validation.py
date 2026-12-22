@@ -35,8 +35,12 @@ def read_codes_file(path: str | Path) -> list[str]:
     return codes
 
 
-def validate_candidate_codes(store: DuckDBStore, codes: list[str]) -> list[str]:
-    """Require every manifest code to be in the current ordinary-equity universe."""
+def validate_candidate_codes(
+    store: DuckDBStore, codes: list[str], *, allow_unlisted: bool = False
+) -> list[str]:
+    """Require every manifest code to be in the current ordinary-equity universe unless allow_unlisted."""
+    if allow_unlisted:
+        return codes
     eligible = set(store.get_universe(include_unknown=False))
     unknown = sorted(set(codes) - eligible)
     if unknown:
@@ -65,13 +69,15 @@ def create_validation_batch(
     output_path: str | Path | None = None,
     include_existing_bars: bool = False,
     dry_run: bool = False,
+    existing_source: str = "hk_auto",
 ) -> dict:
-    """Create a reproducible board-stratified manifest of ordinary HKEX equities.
+    """Create a reproducible board-stratified manifest of ordinary HKD HKEX equities.
 
     The default allocation targets 80% Main Board and 20% GEM, filling any
     unavailable quota from the remaining eligible ordinary-equity candidates.
-    Existing hk_auto/raw securities are excluded by default so the batch is
-    independent from earlier smoke tests.
+    Non-HKD dual counters (e.g. RMB/USD) are excluded. Existing ingested
+    securities for ``existing_source`` (or any source when ``'any'``) are
+    excluded by default so the batch stays independent from earlier smoke tests.
     """
     if size <= 0:
         raise ValueError("validation batch size must be positive")
@@ -83,6 +89,7 @@ def create_validation_batch(
                    board_lot, isin, currency
             FROM security_master
             WHERE instrument_type IN ('ordinary', 'ordinary_candidate')
+              AND (currency IS NULL OR TRIM(currency) = '' OR UPPER(TRIM(currency)) = 'HKD')
             ORDER BY stock_code
             """
         )
@@ -93,14 +100,19 @@ def create_validation_batch(
 
         excluded_existing = 0
         if not include_existing_bars:
-            existing = set(
-                store.query_df(
+            if existing_source == "any":
+                existing_df = store.query_df(
+                    "SELECT DISTINCT stock_code FROM daily_bars WHERE adjustment_type = 'raw'"
+                )
+            else:
+                existing_df = store.query_df(
                     """
                     SELECT DISTINCT stock_code FROM daily_bars
-                    WHERE source = 'hk_auto' AND adjustment_type = 'raw'
-                    """
-                )["stock_code"].astype(str)
-            )
+                    WHERE source = ? AND adjustment_type = 'raw'
+                    """,
+                    [existing_source],
+                )
+            existing = set(existing_df["stock_code"].astype(str))
             excluded_existing = int(candidates["stock_code"].isin(existing).sum())
             candidates = candidates[~candidates["stock_code"].isin(existing)].copy()
 

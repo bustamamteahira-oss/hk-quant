@@ -108,3 +108,145 @@ def test_validation_batch_and_manifest_scoped_cli_arguments():
         "--source", "auto",
     ])
     assert audit.codes_file == "reports/validation_batch_50.csv"
+
+
+def test_phase1_sources_and_cli_subcommands():
+    assert _provider_name("yahoo") == "yahoo_finance"
+    assert _provider_name("canonical") == "canonical"
+    parser = build_parser()
+    hkex_args = parser.parse_args([
+        "sync-hkex-quotations", "--start", "2026-12-14", "--end", "2026-12-18", "--boards", "main,gem"
+    ])
+    assert hkex_args.command == "sync-hkex-quotations"
+    assert hkex_args.boards == "main,gem"
+
+    reconcile_args = parser.parse_args(["reconcile-bars", "--build-canonical", "--allow-unlisted"])
+    assert reconcile_args.command == "reconcile-bars"
+    assert reconcile_args.build_canonical
+    assert reconcile_args.allow_unlisted
+
+    factor_args = parser.parse_args(["sync-factors", "--limit", "5"])
+    assert factor_args.command == "sync-factors"
+    assert factor_args.limit == 5
+
+
+def test_build_labels_cli_wires_xhkg_calendar_and_session_gap(tmp_path, monkeypatch):
+    from datetime import date
+
+    import pandas as pd
+
+    from hkrocket.cli import _run
+    from hkrocket.storage.duckdb_store import DuckDBStore
+
+    monkeypatch.setenv("HKROCKET_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("HKROCKET_DB_PATH", raising=False)
+    monkeypatch.delenv("HKROCKET_RAW_DIR", raising=False)
+    monkeypatch.delenv("HKROCKET_REPORTS_DIR", raising=False)
+
+    # Stock 00700:
+    # - 2026-12-14 -> 2026-12-17: 3 calendar days, 3 XHKG sessions (gap=3 > 2 -> flagged)
+    # - 2026-12-24 -> 2026-12-28: 4 calendar days across Xmas, 1 XHKG session (gap=1 <= 1 -> valid!)
+    with DuckDBStore(tmp_path / "research.duckdb", tmp_path / "raw") as store:
+        bars = pd.DataFrame([
+            {"stock_code": "00700", "trade_date": date(2026, 12, 14), "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1000, "amount": 100000.0, "turnover_rate": 0.1},
+            {"stock_code": "00700", "trade_date": date(2026, 12, 17), "open": 100.0, "high": 110.0, "low": 99.0, "close": 108.0, "volume": 1000, "amount": 108000.0, "turnover_rate": 0.1},
+            {"stock_code": "00700", "trade_date": date(2026, 12, 24), "open": 108.0, "high": 110.0, "low": 107.0, "close": 109.0, "volume": 1000, "amount": 109000.0, "turnover_rate": 0.1},
+            {"stock_code": "00700", "trade_date": date(2026, 12, 28), "open": 110.0, "high": 121.0, "low": 109.0, "close": 120.0, "volume": 1000, "amount": 120000.0, "turnover_rate": 0.1},
+        ])
+        store.save_bars(bars, "canonical", "raw", provider_used="tencent_finance", currency="HKD", mirror_provider_table=False)
+
+    parser = build_parser()
+    # With --max-entry-session-gap 1:
+    # - signal 2026-12-14 -> entry 2026-12-17 has session distance 3 (>1) => suspended_or_gap_entry
+    # - signal 2026-12-24 -> entry 2026-12-28 has session distance 1 (<=1, Xmas closed!) => complete_raw_unadjusted
+    args = parser.parse_args([
+        "build-labels", "--source", "canonical", "--horizons", "1", "--max-entry-session-gap", "1",
+    ])
+    assert _run(args) == 0
+
+    with DuckDBStore(tmp_path / "research.duckdb", tmp_path / "raw") as store:
+        lbl = store.query_df(
+            "SELECT signal_date, entry_date, label_status FROM forward_labels ORDER BY signal_date"
+        )
+        statuses = dict(zip(pd.to_datetime(lbl["signal_date"]).dt.date, lbl["label_status"]))
+        assert statuses[date(2026, 12, 14)] == "suspended_or_gap_entry"
+        assert statuses[date(2026, 12, 24)] == "complete_raw_unadjusted"
+        cal = store.query_df("SELECT COUNT(*) AS n, SUM(CASE WHEN is_approximate THEN 1 ELSE 0 END) AS approx FROM trading_calendar")
+        assert int(cal.iloc[0]["n"]) > 0
+        assert int(cal.iloc[0]["approx"]) == 0
+
+
+def test_event_study_cli_uses_xhkg_calendar_and_isolates_policy_version(tmp_path, monkeypatch):
+    from datetime import date
+
+    import pandas as pd
+    import pytest
+
+    from hkrocket.calendar import HKEXCalendar
+    from hkrocket.cli import _run
+    from hkrocket.storage.duckdb_store import DuckDBStore
+
+    monkeypatch.setenv("HKROCKET_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("HKROCKET_DB_PATH", raising=False)
+    monkeypatch.delenv("HKROCKET_RAW_DIR", raising=False)
+    monkeypatch.delenv("HKROCKET_REPORTS_DIR", raising=False)
+
+    cal = HKEXCalendar()
+    sessions = cal.sessions_in_range(date(2026, 6, 1), date(2026, 6, 30))
+    # Drop sessions[5] from ALL securities so feature-derived index compresses gap 10 -> 9!
+    kept_sessions = [d for i, d in enumerate(sessions[:11]) if i != 5]
+    event_a, event_b = sessions[0], sessions[10]
+
+    with DuckDBStore(tmp_path / "research.duckdb", tmp_path / "raw") as store:
+        store.save_universe(
+            pd.DataFrame({
+                "stock_code": ["00700"], "name": ["TENCENT"], "board": ["Main Board"],
+                "instrument_type": ["ordinary_candidate"], "board_lot": pd.Series([100], dtype="Int64"),
+                "currency": ["HKD"],
+            }),
+            date(2026, 6, 30), "hkex_securities_list", "current_survivors_backfill",
+        )
+        feats_v1 = pd.DataFrame([
+            {"stock_code": "00700", "trade_date": d, "amount_ratio_1d": 3.0 if d in (event_a, event_b) else 1.0, "return_1d": 0.05 if d in (event_a, event_b) else 0.0}
+            for d in kept_sessions
+        ])
+        labels_v1 = pd.DataFrame([
+            {
+                "stock_code": "00700", "signal_date": d, "horizon": 20, "mfe": 0.40, "mae": -0.05,
+                "label_status": "complete_raw_unadjusted", "window_coverage_ratio": 1.0,
+            }
+            for d in (event_a, event_b)
+        ])
+        labels_v2 = labels_v1.copy()
+        labels_v2["mfe"] = 0.05  # Distinct policy_v2 outcome to verify isolation.
+        store.replace_derived_table_scope("daily_features", feats_v1, "canonical", "raw", policy_version="policy_v1")
+        store.replace_derived_table_scope("forward_labels", labels_v1, "canonical", "raw", policy_version="policy_v1")
+        store.replace_derived_table_scope("daily_features", feats_v1, "canonical", "raw", policy_version="policy_v2")
+        store.replace_derived_table_scope("forward_labels", labels_v2, "canonical", "raw", policy_version="policy_v2")
+
+    parser = build_parser()
+    # True XHKG session distance between sessions[0] and sessions[10] is 10 >= cooldown 10 -> 2 events!
+    args_v1 = parser.parse_args([
+        "event-study", "--source", "canonical", "--policy-version", "policy_v1",
+        "--horizon", "20", "--cooldown", "10",
+    ])
+    assert _run(args_v1) == 0
+    df_v1 = pd.read_csv(tmp_path / "reports" / "event_study_latest.csv")
+    assert int(df_v1.iloc[0]["event_count"]) == 2
+    assert float(df_v1.iloc[0]["hit30_rate"]) == 1.0
+    md_v1 = (tmp_path / "reports" / "event_study_latest.md").read_text(encoding="utf-8")
+    assert "policy_v1" in md_v1
+    assert "exchange_calendars:XHKG" in md_v1
+
+    args_v2 = parser.parse_args([
+        "event-study", "--source", "canonical", "--policy-version", "policy_v2",
+        "--horizon", "20", "--cooldown", "10",
+    ])
+    assert _run(args_v2) == 0
+    df_v2 = pd.read_csv(tmp_path / "reports" / "event_study_latest.csv")
+    assert int(df_v2.iloc[0]["event_count"]) == 2
+    assert float(df_v2.iloc[0]["hit30_rate"]) == 0.0
+
+    bad = parser.parse_args(["event-study", "--source", "tencent", "--policy-version", "policy_v2"])
+    with pytest.raises(SystemExit, match="canonical"):
+        _run(bad)

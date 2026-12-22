@@ -25,17 +25,22 @@ COLUMN_ALIASES = {
 
 
 def normalize_stock_code(value: Any) -> str:
-    """Return a five-character HKEX code without a suffix."""
+    """Return a five-character HKEX code without a prefix or suffix.
+
+    Rejects codes with more than five digits rather than silently slicing the
+    trailing digits (for example, A-share ``600519`` raises ``ValueError``).
+    """
     if value is None or pd.isna(value):
         raise ValueError("stock code is empty")
     raw = str(value).strip().upper()
-    raw = re.sub(r"\.HK$", "", raw)
-    raw = re.sub(r"\.0+$", "", raw)
-    raw = re.sub(r"[^0-9]", "", raw)
     if not raw:
+        raise ValueError("stock code is empty")
+    raw = re.sub(r"\.HK$", "", raw)
+    raw = re.sub(r"^HK", "", raw)
+    if re.fullmatch(r"\d+\.0+", raw):
+        raw = raw.split(".", 1)[0]
+    if not raw.isdigit() or not (1 <= len(raw) <= 5) or int(raw) <= 0:
         raise ValueError(f"invalid stock code: {value!r}")
-    if len(raw) > 5:
-        raw = raw[-5:]
     return raw.zfill(5)
 
 
@@ -201,7 +206,7 @@ def normalize_bars(frame: pd.DataFrame, stock_code: str) -> pd.DataFrame:
 def invalid_ohlc_mask(
     frame: pd.DataFrame, tolerance: float = OHLC_PRICE_TOLERANCE
 ) -> pd.Series:
-    """Return rows whose OHLC prices violate the daily-bar range beyond float tolerance."""
+    """Return rows whose OHLC prices are non-positive, missing, or violate range beyond tolerance."""
     if tolerance < 0:
         raise ValueError("OHLC tolerance must be non-negative")
     if frame.empty:
@@ -215,10 +220,58 @@ def invalid_ohlc_mask(
         for column in required
     }
     invalid = (
-        (prices["low"] > prices["high"] + tolerance)
+        (prices["open"] <= 0)
+        | (prices["high"] <= 0)
+        | (prices["low"] <= 0)
+        | (prices["close"] <= 0)
+        | (prices["low"] > prices["high"] + tolerance)
         | (prices["open"] < prices["low"] - tolerance)
         | (prices["open"] > prices["high"] + tolerance)
         | (prices["close"] < prices["low"] - tolerance)
         | (prices["close"] > prices["high"] + tolerance)
     )
     return invalid.fillna(True).astype(bool)
+
+
+def nominal_close_outside_hl_mask(
+    frame: pd.DataFrame, tolerance: float = OHLC_PRICE_TOLERANCE
+) -> pd.Series:
+    """Return rows where HKEX nominal close falls outside executed board-lot [low, high].
+
+    On HKEX, the official Nominal Closing Price can be determined by the last
+    resting bid/ask or odd-lot quote even when board-lot trades stayed inside a
+    narrower [low, high] range.
+    """
+    if tolerance < 0:
+        raise ValueError("OHLC tolerance must be non-negative")
+    if frame.empty:
+        return pd.Series(False, index=frame.index, dtype=bool)
+    required = {"open", "high", "low", "close"}
+    missing = required - set(frame.columns)
+    if missing:
+        raise ValueError(f"OHLC frame is missing columns: {sorted(missing)}")
+    prices = {
+        column: pd.to_numeric(frame[column], errors="coerce")
+        for column in required
+    }
+    valid_range = (
+        (prices["open"] > 0)
+        & (prices["high"] > 0)
+        & (prices["low"] > 0)
+        & (prices["close"] > 0)
+        & (prices["low"] <= prices["high"] + tolerance)
+        & (prices["open"] >= prices["low"] - tolerance)
+        & (prices["open"] <= prices["high"] + tolerance)
+    )
+    outside = (prices["close"] < prices["low"] - tolerance) | (
+        prices["close"] > prices["high"] + tolerance
+    )
+    return (valid_range & outside).fillna(False).astype(bool)
+
+
+def is_hkd_currency(value: Any) -> bool:
+    """Return True only when currency is explicitly HKD (fail-closed on unknown/missing)."""
+    if value is None or pd.isna(value):
+        return False
+    token = str(value).strip().upper()
+    return token == "HKD"

@@ -69,3 +69,81 @@ def test_gap_inside_forward_window_is_rejected():
     ]
     result = compute_labels_for_security(bars, horizons=(2,))
     assert result.iloc[0].label_status == "suspended_or_gap_window"
+
+
+def test_xhkg_session_window_does_not_stretch_past_fixed_horizon():
+    from hkrocket.calendar import HKEXCalendar
+
+    cal = HKEXCalendar()
+    all_sessions = cal.sessions_in_range(
+        pd.Timestamp("2026-06-01").date(), pd.Timestamp("2026-08-15").date()
+    )
+    # Pick every 4th XHKG session so adjacent gaps are all 4 <= 5.
+    sparse_dates = all_sessions[::4][:8]
+    bars = pd.DataFrame({
+        "stock_code": "08218",
+        "trade_date": sparse_dates,
+        "open": [1.0] * 8,
+        "high": [1.05, 1.10, 1.15, 1.20, 1.12, 1.10, 9.99, 9.99],
+        "low": [0.98, 0.95, 0.96, 0.97, 0.98, 0.99, 0.90, 0.90],
+        "close": [1.02] * 8,
+        "volume": [10000] * 8,
+    })
+    # Default min_window_coverage=1.0 rejects the 5/20 sparse window from complete_*.
+    strict_labels = compute_labels_for_security(
+        bars, horizons=(20,), calendar=cal, max_entry_session_gap=5
+    )
+    strict_row = strict_labels.iloc[0]
+    assert strict_row.window_mode == "xhkg_sessions"
+    assert strict_row.label_status == "incomplete_window_coverage"
+    assert strict_row.window_coverage_status == "sparse"
+    assert abs(strict_row.window_coverage_ratio - 0.25) < 1e-9
+    assert int(strict_row.window_span_sessions) == 20
+    assert int(strict_row.window_obs_count) == 5
+    assert pd.isna(strict_row.mfe)
+
+    # Even when coverage threshold is explicitly relaxed to 0.25, window [4, 23]
+    # still must NOT stretch to include sparse_dates[6] (idx 24, high=9.99).
+    relaxed_labels = compute_labels_for_security(
+        bars, horizons=(20,), calendar=cal, max_entry_session_gap=5, min_window_coverage=0.25
+    )
+    row = relaxed_labels.iloc[0]
+    assert row.window_mode == "xhkg_sessions"
+    assert row.label_status == "complete_raw_unadjusted"
+    assert row.window_coverage_status == "partial"
+    assert abs(row.window_coverage_ratio - 0.25) < 1e-9
+    assert int(row.window_span_sessions) == 20
+    assert int(row.window_obs_count) == 5
+    assert abs(row.mfe - 0.20) < 1e-9
+    assert int(row.days_to_20pct) == 9  # session idx 12 - entry idx 4 + 1 = 9
+
+
+def test_xhkg_label_builder_rejects_non_session_and_duplicate_dates():
+    import pytest
+
+    from hkrocket.calendar import HKEXCalendar
+
+    cal = HKEXCalendar()
+    weekend_bars = pd.DataFrame({
+        "stock_code": "00700",
+        "trade_date": [pd.Timestamp("2026-12-18").date(), pd.Timestamp("2026-12-19").date()],
+        "open": [100.0, 100.0],
+        "high": [101.0, 101.0],
+        "low": [99.0, 99.0],
+        "close": [100.0, 100.0],
+        "volume": [1000, 1000],
+    })
+    with pytest.raises(ValueError, match="Non-XHKG session dates"):
+        compute_labels_for_security(weekend_bars, horizons=(1,), calendar=cal)
+
+    dup_bars = pd.DataFrame({
+        "stock_code": "00700",
+        "trade_date": [pd.Timestamp("2026-12-18").date(), pd.Timestamp("2026-12-18").date()],
+        "open": [100.0, 100.0],
+        "high": [101.0, 101.0],
+        "low": [99.0, 99.0],
+        "close": [100.0, 100.0],
+        "volume": [1000, 1000],
+    })
+    with pytest.raises(ValueError, match="Duplicate trade dates"):
+        compute_labels_for_security(dup_bars, horizons=(1,), calendar=cal)

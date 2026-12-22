@@ -13,6 +13,7 @@ reports/*.csv
 reports/*.json
 reports/*.html
 reports/*.parquet
+reports/*.md
 !reports/.gitkeep
 *.log
 .DS_Store

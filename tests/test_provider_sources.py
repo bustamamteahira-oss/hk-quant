@@ -336,3 +336,92 @@ def test_auto_fallback_rejects_amount_complete_provider_with_invalid_ohlc(monkey
     assert normalized.open.tolist() == [1.0]
     assert normalized.high.tolist() == [1.2]
     assert normalized.amount.isna().all()
+
+
+def test_tencent_provider_extracts_corporate_action_dict_and_requests_max_page_cap():
+    row_with_consolidation = [
+        "2020-08-03", "0.54", "0.54", "0.54", "0.54", "200.00",
+        {"cqr": "2020-08-03", "hgcgContent": "每20股合并为1股"},
+        "0.00", "0.01", "0.000", "0.000",
+    ]
+    payload = _tencent_payload("hk08218", [row_with_consolidation])
+    session = _FakeSession([_FakeResponse(payload)])
+    provider = TencentHKProvider(session=session, request_interval_seconds=0)
+    bars = provider.get_daily_bars("08218", date(2020, 8, 1), date(2020, 8, 5))
+
+    assert ",2000," in session.calls[0]["params"]["param"]
+    assert bars.attrs["raw_payloads"] == [payload]
+    actions = bars.attrs["corporate_actions"]
+    assert len(actions) == 1
+    assert actions[0]["action_type"] == "consolidation"
+    assert abs(actions[0]["split_ratio"] - 0.05) < 1e-9
+
+
+def test_backfill_continues_past_single_security_provider_chain_error(tmp_path, monkeypatch):
+    from hkrocket.ingestion.backfill import backfill_bars
+    from hkrocket.providers.base import ProviderChainError
+    from hkrocket.storage.duckdb_store import DuckDBStore
+
+    settings = type(
+        "SettingsStub",
+        (),
+        {
+            "db_path": tmp_path / "research.duckdb",
+            "raw_dir": tmp_path / "raw",
+            "reports_dir": tmp_path / "reports",
+            "adjustment": "raw",
+            "request_interval_seconds": 0,
+            "max_retries": 0,
+            "retry_backoff_seconds": 0,
+            "universe_mode": "current_survivors_backfill",
+        },
+    )()
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        store.save_universe(
+            pd.DataFrame({
+                "stock_code": ["00001", "00002"],
+                "name": ["Bad", "Good"],
+                "board": ["Main Board", "Main Board"],
+                "instrument_type": ["ordinary_candidate", "ordinary_candidate"],
+            }),
+            date(2026, 12, 21),
+            "hkex",
+            "current_survivors_backfill",
+        )
+
+    class FakeProvider:
+        name = "hk_auto"
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("hkrocket.ingestion.backfill.make_provider", lambda source: FakeProvider())
+
+    def fake_fetch(settings, source, code, *args, **kwargs):
+        if code == "00001":
+            raise ProviderChainError("single stock failed", all_disabled=False)
+        return 5
+
+    monkeypatch.setattr("hkrocket.ingestion.backfill.fetch_and_store_one", fake_fetch)
+    counts = backfill_bars(settings, source="auto", start_date=date(2026, 1, 1), end_date=date(2026, 1, 31))
+    assert counts["failed"] == 1
+    assert counts["success"] == 1
+    assert counts["rows"] == 5
+
+
+def test_save_raw_frame_sanitizes_date_and_payload_attrs(tmp_path):
+    from hkrocket.storage.duckdb_store import DuckDBStore
+
+    frame = pd.DataFrame({"date": ["2020-08-03"], "close": [0.40]})
+    frame.attrs["provider_name"] = "tencent_finance"
+    frame.attrs["pulled_date"] = date(2026, 12, 22)
+    frame.attrs["corporate_actions"] = [{"ex_date": date(2020, 8, 3), "event_type": "consolidation"}]
+    frame.attrs["raw_payloads"] = [{"code": 0}]
+    with DuckDBStore(tmp_path / "research.duckdb", tmp_path / "raw") as store:
+        saved = store.save_raw_frame(frame, "tencent_finance/bars/08218.parquet")
+    loaded = pd.read_parquet(saved)
+    assert len(loaded) == 1
+    assert loaded.attrs.get("provider_name") == "tencent_finance"
+    assert loaded.attrs.get("pulled_date") == "2026-12-22"
+    assert "corporate_actions" not in loaded.attrs
+    assert "raw_payloads" not in loaded.attrs

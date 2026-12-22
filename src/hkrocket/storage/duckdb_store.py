@@ -1,12 +1,82 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import duckdb
 import pandas as pd
+
+from ..normalization import is_hkd_currency
+
+
+def _sha256_file(path_str: Any, cache: dict[str, str | None]) -> str | None:
+    if path_str is None or pd.isna(path_str):
+        return None
+    key = str(path_str).strip()
+    if not key:
+        return None
+    if key in cache:
+        return cache[key]
+    path = Path(key)
+    if not path.is_file():
+        cache[key] = None
+        return None
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    result = digest.hexdigest()
+    cache[key] = result
+    return result
+
+
+def _norm_hash_float(value: Any) -> float | None:
+    if value is None or pd.isna(value):
+        return None
+    f = float(value)
+    return f if math.isfinite(f) else None
+
+
+def _norm_hash_int(value: Any) -> int | None:
+    if value is None or pd.isna(value):
+        return None
+    return int(round(float(value)))
+
+
+def _norm_hash_bool(value: Any) -> bool | None:
+    if value is None or pd.isna(value):
+        return None
+    return bool(value)
+
+
+def _observation_content_hash(row: dict[str, Any]) -> str:
+    payload = {
+        "currency": None if row.get("currency") is None or pd.isna(row.get("currency")) else str(row.get("currency")).strip().upper(),
+        "open": _norm_hash_float(row.get("open")),
+        "high": _norm_hash_float(row.get("high")),
+        "low": _norm_hash_float(row.get("low")),
+        "close": _norm_hash_float(row.get("close")),
+        "adj_close": _norm_hash_float(row.get("adj_close")),
+        "volume": _norm_hash_int(row.get("volume")),
+        "amount": _norm_hash_float(row.get("amount")),
+        "turnover_rate": _norm_hash_float(row.get("turnover_rate")),
+        "suspended": _norm_hash_bool(row.get("suspended")),
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def normalize_policy_version(source: str, policy_version: str | None = None) -> str:
+    """Normalize policy_version: canonical defaults to 'policy_v1', raw sources use ''."""
+    norm_source = (source or "").strip().lower()
+    raw_policy = "" if policy_version is None else str(policy_version).strip()
+    if norm_source == "canonical":
+        return raw_policy or "policy_v1"
+    return raw_policy
 
 
 class DuckDBStore:
@@ -73,6 +143,236 @@ class DuckDBStore:
         if column not in columns:
             self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {sql_type}")
 
+    def _create_provider_daily_bars_table(self) -> None:
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS provider_daily_bars (
+                observation_id VARCHAR PRIMARY KEY,
+                provider_name VARCHAR NOT NULL,
+                stock_code VARCHAR NOT NULL,
+                trade_date DATE NOT NULL,
+                adjustment_type VARCHAR NOT NULL DEFAULT 'raw',
+                version_num INTEGER NOT NULL DEFAULT 1,
+                content_hash VARCHAR NOT NULL,
+                currency VARCHAR,
+                open DOUBLE,
+                high DOUBLE,
+                low DOUBLE,
+                close DOUBLE,
+                adj_close DOUBLE,
+                volume BIGINT,
+                amount DOUBLE,
+                turnover_rate DOUBLE,
+                suspended BOOLEAN,
+                raw_file_path VARCHAR,
+                raw_file_sha256 VARCHAR,
+                logical_source VARCHAR,
+                pulled_at TIMESTAMP NOT NULL
+            )
+        """)
+
+    def _migrate_provider_daily_bars(self) -> None:
+        columns = {
+            row[1]
+            for row in self.conn.execute("PRAGMA table_info('provider_daily_bars')").fetchall()
+        }
+        if "observation_id" in columns:
+            return
+        legacy_df = self.conn.execute("SELECT * FROM provider_daily_bars").df()
+        hash_cache: dict[str, str | None] = {}
+        migrated_rows: list[dict[str, Any]] = []
+        for rec in legacy_df.to_dict("records"):
+            chash = _observation_content_hash(rec)
+            prov = str(rec["provider_name"])
+            code = str(rec["stock_code"])
+            tdate = rec["trade_date"]
+            adj = str(rec.get("adjustment_type") or "raw")
+            obs_key = f"{prov}|{code}|{tdate}|{adj}|1|{chash}"
+            obs_id = hashlib.sha256(obs_key.encode("utf-8")).hexdigest()
+            raw_ccy = rec.get("currency")
+            clean_ccy = (
+                None
+                if raw_ccy is None or pd.isna(raw_ccy)
+                else (str(raw_ccy).strip().upper() or None)
+            )
+            raw_path_val = rec.get("raw_file_path")
+            clean_raw_path = (
+                None
+                if raw_path_val is None or pd.isna(raw_path_val)
+                else (str(raw_path_val).strip() or None)
+            )
+            migrated_rows.append(
+                {
+                    "observation_id": obs_id,
+                    "provider_name": prov,
+                    "stock_code": code,
+                    "trade_date": tdate,
+                    "adjustment_type": adj,
+                    "version_num": 1,
+                    "content_hash": chash,
+                    "currency": clean_ccy,
+                    "open": rec.get("open"),
+                    "high": rec.get("high"),
+                    "low": rec.get("low"),
+                    "close": rec.get("close"),
+                    "adj_close": rec.get("adj_close"),
+                    "volume": rec.get("volume"),
+                    "amount": rec.get("amount"),
+                    "turnover_rate": rec.get("turnover_rate"),
+                    "suspended": rec.get("suspended"),
+                    "raw_file_path": clean_raw_path,
+                    "raw_file_sha256": _sha256_file(clean_raw_path, hash_cache),
+                    "logical_source": rec.get("logical_source") or prov,
+                    "pulled_at": rec.get("pulled_at"),
+                }
+            )
+        self.conn.execute("BEGIN TRANSACTION")
+        try:
+            self.conn.execute("DROP TABLE provider_daily_bars")
+            self._create_provider_daily_bars_table()
+            if migrated_rows:
+                mig_df = pd.DataFrame(migrated_rows)
+                cols = list(mig_df.columns)
+                col_list = ", ".join(cols)
+                self.conn.register("_mig_provider_bars_df", mig_df[cols])
+                try:
+                    self.conn.execute(
+                        f"INSERT INTO provider_daily_bars ({col_list}) SELECT {col_list} FROM _mig_provider_bars_df"
+                    )
+                finally:
+                    self.conn.unregister("_mig_provider_bars_df")
+            self.conn.execute("COMMIT")
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise
+
+    def _create_cross_source_audit_table(self) -> None:
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS cross_source_audit (
+                stock_code VARCHAR NOT NULL,
+                trade_date DATE NOT NULL,
+                adjustment_type VARCHAR NOT NULL DEFAULT 'raw',
+                is_hkex_session BOOLEAN NOT NULL,
+                providers_present VARCHAR NOT NULL,
+                provider_count INTEGER NOT NULL,
+                official_suspended BOOLEAN,
+                close_min DOUBLE,
+                close_max DOUBLE,
+                close_rel_spread DOUBLE,
+                volume_min BIGINT,
+                volume_max BIGINT,
+                amount_min DOUBLE,
+                amount_max DOUBLE,
+                amount_rel_spread DOUBLE,
+                conflict_type VARCHAR NOT NULL,
+                conflict_detail VARCHAR,
+                audited_at TIMESTAMP NOT NULL,
+                PRIMARY KEY (stock_code, trade_date, adjustment_type)
+            )
+        """)
+
+    def _migrate_cross_source_audit(self) -> None:
+        columns = {
+            row[1]
+            for row in self.conn.execute("PRAGMA table_info('cross_source_audit')").fetchall()
+        }
+        if "adjustment_type" in columns:
+            return
+        self.conn.execute("BEGIN TRANSACTION")
+        try:
+            self.conn.execute("ALTER TABLE cross_source_audit RENAME TO cross_source_audit_legacy")
+            self._create_cross_source_audit_table()
+            self.conn.execute("""
+                INSERT INTO cross_source_audit (
+                    stock_code, trade_date, adjustment_type, is_hkex_session,
+                    providers_present, provider_count, official_suspended,
+                    close_min, close_max, close_rel_spread, volume_min, volume_max,
+                    amount_min, amount_max, amount_rel_spread, conflict_type,
+                    conflict_detail, audited_at
+                )
+                SELECT
+                    stock_code, trade_date, 'raw', is_hkex_session,
+                    providers_present, provider_count, official_suspended,
+                    close_min, close_max, close_rel_spread, volume_min, volume_max,
+                    amount_min, amount_max, amount_rel_spread, conflict_type,
+                    conflict_detail, audited_at
+                FROM cross_source_audit_legacy
+            """)
+            self.conn.execute("DROP TABLE cross_source_audit_legacy")
+            self.conn.execute("COMMIT")
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise
+
+    def _create_canonical_daily_bars_table(self) -> None:
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS canonical_daily_bars (
+                stock_code VARCHAR NOT NULL,
+                trade_date DATE NOT NULL,
+                adjustment_type VARCHAR NOT NULL DEFAULT 'raw',
+                policy_version VARCHAR NOT NULL DEFAULT 'policy_v1',
+                currency VARCHAR,
+                open DOUBLE,
+                high DOUBLE,
+                low DOUBLE,
+                close DOUBLE,
+                volume BIGINT,
+                amount DOUBLE,
+                turnover_rate DOUBLE,
+                suspended BOOLEAN,
+                is_zero_trade BOOLEAN NOT NULL,
+                is_odd_lot_only BOOLEAN NOT NULL,
+                nominal_close_outside_hl BOOLEAN NOT NULL,
+                primary_provider VARCHAR NOT NULL,
+                primary_observation_id VARCHAR,
+                primary_version_num INTEGER,
+                amount_provider VARCHAR,
+                amount_observation_id VARCHAR,
+                amount_version_num INTEGER,
+                selection_reason VARCHAR NOT NULL,
+                built_at TIMESTAMP NOT NULL,
+                PRIMARY KEY (stock_code, trade_date, adjustment_type, policy_version)
+            )
+        """)
+
+    def _migrate_canonical_daily_bars(self) -> None:
+        columns = {
+            row[1]
+            for row in self.conn.execute("PRAGMA table_info('canonical_daily_bars')").fetchall()
+        }
+        if "policy_version" in columns:
+            self._ensure_column("canonical_daily_bars", "primary_observation_id", "VARCHAR")
+            self._ensure_column("canonical_daily_bars", "primary_version_num", "INTEGER")
+            self._ensure_column("canonical_daily_bars", "amount_observation_id", "VARCHAR")
+            self._ensure_column("canonical_daily_bars", "amount_version_num", "INTEGER")
+            return
+        self.conn.execute("BEGIN TRANSACTION")
+        try:
+            self.conn.execute("ALTER TABLE canonical_daily_bars RENAME TO canonical_daily_bars_legacy")
+            self._create_canonical_daily_bars_table()
+            self.conn.execute("""
+                INSERT INTO canonical_daily_bars (
+                    stock_code, trade_date, adjustment_type, policy_version, currency,
+                    open, high, low, close, volume, amount, turnover_rate,
+                    suspended, is_zero_trade, is_odd_lot_only, nominal_close_outside_hl,
+                    primary_provider, primary_observation_id, primary_version_num,
+                    amount_provider, amount_observation_id, amount_version_num,
+                    selection_reason, built_at
+                )
+                SELECT
+                    stock_code, trade_date, adjustment_type, 'policy_v1', currency,
+                    open, high, low, close, volume, amount, turnover_rate,
+                    suspended, is_zero_trade, is_odd_lot_only, nominal_close_outside_hl,
+                    primary_provider, NULL, NULL,
+                    amount_provider, NULL, NULL,
+                    selection_reason, built_at
+                FROM canonical_daily_bars_legacy
+            """)
+            self.conn.execute("DROP TABLE canonical_daily_bars_legacy")
+            self.conn.execute("COMMIT")
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise
+
     def _init_schema(self) -> None:
         self.conn.execute("""
             CREATE TABLE IF NOT EXISTS security_master (
@@ -92,7 +392,8 @@ class DuckDBStore:
             CREATE TABLE IF NOT EXISTS daily_bars (
                 stock_code VARCHAR, trade_date DATE, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE,
                 volume BIGINT, amount DOUBLE, turnover_rate DOUBLE, adjustment_type VARCHAR,
-                source VARCHAR, pulled_at TIMESTAMP, provider_used VARCHAR
+                source VARCHAR, pulled_at TIMESTAMP, provider_used VARCHAR, currency VARCHAR,
+                policy_version VARCHAR DEFAULT ''
             )
         """)
         self.conn.execute("""
@@ -158,6 +459,12 @@ class DuckDBStore:
         self._ensure_column("universe_snapshot", "isin", "VARCHAR")
         self._ensure_column("universe_snapshot", "currency", "VARCHAR")
         self._ensure_column("daily_bars", "provider_used", "VARCHAR")
+        self._ensure_column("daily_bars", "currency", "VARCHAR")
+        self._ensure_column("daily_bars", "policy_version", "VARCHAR")
+        self.conn.execute(
+            "UPDATE daily_bars SET policy_version = CASE WHEN source = 'canonical' THEN 'policy_v1' ELSE '' END "
+            "WHERE policy_version IS NULL"
+        )
         self._create_ingestion_state_table()
         self._migrate_ingestion_state()
         self.conn.execute("""
@@ -170,27 +477,131 @@ class DuckDBStore:
                 zero_volume_ratio_20 DOUBLE, distance_to_20d_high DOUBLE, distance_to_60d_high DOUBLE,
                 volatility_20 DOUBLE, volatility_60 DOUBLE, range_1d DOUBLE, close_location DOUBLE,
                 consecutive_up_days DOUBLE, median_amount_20 DOUBLE, median_amount_60 DOUBLE,
-                feature_version VARCHAR
+                feature_version VARCHAR, source VARCHAR, adjustment_type VARCHAR,
+                policy_version VARCHAR DEFAULT ''
             )
         """)
         self.conn.execute("""
             CREATE TABLE IF NOT EXISTS forward_labels (
                 stock_code VARCHAR, signal_date DATE, horizon INTEGER, entry_date DATE, entry_price DOUBLE,
                 mfe DOUBLE, mae DOUBLE, days_to_20pct INTEGER, days_to_30pct INTEGER, days_to_50pct INTEGER,
-                label_status VARCHAR, price_basis VARCHAR
+                label_status VARCHAR, price_basis VARCHAR, source VARCHAR, adjustment_type VARCHAR,
+                window_end_date DATE, window_obs_count INTEGER, window_span_sessions INTEGER, window_mode VARCHAR,
+                window_coverage_ratio DOUBLE, window_coverage_status VARCHAR, policy_version VARCHAR DEFAULT ''
             )
         """)
+        self._ensure_column("daily_features", "source", "VARCHAR")
+        self._ensure_column("daily_features", "adjustment_type", "VARCHAR")
+        self._ensure_column("daily_features", "policy_version", "VARCHAR")
+        self.conn.execute(
+            "UPDATE daily_features SET policy_version = CASE WHEN COALESCE(source, 'hk_auto') = 'canonical' THEN 'policy_v1' ELSE '' END "
+            "WHERE policy_version IS NULL"
+        )
+        self._ensure_column("forward_labels", "source", "VARCHAR")
+        self._ensure_column("forward_labels", "adjustment_type", "VARCHAR")
+        self._ensure_column("forward_labels", "window_end_date", "DATE")
+        self._ensure_column("forward_labels", "window_obs_count", "INTEGER")
+        self._ensure_column("forward_labels", "window_span_sessions", "INTEGER")
+        self._ensure_column("forward_labels", "window_mode", "VARCHAR")
+        self._ensure_column("forward_labels", "window_coverage_ratio", "DOUBLE")
+        self._ensure_column("forward_labels", "window_coverage_status", "VARCHAR")
+        self._ensure_column("forward_labels", "policy_version", "VARCHAR")
+        self.conn.execute(
+            "UPDATE forward_labels SET policy_version = CASE WHEN COALESCE(source, 'hk_auto') = 'canonical' THEN 'policy_v1' ELSE '' END "
+            "WHERE policy_version IS NULL"
+        )
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS trading_calendar (
+                exchange VARCHAR NOT NULL,
+                trade_date DATE NOT NULL,
+                session_index INTEGER NOT NULL,
+                prev_trade_date DATE,
+                next_trade_date DATE,
+                calendar_source VARCHAR,
+                is_approximate BOOLEAN DEFAULT FALSE,
+                PRIMARY KEY (exchange, trade_date)
+            )
+        """)
+        self._ensure_column("trading_calendar", "calendar_source", "VARCHAR")
+        self._ensure_column("trading_calendar", "is_approximate", "BOOLEAN")
+        self._create_provider_daily_bars_table()
+        self._migrate_provider_daily_bars()
+        self.conn.execute("""
+            CREATE OR REPLACE VIEW provider_daily_bars_latest AS
+            SELECT * EXCLUDE (rn) FROM (
+                SELECT *,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY provider_name, stock_code, trade_date, adjustment_type
+                           ORDER BY version_num DESC, pulled_at DESC, observation_id DESC
+                       ) AS rn
+                FROM provider_daily_bars
+            ) WHERE rn = 1
+        """)
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS corporate_action_events (
+                provider_name VARCHAR NOT NULL,
+                stock_code VARCHAR NOT NULL,
+                ex_date DATE NOT NULL,
+                action_type VARCHAR NOT NULL,
+                split_ratio DOUBLE,
+                cash_dividend DOUBLE,
+                raw_factor DOUBLE,
+                description VARCHAR,
+                pulled_at TIMESTAMP NOT NULL,
+                PRIMARY KEY (provider_name, stock_code, ex_date, action_type)
+            )
+        """)
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS hkex_official_quotes (
+                trade_date DATE NOT NULL,
+                board VARCHAR NOT NULL,
+                stock_code VARCHAR NOT NULL,
+                stock_name VARCHAR,
+                currency VARCHAR,
+                suspended BOOLEAN NOT NULL,
+                prev_close DOUBLE,
+                open DOUBLE,
+                high DOUBLE,
+                low DOUBLE,
+                close DOUBLE,
+                bid DOUBLE,
+                ask DOUBLE,
+                volume BIGINT,
+                odd_lot_volume BIGINT,
+                amount DOUBLE,
+                raw_file_path VARCHAR,
+                pulled_at TIMESTAMP NOT NULL,
+                PRIMARY KEY (trade_date, stock_code)
+            )
+        """)
+        self._create_cross_source_audit_table()
+        self._migrate_cross_source_audit()
+        self._create_canonical_daily_bars_table()
+        self._migrate_canonical_daily_bars()
 
     def save_raw_frame(self, frame: pd.DataFrame, relative_path: str) -> str:
         path = self.raw_dir / relative_path
         path.parent.mkdir(parents=True, exist_ok=True)
-        frame.to_parquet(path, index=False)
+        out = frame.copy(deep=False)
+        safe_attrs = {
+            k: v
+            for k, v in (frame.attrs or {}).items()
+            if k not in {"raw_payload", "raw_payloads", "corporate_actions"}
+        }
+        out.attrs = json.loads(json.dumps(safe_attrs, default=str)) if safe_attrs else {}
+        out.to_parquet(path, index=False)
         return str(path)
 
     def save_raw_json(self, payload: dict[str, Any], relative_path: str) -> str:
         path = self.raw_dir / relative_path
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+        return str(path)
+
+    def save_raw_text(self, text: str, relative_path: str) -> str:
+        path = self.raw_dir / relative_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
         return str(path)
 
     def save_universe(self, frame: pd.DataFrame, snapshot_date, source: str, universe_mode: str) -> None:
@@ -396,24 +807,43 @@ class DuckDBStore:
         source: str,
         adjustment_type: str = "raw",
         provider_used: str | None = None,
+        *,
+        currency: str | None = None,
+        raw_file_path: str | None = None,
+        mirror_provider_table: bool = True,
+        policy_version: str | None = None,
     ) -> int:
         """Atomically upsert only dates actually returned in this batch.
 
         Exact-key replacement is safer than deleting a min/max date range: an incomplete
         provider response must not erase valid dates missing from that response.
+        Also mirrors rows into ``provider_daily_bars`` keyed by actual ``provider_name``
+        so different providers never overwrite one another.
         """
         if frame.empty:
             return 0
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         normalized_adjustment = adjustment_type or "raw"
+        actual_provider = provider_used or source
+        norm_policy = normalize_policy_version(source, policy_version)
         data = frame.copy()
         data["adjustment_type"] = normalized_adjustment
         data["source"] = source
         data["pulled_at"] = now
-        data["provider_used"] = provider_used or source
+        data["provider_used"] = actual_provider
+        data["policy_version"] = norm_policy
+        if currency is not None:
+            data["currency"] = str(currency).strip().upper() or None
+        elif "currency" in data.columns:
+            data["currency"] = data["currency"].map(
+                lambda v: None if v is None or pd.isna(v) else (str(v).strip().upper() or None)
+            )
+        else:
+            data["currency"] = None
         fields = [
             "stock_code", "trade_date", "open", "high", "low", "close", "volume", "amount",
             "turnover_rate", "adjustment_type", "source", "pulled_at", "provider_used",
+            "currency", "policy_version",
         ]
         data = data[fields]
         data = data.sort_values(["stock_code", "trade_date"]).drop_duplicates(
@@ -430,16 +860,19 @@ class DuckDBStore:
                       AND daily_bars.trade_date = _bars_df.trade_date
                       AND daily_bars.source = _bars_df.source
                       AND daily_bars.adjustment_type = _bars_df.adjustment_type
+                      AND COALESCE(daily_bars.policy_version, '') = _bars_df.policy_version
                 )
             """)
             self.conn.execute("""
                 INSERT INTO daily_bars (
                     stock_code, trade_date, open, high, low, close, volume, amount,
-                    turnover_rate, adjustment_type, source, pulled_at, provider_used
+                    turnover_rate, adjustment_type, source, pulled_at, provider_used,
+                    currency, policy_version
                 )
                 SELECT
                     stock_code, trade_date, open, high, low, close, volume, amount,
-                    turnover_rate, adjustment_type, source, pulled_at, provider_used
+                    turnover_rate, adjustment_type, source, pulled_at, provider_used,
+                    currency, policy_version
                 FROM _bars_df
             """)
             self.conn.execute("COMMIT")
@@ -448,7 +881,446 @@ class DuckDBStore:
             raise
         finally:
             self.conn.unregister("_bars_df")
+        if mirror_provider_table:
+            self.save_provider_bars(
+                frame,
+                provider_name=actual_provider,
+                adjustment_type=normalized_adjustment,
+                currency=currency,
+                raw_file_path=raw_file_path,
+                logical_source=source,
+            )
         return len(data)
+
+    def _upsert_frame(
+        self,
+        table: str,
+        frame: pd.DataFrame,
+        columns: list[str],
+        key_columns: list[str],
+        temp_name: str,
+    ) -> int:
+        if frame.empty:
+            return 0
+        data = frame.copy()
+        for column in columns:
+            if column not in data.columns:
+                data[column] = None
+        data = data[columns].drop_duplicates(key_columns, keep="last").reset_index(drop=True)
+        # Convert nullable pandas string/extension dtypes cleanly for DuckDB registration
+        where_clause = " AND ".join(f"{table}.{col} = {temp_name}.{col}" for col in key_columns)
+        col_list = ", ".join(columns)
+        self.conn.register(temp_name, data)
+        self.conn.execute("BEGIN TRANSACTION")
+        try:
+            self.conn.execute(
+                f"DELETE FROM {table} WHERE EXISTS (SELECT 1 FROM {temp_name} WHERE {where_clause})"
+            )
+            self.conn.execute(
+                f"INSERT INTO {table} ({col_list}) SELECT {col_list} FROM {temp_name}"
+            )
+            self.conn.execute("COMMIT")
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise
+        finally:
+            self.conn.unregister(temp_name)
+        return len(data)
+
+    def save_trading_calendar(self, frame: pd.DataFrame) -> int:
+        columns = [
+            "exchange", "trade_date", "session_index", "prev_trade_date", "next_trade_date",
+            "calendar_source", "is_approximate",
+        ]
+        return self._upsert_frame(
+            "trading_calendar", frame, columns, ["exchange", "trade_date"], "_calendar_df"
+        )
+
+    def save_provider_bars(
+        self,
+        frame: pd.DataFrame,
+        provider_name: str,
+        adjustment_type: str = "raw",
+        currency: str | None = None,
+        raw_file_path: str | None = None,
+        logical_source: str | None = None,
+    ) -> int:
+        """Append immutable, versioned provider observations without deleting or overwriting.
+
+        Identical re-fetches matching both the latest observation's ``content_hash``
+        and ``raw_file_sha256`` are no-ops so original ``pulled_at`` timestamps and
+        ``raw_file_path`` stay intact. Any revision to normalized values OR underlying
+        raw file bytes (including reverting to an earlier value) appends a new row
+        with incremented ``version_num``, ``content_hash``, and ``raw_file_sha256``.
+        Returns the number of newly appended observation versions.
+        """
+        if frame.empty:
+            return 0
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        norm_adj = adjustment_type or "raw"
+        norm_ccy = (
+            None
+            if currency is None or pd.isna(currency)
+            else (str(currency).strip().upper() or None)
+        )
+        data = frame.copy()
+        data["provider_name"] = provider_name
+        data["adjustment_type"] = norm_adj
+        data["trade_date"] = pd.to_datetime(data["trade_date"]).dt.date
+        if "currency" not in data.columns:
+            data["currency"] = norm_ccy
+        elif norm_ccy is not None:
+            data["currency"] = data["currency"].fillna(norm_ccy)
+        if "raw_file_path" not in data.columns:
+            data["raw_file_path"] = raw_file_path
+        elif raw_file_path is not None:
+            data["raw_file_path"] = data["raw_file_path"].fillna(raw_file_path)
+        for col in ("adj_close", "turnover_rate", "suspended"):
+            if col not in data.columns:
+                data[col] = None
+        data["logical_source"] = logical_source or provider_name
+        data = data.drop_duplicates(
+            ["provider_name", "stock_code", "trade_date", "adjustment_type"], keep="last"
+        ).reset_index(drop=True)
+
+        codes = sorted(data["stock_code"].astype(str).unique().tolist())
+        min_d = data["trade_date"].min()
+        max_d = data["trade_date"].max()
+        placeholders = ", ".join("?" for _ in codes)
+        existing_rows = self.conn.execute(
+            f"""
+            SELECT stock_code, trade_date, version_num, content_hash, raw_file_sha256
+            FROM provider_daily_bars_latest
+            WHERE provider_name = ?
+              AND adjustment_type = ?
+              AND stock_code IN ({placeholders})
+              AND trade_date BETWEEN ? AND ?
+            """,
+            [provider_name, norm_adj, *codes, min_d, max_d],
+        ).fetchall()
+        latest_map: dict[tuple[str, Any], tuple[int, str, str | None]] = {
+            (str(r[0]), r[1]): (int(r[2]), str(r[3]), None if r[4] is None else str(r[4]))
+            for r in existing_rows
+        }
+
+        hash_cache: dict[str, str | None] = {}
+        to_insert: list[dict[str, Any]] = []
+        for rec in data.to_dict("records"):
+            code = str(rec["stock_code"])
+            tdate = rec["trade_date"]
+            raw_path_val = rec.get("raw_file_path")
+            raw_path = (
+                None
+                if raw_path_val is None or pd.isna(raw_path_val)
+                else (str(raw_path_val).strip() or None)
+            )
+            raw_sha = _sha256_file(raw_path, hash_cache)
+            chash = _observation_content_hash(rec)
+            prev = latest_map.get((code, tdate))
+            if prev is not None and prev[1] == chash and prev[2] == raw_sha:
+                continue
+            next_version = (prev[0] + 1) if prev is not None else 1
+            obs_key = f"{provider_name}|{code}|{tdate}|{norm_adj}|{next_version}|{chash}|{raw_sha or ''}"
+            obs_id = hashlib.sha256(obs_key.encode("utf-8")).hexdigest()
+            ccy_val = rec.get("currency")
+            clean_ccy = (
+                None
+                if ccy_val is None or pd.isna(ccy_val)
+                else (str(ccy_val).strip().upper() or None)
+            )
+            to_insert.append(
+                {
+                    "observation_id": obs_id,
+                    "provider_name": provider_name,
+                    "stock_code": code,
+                    "trade_date": tdate,
+                    "adjustment_type": norm_adj,
+                    "version_num": next_version,
+                    "content_hash": chash,
+                    "currency": clean_ccy,
+                    "open": rec.get("open"),
+                    "high": rec.get("high"),
+                    "low": rec.get("low"),
+                    "close": rec.get("close"),
+                    "adj_close": rec.get("adj_close"),
+                    "volume": rec.get("volume"),
+                    "amount": rec.get("amount"),
+                    "turnover_rate": rec.get("turnover_rate"),
+                    "suspended": rec.get("suspended"),
+                    "raw_file_path": raw_path,
+                    "raw_file_sha256": raw_sha,
+                    "logical_source": str(rec.get("logical_source") or provider_name),
+                    "pulled_at": now,
+                }
+            )
+            latest_map[(code, tdate)] = (next_version, chash, raw_sha)
+
+        if not to_insert:
+            return 0
+
+        insert_df = pd.DataFrame(to_insert)
+        columns = [
+            "observation_id", "provider_name", "stock_code", "trade_date", "adjustment_type",
+            "version_num", "content_hash", "currency", "open", "high", "low", "close",
+            "adj_close", "volume", "amount", "turnover_rate", "suspended",
+            "raw_file_path", "raw_file_sha256", "logical_source", "pulled_at",
+        ]
+        col_list = ", ".join(columns)
+        self.conn.register("_provider_bars_append_df", insert_df[columns])
+        self.conn.execute("BEGIN TRANSACTION")
+        try:
+            self.conn.execute(
+                f"INSERT INTO provider_daily_bars ({col_list}) SELECT {col_list} FROM _provider_bars_append_df"
+            )
+            self.conn.execute("COMMIT")
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise
+        finally:
+            self.conn.unregister("_provider_bars_append_df")
+        return len(to_insert)
+
+    def save_corporate_actions(self, frame: pd.DataFrame) -> int:
+        if frame.empty:
+            return 0
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        data = frame.copy()
+        if "pulled_at" not in data.columns:
+            data["pulled_at"] = now
+        else:
+            data["pulled_at"] = data["pulled_at"].fillna(now)
+        columns = [
+            "provider_name", "stock_code", "ex_date", "action_type",
+            "split_ratio", "cash_dividend", "raw_factor", "description", "pulled_at",
+        ]
+        return self._upsert_frame(
+            "corporate_action_events",
+            data,
+            columns,
+            ["provider_name", "stock_code", "ex_date", "action_type"],
+            "_corp_actions_df",
+        )
+
+    def save_hkex_official_quotes(self, frame: pd.DataFrame) -> int:
+        if frame.empty:
+            return 0
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        data = frame.copy()
+        if "pulled_at" not in data.columns:
+            data["pulled_at"] = now
+        else:
+            data["pulled_at"] = data["pulled_at"].fillna(now)
+        columns = [
+            "trade_date", "board", "stock_code", "stock_name", "currency", "suspended",
+            "prev_close", "open", "high", "low", "close", "bid", "ask",
+            "volume", "odd_lot_volume", "amount", "raw_file_path", "pulled_at",
+        ]
+        return self._upsert_frame(
+            "hkex_official_quotes",
+            data,
+            columns,
+            ["trade_date", "stock_code"],
+            "_hkex_quotes_df",
+        )
+
+    def save_cross_source_audit(self, frame: pd.DataFrame) -> int:
+        if frame.empty:
+            return 0
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        data = frame.copy()
+        if "adjustment_type" not in data.columns:
+            data["adjustment_type"] = "raw"
+        else:
+            data["adjustment_type"] = data["adjustment_type"].fillna("raw").map(
+                lambda v: (str(v).strip().lower() or "raw")
+            )
+        if "audited_at" not in data.columns:
+            data["audited_at"] = now
+        else:
+            data["audited_at"] = data["audited_at"].fillna(now)
+        columns = [
+            "stock_code", "trade_date", "adjustment_type", "is_hkex_session", "providers_present",
+            "provider_count", "official_suspended", "close_min", "close_max",
+            "close_rel_spread", "volume_min", "volume_max", "amount_min", "amount_max",
+            "amount_rel_spread", "conflict_type", "conflict_detail", "audited_at",
+        ]
+        return self._upsert_frame(
+            "cross_source_audit",
+            data,
+            columns,
+            ["stock_code", "trade_date", "adjustment_type"],
+            "_xsource_audit_df",
+        )
+
+    def save_canonical_bars(
+        self,
+        frame: pd.DataFrame,
+        *,
+        sync_to_daily_bars: bool = True,
+        policy_version: str = "policy_v1",
+        purge_scope: tuple[list[str], Any, Any, str] | None = None,
+    ) -> int:
+        """Persist versioned canonical bars and atomically sync eligible HKD rows to ``daily_bars``.
+
+        ``canonical_daily_bars`` is keyed by ``(stock_code, trade_date, adjustment_type,
+        policy_version)`` so multiple policies (e.g. ``policy_v1`` and ``policy_v2``)
+        coexist cleanly. When ``purge_scope=(stock_codes, start_date, end_date,
+        adjustment_type)`` is supplied, prior rows for that ``policy_version`` inside
+        that exact scope (all dates when ``start_date``/``end_date`` are ``None``) are
+        removed before inserting new rows. Only non-suspended, complete-OHLCV, explicitly
+        HKD rows sync to ``daily_bars (source='canonical')``.
+        """
+        if frame.empty and purge_scope is None:
+            return 0
+        norm_policy = (policy_version or "policy_v1").strip() or "policy_v1"
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        columns = [
+            "stock_code", "trade_date", "adjustment_type", "policy_version", "currency",
+            "open", "high", "low", "close", "volume", "amount", "turnover_rate",
+            "suspended", "is_zero_trade", "is_odd_lot_only", "nominal_close_outside_hl",
+            "primary_provider", "primary_observation_id", "primary_version_num",
+            "amount_provider", "amount_observation_id", "amount_version_num",
+            "selection_reason", "built_at",
+        ]
+        data = pd.DataFrame(columns=columns)
+        if not frame.empty:
+            data = frame.copy()
+            if "built_at" not in data.columns:
+                data["built_at"] = now
+            else:
+                data["built_at"] = data["built_at"].fillna(now)
+            if "adjustment_type" not in data.columns:
+                data["adjustment_type"] = "raw"
+            if "policy_version" not in data.columns:
+                data["policy_version"] = norm_policy
+            else:
+                data["policy_version"] = data["policy_version"].fillna(norm_policy).map(
+                    lambda v: (str(v).strip() or norm_policy)
+                )
+            if "currency" not in data.columns:
+                data["currency"] = None
+            else:
+                data["currency"] = data["currency"].map(
+                    lambda v: None if v is None or pd.isna(v) else (str(v).strip().upper() or None)
+                )
+            for column in columns:
+                if column not in data.columns:
+                    data[column] = None
+            data = data[columns].drop_duplicates(
+                ["stock_code", "trade_date", "adjustment_type", "policy_version"], keep="last"
+            ).reset_index(drop=True)
+
+        self.conn.execute("BEGIN TRANSACTION")
+        try:
+            if purge_scope is not None:
+                scope_codes, scope_start, scope_end, scope_adj = purge_scope
+                norm_adj = (scope_adj or "raw").strip().lower()
+                if scope_codes:
+                    placeholders = ", ".join("?" for _ in scope_codes)
+                    date_clauses: list[str] = []
+                    date_params: list[Any] = []
+                    if scope_start is not None:
+                        date_clauses.append("trade_date >= ?")
+                        date_params.append(scope_start)
+                    if scope_end is not None:
+                        date_clauses.append("trade_date <= ?")
+                        date_params.append(scope_end)
+                    date_sql = (" AND " + " AND ".join(date_clauses)) if date_clauses else ""
+                    self.conn.execute(
+                        f"DELETE FROM canonical_daily_bars WHERE adjustment_type = ? "
+                        f"AND policy_version = ? AND stock_code IN ({placeholders}){date_sql}",
+                        [norm_adj, norm_policy, *scope_codes, *date_params],
+                    )
+                    if sync_to_daily_bars:
+                        self.conn.execute(
+                            f"DELETE FROM daily_bars WHERE source = 'canonical' AND adjustment_type = ? "
+                            f"AND COALESCE(policy_version, '') = ? "
+                            f"AND stock_code IN ({placeholders}){date_sql}",
+                            [norm_adj, norm_policy, *scope_codes, *date_params],
+                        )
+
+            if not data.empty:
+                col_list = ", ".join(columns)
+                self.conn.register("_canonical_bars_df", data)
+                try:
+                    self.conn.execute("""
+                        DELETE FROM canonical_daily_bars
+                        WHERE EXISTS (
+                            SELECT 1 FROM _canonical_bars_df c
+                            WHERE canonical_daily_bars.stock_code = c.stock_code
+                              AND canonical_daily_bars.trade_date = c.trade_date
+                              AND canonical_daily_bars.adjustment_type = c.adjustment_type
+                              AND canonical_daily_bars.policy_version = c.policy_version
+                        )
+                    """)
+                    self.conn.execute(
+                        f"INSERT INTO canonical_daily_bars ({col_list}) SELECT {col_list} FROM _canonical_bars_df"
+                    )
+                finally:
+                    self.conn.unregister("_canonical_bars_df")
+
+                if sync_to_daily_bars:
+                    keys_df = data[
+                        ["stock_code", "trade_date", "adjustment_type", "policy_version"]
+                    ].drop_duplicates().copy()
+                    self.conn.register("_canon_keys_df", keys_df)
+                    try:
+                        self.conn.execute("""
+                            DELETE FROM daily_bars
+                            WHERE source = 'canonical'
+                              AND EXISTS (
+                                  SELECT 1 FROM _canon_keys_df k
+                                  WHERE daily_bars.stock_code = k.stock_code
+                                    AND daily_bars.trade_date = k.trade_date
+                                    AND daily_bars.adjustment_type = k.adjustment_type
+                                    AND COALESCE(daily_bars.policy_version, '') = k.policy_version
+                              )
+                        """)
+                    finally:
+                        self.conn.unregister("_canon_keys_df")
+
+                    not_suspended = ~data["suspended"].fillna(False).astype(bool)
+                    has_ohlcv = data[["open", "high", "low", "close", "volume"]].notna().all(axis=1)
+                    is_hkd = data["currency"].map(is_hkd_currency)
+                    eligible = data.loc[not_suspended & has_ohlcv & is_hkd].copy()
+                    if not eligible.empty:
+                        bar_rows = eligible[
+                            [
+                                "stock_code", "trade_date", "open", "high", "low", "close",
+                                "volume", "amount", "turnover_rate", "adjustment_type",
+                                "primary_provider", "currency", "policy_version",
+                            ]
+                        ].copy()
+                        bar_rows = bar_rows.rename(columns={"primary_provider": "provider_used"})
+                        bar_rows["source"] = "canonical"
+                        bar_rows["pulled_at"] = now
+                        daily_cols = [
+                            "stock_code", "trade_date", "open", "high", "low", "close",
+                            "volume", "amount", "turnover_rate", "adjustment_type",
+                            "source", "pulled_at", "provider_used", "currency", "policy_version",
+                        ]
+                        daily_col_list = ", ".join(daily_cols)
+                        self.conn.register("_canon_daily_df", bar_rows[daily_cols])
+                        try:
+                            self.conn.execute(
+                                f"INSERT INTO daily_bars ({daily_col_list}) SELECT {daily_col_list} FROM _canon_daily_df"
+                            )
+                        finally:
+                            self.conn.unregister("_canon_daily_df")
+            self.conn.execute("COMMIT")
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise
+        return len(data)
+
+    def get_security_currency(self, stock_code: str) -> str | None:
+        rows = self.conn.execute(
+            "SELECT currency FROM security_master WHERE stock_code = ?", [stock_code]
+        ).fetchall()
+        if not rows or rows[0][0] is None:
+            return None
+        value = str(rows[0][0]).strip().upper()
+        return value or None
 
     def latest_bar_date(self, stock_code: str, source: str, adjustment_type: str = "raw"):
         rows = self.conn.execute("""
@@ -502,8 +1374,50 @@ class DuckDBStore:
             raise ValueError(f"table append is not allowed: {table}")
         if frame.empty:
             return
-        self.conn.register("_append_df", frame)
+        cols = [c for c in frame.columns]
+        col_list = ", ".join(cols)
+        self.conn.register("_append_df", frame[cols])
         try:
-            self.conn.execute(f"INSERT INTO {table} SELECT * FROM _append_df")
+            self.conn.execute(f"INSERT INTO {table} ({col_list}) SELECT {col_list} FROM _append_df")
         finally:
             self.conn.unregister("_append_df")
+
+    def replace_derived_table_scope(
+        self,
+        table: str,
+        frame: pd.DataFrame,
+        source: str,
+        adjustment_type: str = "raw",
+        policy_version: str | None = None,
+    ) -> int:
+        """Transactionally replace one (source, adjustment_type, policy_version) derived slice."""
+        if table not in {"daily_features", "forward_labels"}:
+            raise ValueError(f"table replacement is not allowed: {table}")
+        norm_adj = adjustment_type or "raw"
+        norm_policy = normalize_policy_version(source, policy_version)
+        self.conn.execute("BEGIN TRANSACTION")
+        try:
+            self.conn.execute(
+                f"DELETE FROM {table} WHERE COALESCE(source, 'hk_auto') = ? "
+                "AND COALESCE(adjustment_type, 'raw') = ? "
+                "AND COALESCE(policy_version, '') = ?",
+                [source, norm_adj, norm_policy],
+            )
+            if not frame.empty:
+                data = frame.copy()
+                data["source"] = source
+                data["adjustment_type"] = norm_adj
+                data["policy_version"] = norm_policy
+                col_list = ", ".join(data.columns)
+                self.conn.register("_scope_df", data)
+                try:
+                    self.conn.execute(
+                        f"INSERT INTO {table} ({col_list}) SELECT {col_list} FROM _scope_df"
+                    )
+                finally:
+                    self.conn.unregister("_scope_df")
+            self.conn.execute("COMMIT")
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise
+        return len(frame)

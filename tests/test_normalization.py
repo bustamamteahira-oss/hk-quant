@@ -101,3 +101,33 @@ def test_invalid_ohlc_mask_tolerates_tiny_float_error_but_rejects_real_violation
         }
     )
     assert invalid_ohlc_mask(frame).tolist() == [False, True]
+
+
+def test_normalize_stock_code_rejects_overlong_and_zero_codes():
+    import pytest
+
+    with pytest.raises(ValueError, match="invalid stock code"):
+        normalize_stock_code("600519")
+    with pytest.raises(ValueError, match="invalid stock code"):
+        normalize_stock_code("00000")
+    assert normalize_stock_code("hk08218") == "08218"
+    assert normalize_stock_code("00700.hk") == "00700"
+
+
+def test_invalid_ohlc_mask_flags_non_positive_prices_and_nominal_close_outside_hl():
+    from hkrocket.normalization import is_hkd_currency, nominal_close_outside_hl_mask
+
+    frame = pd.DataFrame({
+        "open": [0.0, 0.132, 1.0],
+        "high": [1.0, 0.132, 1.2],
+        "low": [0.0, 0.130, 0.9],
+        "close": [0.5, 0.125, 1.1],
+    })
+    assert invalid_ohlc_mask(frame).tolist() == [True, True, False]
+    assert nominal_close_outside_hl_mask(frame).tolist() == [False, True, False]
+    assert is_hkd_currency("HKD")
+    assert not is_hkd_currency(None)
+    assert not is_hkd_currency("")
+    assert not is_hkd_currency("UNKNOWN")
+    assert not is_hkd_currency("RMB")
+    assert not is_hkd_currency("USD")

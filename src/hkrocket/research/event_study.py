@@ -32,16 +32,22 @@ def run_event_study(
     baseline: dict | None = None,
     session_dates: list | None = None,
     horizon: int = 20,
+    complete_status: str = "complete_raw_unadjusted",
+    min_window_coverage: float = 1.0,
 ) -> pd.DataFrame:
+    if not (0.0 < float(min_window_coverage) <= 1.0):
+        raise ValueError("min_window_coverage must be in (0.0, 1.0]")
     if features.empty or labels.empty:
         return pd.DataFrame()
     features = features.copy()
     labels = labels.copy()
     features["trade_date"] = pd.to_datetime(features["trade_date"]).dt.date
     labels["signal_date"] = pd.to_datetime(labels["signal_date"]).dt.date
-    eligible_labels = labels[
-        (labels["horizon"] == horizon) & (labels["label_status"] == "complete_raw_unadjusted")
-    ]
+    eligible_mask = (labels["horizon"] == horizon) & (labels["label_status"] == complete_status)
+    if "window_coverage_ratio" in labels.columns:
+        cov = pd.to_numeric(labels["window_coverage_ratio"], errors="coerce").fillna(0.0)
+        eligible_mask = eligible_mask & (cov >= float(min_window_coverage))
+    eligible_labels = labels[eligible_mask]
     data = features.merge(
         eligible_labels,
         left_on=["stock_code", "trade_date"],
@@ -95,7 +101,14 @@ def run_event_study(
     return result
 
 
-def write_event_study_report(result: pd.DataFrame, reports_dir: str | Path) -> tuple[Path, Path]:
+def write_event_study_report(
+    result: pd.DataFrame,
+    reports_dir: str | Path,
+    *,
+    policy_version: str | None = None,
+    min_window_coverage: float | None = None,
+    calendar_source: str | None = None,
+) -> tuple[Path, Path]:
     out = Path(reports_dir)
     out.mkdir(parents=True, exist_ok=True)
     csv_path, md_path = out / "event_study_latest.csv", out / "event_study_latest.md"
@@ -107,6 +120,12 @@ def write_event_study_report(result: pd.DataFrame, reports_dir: str | Path) -> t
         "Results may be distorted by corporate actions, missing delisted securities, suspensions, and execution costs.",
         "",
     ]
+    if policy_version is not None:
+        lines.append(f"- Policy version: `{policy_version or '(non-canonical)'}`")
+    if min_window_coverage is not None:
+        lines.append(f"- Min window coverage: `{min_window_coverage:.2%}`")
+    if calendar_source is not None:
+        lines.append(f"- Cooldown calendar: `{calendar_source}`")
     if result.empty:
         lines.append("No complete labeled events found. Ingest more data and build labels first.")
     else:
