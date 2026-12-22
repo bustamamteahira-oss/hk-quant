@@ -275,98 +275,6 @@ find_python() {
 
 init_log_file
 
-log_msg "步骤 0/预检查：检查 Python >= 3.10、虚拟环境与磁盘空间..."
-if [ -x "${REPO_ROOT}/.venv/bin/python" ]; then
-  if "${REPO_ROOT}/.venv/bin/python" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' >/dev/null 2>&1; then
-    PYTHON_BIN="${REPO_ROOT}/.venv/bin/python"
-  fi
-fi
-
-if [ -z "${PYTHON_BIN}" ]; then
-  SYS_PY="$(find_python || true)"
-  if [ -z "${SYS_PY}" ]; then
-    log_msg "[ERROR] 未找到 Python >= 3.10。macOS 可执行: brew install python@3.11"
-    exit 1
-  fi
-  log_msg "创建虚拟环境 .venv（基于 ${SYS_PY}）..."
-  run_required "创建 .venv" "${SYS_PY}" -m venv "${REPO_ROOT}/.venv"
-  PYTHON_BIN="${REPO_ROOT}/.venv/bin/python"
-fi
-
-HKROCKET_BIN="${REPO_ROOT}/.venv/bin/hkrocket"
-RUFF_BIN="${REPO_ROOT}/.venv/bin/ruff"
-PYTEST_BIN="${REPO_ROOT}/.venv/bin/pytest"
-
-PY_VER="$("${PYTHON_BIN}" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")')"
-log_msg "Python: ${PYTHON_BIN} (${PY_VER})"
-
-MISSING_DEPS="$("${PYTHON_BIN}" -c "
-import importlib.util
-required = [
-    'akshare',
-    'duckdb',
-    'exchange_calendars',
-    'numpy',
-    'openpyxl',
-    'pandas',
-    'pyarrow',
-    'yaml',
-    'requests',
-    'dotenv',
-    'hkrocket',
-]
-if '${RUN_CHECKS}' == '1':
-    required.extend(['ruff', 'pytest'])
-missing = [m for m in required if importlib.util.find_spec(m) is None]
-print(' '.join(missing))
-" || true)"
-
-if [ ! -x "${HKROCKET_BIN}" ] || [ "${FORCE_INSTALL}" = "1" ] || [ -n "${MISSING_DEPS}" ] || { [ "${RUN_CHECKS}" = "1" ] && { [ ! -x "${RUFF_BIN}" ] || [ ! -x "${PYTEST_BIN}" ]; }; }; then
-  if [ -n "${MISSING_DEPS}" ]; then
-    log_msg "检测到 .venv 缺少依赖: ${MISSING_DEPS}，自动执行 pip install -e .[dev] 补齐..."
-  fi
-  run_required "安装/更新项目依赖 pip install -e .[dev]" \
-    "${PYTHON_BIN}" -m pip install -e "${REPO_ROOT}[dev]"
-fi
-
-# 检查可用磁盘空间（兼容 macOS 与 Linux）
-FREE_GB="$("${PYTHON_BIN}" -c "import shutil, os; d=shutil.disk_usage(os.getcwd()); print(f'{d.free/(1024**3):.1f}')")"
-log_msg "当前可用磁盘空间: ${FREE_GB} GB"
-DISK_LOW="$("${PYTHON_BIN}" -c "print(1 if float('${FREE_GB}') < float('${MIN_FREE_GB}') else 0)")"
-if [ "${DISK_LOW}" = "1" ]; then
-  log_warn "可用磁盘空间 ${FREE_GB} GB 低于建议值 ${MIN_FREE_GB} GB（全量运行含 raw HTML/JSON 建议预留 >= 10 GB）。"
-fi
-
-# 计算香港时区默认结束日期：若早于 16:30 HKT（尚未收盘清算），回退至上一个已完成交易日
-if [ -z "${END:-}" ]; then
-  END="$("${PYTHON_BIN}" -c '
-from datetime import datetime, timezone, timedelta
-try:
-    from zoneinfo import ZoneInfo
-    now_hk = datetime.now(ZoneInfo("Asia/Hong_Kong"))
-except Exception:
-    now_hk = datetime.now(timezone(timedelta(hours=8)))
-cutoff_d = now_hk.date() - timedelta(days=1) if (now_hk.hour, now_hk.minute) < (16, 30) else now_hk.date()
-try:
-    from hkrocket.calendar import HKEXCalendar
-    sessions = HKEXCalendar().sessions_in_range(cutoff_d - timedelta(days=14), cutoff_d)
-    print(sessions[-1].isoformat() if sessions else cutoff_d.isoformat())
-except Exception:
-    print(cutoff_d.isoformat())
-')"
-fi
-
-HKEX_START="$("${PYTHON_BIN}" -c "
-from datetime import date, timedelta
-end_d = date.fromisoformat('${END}')
-print((end_d - timedelta(days=int('${HKEX_DAYS}'))).isoformat())
-")"
-
-log_msg "日期范围: START=${START} ~ END=${END} | HKEX 归档区间: ${HKEX_START} ~ ${END}"
-if [ "${STAGE}" = "batch200" ] || [ "${STAGE}" = "full" ]; then
-  log_msg "提示: 默认 START=2020-01-01 可在 Tencent 单页(2,000根)内拉完，大幅减少翻页与限流风险；如需全史请设 START=2000-01-01。"
-fi
-
 # 组装全局 hkrocket 命令前缀
 hk() {
   if [ -n "${CONFIG_PATH}" ]; then
@@ -398,15 +306,117 @@ EOF
   fi
 }
 
-# ------------------------------ 代码自检 ------------------------------
-if [ "${RUN_CHECKS}" = "1" ]; then
-  if [ ! -x "${RUFF_BIN}" ] || [ ! -x "${PYTEST_BIN}" ]; then
-    log_msg "[ERROR] RUN_CHECKS=1 但缺少 ruff (${RUFF_BIN}) 或 pytest (${PYTEST_BIN})。如需跳过请显式设置 RUN_CHECKS=0。"
-    exit 1
+run_preflight() {
+  log_msg "步骤 0/预检查：检查 Python >= 3.10、虚拟环境与磁盘空间..."
+  if [ -x "${REPO_ROOT}/.venv/bin/python" ]; then
+    if "${REPO_ROOT}/.venv/bin/python" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' >/dev/null 2>&1; then
+      PYTHON_BIN="${REPO_ROOT}/.venv/bin/python"
+    fi
   fi
-  run_required "静态检查 (ruff check src tests)" "${RUFF_BIN}" check src tests
-  run_required "单元测试 (pytest -q)" "${PYTEST_BIN}" -q
-fi
+
+  if [ -z "${PYTHON_BIN}" ]; then
+    local sys_py=""
+    sys_py="$(find_python || true)"
+    if [ -z "${sys_py}" ]; then
+      UNEXPECTED_FAILURE=1
+      log_msg "[ERROR] 未找到 Python >= 3.10。macOS 可执行: brew install python@3.11"
+      return 1
+    fi
+    log_msg "创建虚拟环境 .venv（基于 ${sys_py}）..."
+    run_required "创建 .venv" "${sys_py}" -m venv "${REPO_ROOT}/.venv" || return 1
+    PYTHON_BIN="${REPO_ROOT}/.venv/bin/python"
+  fi
+
+  HKROCKET_BIN="${REPO_ROOT}/.venv/bin/hkrocket"
+  RUFF_BIN="${REPO_ROOT}/.venv/bin/ruff"
+  PYTEST_BIN="${REPO_ROOT}/.venv/bin/pytest"
+
+  local py_ver=""
+  py_ver="$("${PYTHON_BIN}" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")')"
+  log_msg "Python: ${PYTHON_BIN} (${py_ver})"
+
+  local missing_deps=""
+  missing_deps="$("${PYTHON_BIN}" -c "
+import importlib.util
+required = [
+    'akshare',
+    'duckdb',
+    'exchange_calendars',
+    'numpy',
+    'openpyxl',
+    'pandas',
+    'pyarrow',
+    'yaml',
+    'requests',
+    'dotenv',
+    'hkrocket',
+]
+if '${RUN_CHECKS}' == '1':
+    required.extend(['ruff', 'pytest'])
+missing = [m for m in required if importlib.util.find_spec(m) is None]
+print(' '.join(missing))
+" || true)"
+
+  if [ ! -x "${HKROCKET_BIN}" ] || [ "${FORCE_INSTALL}" = "1" ] || [ -n "${missing_deps}" ] || { [ "${RUN_CHECKS}" = "1" ] && { [ ! -x "${RUFF_BIN}" ] || [ ! -x "${PYTEST_BIN}" ]; }; }; then
+    if [ -n "${missing_deps}" ]; then
+      log_msg "检测到 .venv 缺少依赖: ${missing_deps}，自动执行 pip install -e .[dev] 补齐..."
+    fi
+    run_required "安装/更新项目依赖 pip install -e .[dev]" \
+      "${PYTHON_BIN}" -m pip install -e "${REPO_ROOT}[dev]" || return 1
+  fi
+
+  # 检查可用磁盘空间（兼容 macOS 与 Linux）
+  local free_gb=""
+  free_gb="$("${PYTHON_BIN}" -c "import shutil, os; d=shutil.disk_usage(os.getcwd()); print(f'{d.free/(1024**3):.1f}')")"
+  log_msg "当前可用磁盘空间: ${free_gb} GB"
+  local disk_low=""
+  disk_low="$("${PYTHON_BIN}" -c "print(1 if float('${free_gb}') < float('${MIN_FREE_GB}') else 0)")"
+  if [ "${disk_low}" = "1" ]; then
+    log_warn "可用磁盘空间 ${free_gb} GB 低于建议值 ${MIN_FREE_GB} GB（全量运行含 raw HTML/JSON 建议预留 >= 10 GB）。"
+  fi
+
+  # 计算香港时区默认结束日期：若早于 16:30 HKT（尚未收盘清算），回退至上一个已完成交易日
+  if [ -z "${END:-}" ]; then
+    END="$("${PYTHON_BIN}" -c '
+from datetime import datetime, timezone, timedelta
+try:
+    from zoneinfo import ZoneInfo
+    now_hk = datetime.now(ZoneInfo("Asia/Hong_Kong"))
+except Exception:
+    now_hk = datetime.now(timezone(timedelta(hours=8)))
+cutoff_d = now_hk.date() - timedelta(days=1) if (now_hk.hour, now_hk.minute) < (16, 30) else now_hk.date()
+try:
+    from hkrocket.calendar import HKEXCalendar
+    sessions = HKEXCalendar().sessions_in_range(cutoff_d - timedelta(days=14), cutoff_d)
+    print(sessions[-1].isoformat() if sessions else cutoff_d.isoformat())
+except Exception:
+    print(cutoff_d.isoformat())
+')"
+  fi
+
+  HKEX_START="$("${PYTHON_BIN}" -c "
+from datetime import date, timedelta
+end_d = date.fromisoformat('${END}')
+print((end_d - timedelta(days=int('${HKEX_DAYS}'))).isoformat())
+")"
+
+  log_msg "日期范围: START=${START} ~ END=${END} | HKEX 归档区间: ${HKEX_START} ~ ${END}"
+  if [ "${STAGE}" = "batch200" ] || [ "${STAGE}" = "full" ]; then
+    log_msg "提示: 默认 START=2020-01-01 可在 Tencent 单页(2,000根)内拉完，大幅减少翻页与限流风险；如需全史请设 START=2000-01-01。"
+  fi
+
+  # ------------------------------ 代码自检 ------------------------------
+  if [ "${RUN_CHECKS}" = "1" ]; then
+    if [ ! -x "${RUFF_BIN}" ] || [ ! -x "${PYTEST_BIN}" ]; then
+      UNEXPECTED_FAILURE=1
+      log_msg "[ERROR] RUN_CHECKS=1 但缺少 ruff (${RUFF_BIN}) 或 pytest (${PYTEST_BIN})。如需跳过请显式设置 RUN_CHECKS=0。"
+      return 1
+    fi
+    run_required "静态检查 (ruff check src tests)" "${RUFF_BIN}" check src tests || return 1
+    run_required "单元测试 (pytest -q)" "${PYTEST_BIN}" -q || return 1
+  fi
+  return 0
+}
 
 # ------------------------------ 架构不变量验证 ------------------------------
 verify_architecture() {
@@ -810,7 +820,11 @@ run_stage() {
   esac
 }
 
-run_stage || FINAL_RC=1
+if run_preflight; then
+  run_stage || FINAL_RC=1
+else
+  FINAL_RC=1
+fi
 
 # ------------------------------ 结束汇总 ------------------------------
 echo ""

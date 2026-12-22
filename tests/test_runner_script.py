@@ -182,3 +182,55 @@ def test_runner_normalizes_sync_universe_failure_exit_2_to_1(tmp_path):
     assert "运行结束" in res.stdout
     assert "最终退出码: 1" in res.stdout
 
+
+def test_runner_normalizes_preflight_ruff_exit_2_to_1(tmp_path):
+    fake_repo = _prepare_stub_repo(tmp_path, include_ruff=True, fail_source="none")
+    ruff_stub = fake_repo / ".venv" / "bin" / "ruff"
+    ruff_stub.write_text("#!/usr/bin/env bash\necho 'simulated ruff error' >&2\nexit 2\n", encoding="utf-8")
+    env = os.environ.copy()
+    env.update({
+        "STAGE": "smoke",
+        "RUN_CHECKS": "1",
+        "USE_CAFFEINATE": "0",
+    })
+    res = subprocess.run(
+        ["bash", str(fake_repo / "scripts" / "run_full_local.sh")],
+        cwd=fake_repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res.returncode == 1, f"stdout={res.stdout}\nstderr={res.stderr}"
+    assert "运行结束" in res.stdout
+    assert "最终退出码: 1" in res.stdout
+
+
+def test_runner_normalizes_preflight_pip_install_failure_to_1(tmp_path):
+    fake_repo = _prepare_stub_repo(tmp_path, include_ruff=True, fail_source="none")
+    py_stub = fake_repo / ".venv" / "bin" / "python"
+    txt = py_stub.read_text(encoding="utf-8").replace(
+        'if [ "$1" = "-m" ] && [ "$2" = "pip" ]; then\n  exit 0\nfi',
+        'if [ "$1" = "-m" ] && [ "$2" = "pip" ]; then\n  echo "simulated pip failure" >&2\n  exit 2\nfi',
+    )
+    py_stub.write_text(txt, encoding="utf-8")
+    env = os.environ.copy()
+    env.update({
+        "STAGE": "smoke",
+        "FORCE_INSTALL": "1",
+        "RUN_CHECKS": "1",
+        "USE_CAFFEINATE": "0",
+    })
+    res = subprocess.run(
+        ["bash", str(fake_repo / "scripts" / "run_full_local.sh")],
+        cwd=fake_repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res.returncode == 1, f"stdout={res.stdout}\nstderr={res.stderr}"
+    assert "运行结束" in res.stdout
+    assert "最终退出码: 1" in res.stdout
+
+
