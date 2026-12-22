@@ -128,3 +128,49 @@ def test_phase1_sources_and_cli_subcommands():
     factor_args = parser.parse_args(["sync-factors", "--limit", "5"])
     assert factor_args.command == "sync-factors"
     assert factor_args.limit == 5
+
+
+def test_build_labels_cli_wires_xhkg_calendar_and_session_gap(tmp_path, monkeypatch):
+    from datetime import date
+
+    import pandas as pd
+
+    from hkrocket.cli import _run
+    from hkrocket.storage.duckdb_store import DuckDBStore
+
+    monkeypatch.setenv("HKROCKET_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("HKROCKET_DB_PATH", raising=False)
+    monkeypatch.delenv("HKROCKET_RAW_DIR", raising=False)
+    monkeypatch.delenv("HKROCKET_REPORTS_DIR", raising=False)
+
+    # Stock 00700:
+    # - 2026-12-14 -> 2026-12-17: 3 calendar days, 3 XHKG sessions (gap=3 > 2 -> flagged)
+    # - 2026-12-24 -> 2026-12-28: 4 calendar days across Xmas, 1 XHKG session (gap=1 <= 1 -> valid!)
+    with DuckDBStore(tmp_path / "research.duckdb", tmp_path / "raw") as store:
+        bars = pd.DataFrame([
+            {"stock_code": "00700", "trade_date": date(2026, 12, 14), "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1000, "amount": 100000.0, "turnover_rate": 0.1},
+            {"stock_code": "00700", "trade_date": date(2026, 12, 17), "open": 100.0, "high": 110.0, "low": 99.0, "close": 108.0, "volume": 1000, "amount": 108000.0, "turnover_rate": 0.1},
+            {"stock_code": "00700", "trade_date": date(2026, 12, 24), "open": 108.0, "high": 110.0, "low": 107.0, "close": 109.0, "volume": 1000, "amount": 109000.0, "turnover_rate": 0.1},
+            {"stock_code": "00700", "trade_date": date(2026, 12, 28), "open": 110.0, "high": 121.0, "low": 109.0, "close": 120.0, "volume": 1000, "amount": 120000.0, "turnover_rate": 0.1},
+        ])
+        store.save_bars(bars, "canonical", "raw", provider_used="tencent_finance", currency="HKD", mirror_provider_table=False)
+
+    parser = build_parser()
+    # With --max-entry-session-gap 1:
+    # - signal 2026-12-14 -> entry 2026-12-17 has session distance 3 (>1) => suspended_or_gap_entry
+    # - signal 2026-12-24 -> entry 2026-12-28 has session distance 1 (<=1, Xmas closed!) => complete_raw_unadjusted
+    args = parser.parse_args([
+        "build-labels", "--source", "canonical", "--horizons", "1", "--max-entry-session-gap", "1",
+    ])
+    assert _run(args) == 0
+
+    with DuckDBStore(tmp_path / "research.duckdb", tmp_path / "raw") as store:
+        lbl = store.query_df(
+            "SELECT signal_date, entry_date, label_status FROM forward_labels ORDER BY signal_date"
+        )
+        statuses = dict(zip(pd.to_datetime(lbl["signal_date"]).dt.date, lbl["label_status"]))
+        assert statuses[date(2026, 12, 14)] == "suspended_or_gap_entry"
+        assert statuses[date(2026, 12, 24)] == "complete_raw_unadjusted"
+        cal = store.query_df("SELECT COUNT(*) AS n, SUM(CASE WHEN is_approximate THEN 1 ELSE 0 END) AS approx FROM trading_calendar")
+        assert int(cal.iloc[0]["n"]) > 0
+        assert int(cal.iloc[0]["approx"]) == 0

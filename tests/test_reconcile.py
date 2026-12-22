@@ -114,3 +114,178 @@ def test_provider_daily_bars_are_immutable_across_providers_and_reconcile_confli
             "SELECT trade_date FROM daily_bars WHERE source = 'canonical' ORDER BY trade_date"
         )
         assert len(canon_daily) == 4
+
+
+def test_provider_daily_bars_append_only_versions_and_legacy_migration(tmp_path):
+    import hashlib
+    import time
+
+    db_path = tmp_path / "legacy.duckdb"
+    raw_dir = tmp_path / "raw"
+    raw_file = raw_dir / "tencent_finance" / "bars" / "00700.json"
+    raw_file.parent.mkdir(parents=True, exist_ok=True)
+    raw_bytes = b'{"code":0,"v":1}'
+    raw_file.write_bytes(raw_bytes)
+    expected_sha = hashlib.sha256(raw_bytes).hexdigest()
+
+    # Create a legacy provider_daily_bars table without observation_id to verify migration.
+    import duckdb
+
+    conn = duckdb.connect(str(db_path))
+    conn.execute("""
+        CREATE TABLE provider_daily_bars (
+            provider_name VARCHAR NOT NULL,
+            stock_code VARCHAR NOT NULL,
+            trade_date DATE NOT NULL,
+            adjustment_type VARCHAR NOT NULL DEFAULT 'raw',
+            currency VARCHAR DEFAULT 'HKD',
+            open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, adj_close DOUBLE,
+            volume BIGINT, amount DOUBLE, turnover_rate DOUBLE, suspended BOOLEAN,
+            raw_file_path VARCHAR, logical_source VARCHAR, pulled_at TIMESTAMP NOT NULL,
+            PRIMARY KEY (provider_name, stock_code, trade_date, adjustment_type)
+        )
+    """)
+    conn.execute("""
+        INSERT INTO provider_daily_bars VALUES (
+            'tencent_finance', '00700', DATE '2026-03-17', 'raw', 'HKD',
+            100.0, 102.0, 99.0, 101.0, NULL, 1000, 101000.0, 0.1, FALSE,
+            ?, 'tencent_finance', TIMESTAMP '2026-03-18 00:00:00'
+        )
+    """, [str(raw_file)])
+    conn.close()
+
+    with DuckDBStore(db_path, raw_dir) as store:
+        mig = store.query_df(
+            "SELECT version_num, close, raw_file_sha256, pulled_at FROM provider_daily_bars"
+        )
+        assert len(mig) == 1
+        assert int(mig.iloc[0]["version_num"]) == 1
+        assert mig.iloc[0]["raw_file_sha256"] == expected_sha
+        orig_pulled = mig.iloc[0]["pulled_at"]
+
+        # Re-saving identical observation must be a no-op and preserve original pulled_at.
+        same = pd.DataFrame([{
+            "stock_code": "00700", "trade_date": date(2026, 3, 17),
+            "open": 100.0, "high": 102.0, "low": 99.0, "close": 101.0,
+            "volume": 1000, "amount": 101000.0, "turnover_rate": 0.1, "suspended": False,
+        }])
+        assert store.save_provider_bars(same, "tencent_finance", "raw", raw_file_path=str(raw_file)) == 0
+        after_same = store.query_df("SELECT version_num, pulled_at FROM provider_daily_bars")
+        assert len(after_same) == 1
+        assert after_same.iloc[0]["pulled_at"] == orig_pulled
+
+        # Revised value appends version 2 without deleting version 1.
+        time.sleep(0.01)
+        rev = same.copy()
+        rev["close"] = 101.5
+        assert store.save_provider_bars(rev, "tencent_finance", "raw", raw_file_path=str(raw_file)) == 1
+
+        # Reverting back to 101.0 appends version 3 (history preserved).
+        assert store.save_provider_bars(same, "tencent_finance", "raw", raw_file_path=str(raw_file)) == 1
+
+        hist = store.query_df(
+            "SELECT version_num, close FROM provider_daily_bars ORDER BY version_num"
+        )
+        assert hist["version_num"].tolist() == [1, 2, 3]
+        assert hist["close"].tolist() == [101.0, 101.5, 101.0]
+        latest = store.query_df("SELECT version_num, close FROM provider_daily_bars_latest")
+        assert len(latest) == 1
+        assert int(latest.iloc[0]["version_num"]) == 3
+
+
+def test_canonical_active_to_suspended_and_currency_exclusions(tmp_path):
+    settings = _settings(tmp_path)
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        store.save_universe(
+            pd.DataFrame({
+                "stock_code": ["08218", "80700", "00700", "00005"],
+                "name": ["ECHO", "TENCENT-R", "TENCENT", "HSBC"],
+                "board": ["GEM", "Main Board", "Main Board", "Main Board"],
+                "instrument_type": ["ordinary_candidate"] * 4,
+                "board_lot": pd.Series([12000, 100, 100, 400], dtype="Int64"),
+                "currency": ["HKD", "RMB", "HKD", "HKD"],
+            }),
+            date(2026, 12, 21),
+            "hkex_securities_list",
+            "current_survivors_backfill",
+        )
+        # Active HKD bars for 08218, 00700, 00005; non-HKD RMB bar for 80700.
+        bars_tx = pd.DataFrame([
+            {"stock_code": "08218", "trade_date": date(2026, 12, 18), "open": 0.07, "high": 0.07, "low": 0.07, "close": 0.07, "volume": 12000, "amount": 800.0, "turnover_rate": 0.01},
+            {"stock_code": "00700", "trade_date": date(2026, 12, 18), "open": 400.0, "high": 405.0, "low": 398.0, "close": 402.0, "volume": 100000, "amount": 40200000.0, "turnover_rate": 0.1},
+            {"stock_code": "00005", "trade_date": date(2026, 12, 18), "open": 70.0, "high": 71.0, "low": 69.5, "close": 70.5, "volume": 50000, "amount": 3525000.0, "turnover_rate": 0.05},
+        ])
+        store.save_bars(bars_tx, "tencent_finance", "raw", provider_used="tencent_finance", currency="HKD")
+        rmb_bar = pd.DataFrame([
+            {"stock_code": "80700", "trade_date": date(2026, 12, 18), "open": 360.0, "high": 365.0, "low": 358.0, "close": 362.0, "volume": 1000, "amount": 362000.0, "turnover_rate": 0.01},
+        ])
+        store.save_bars(rmb_bar, "tencent_finance", "raw", provider_used="tencent_finance", currency="RMB")
+
+    # Initial build: 08218, 00700, 00005 enter canonical; 80700 (RMB) must be excluded.
+    s1 = reconcile_bars(settings, build_canonical=True, report_tag="step1")
+    assert s1["skipped_non_hkd"] == 1
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        c1 = store.query_df("SELECT stock_code, currency FROM canonical_daily_bars ORDER BY stock_code")
+        assert c1["stock_code"].tolist() == ["00005", "00700", "08218"]
+        d1 = store.query_df("SELECT stock_code, currency FROM daily_bars WHERE source = 'canonical' ORDER BY stock_code")
+        assert d1["stock_code"].tolist() == ["00005", "00700", "08218"]
+        assert set(d1["currency"].tolist()) == {"HKD"}
+
+        # Now: 08218 becomes officially SUSPENDED, 00700 gains a conflicting USD quote,
+        # and 00005 has an official HKEX RMB currency mismatch.
+        store.save_hkex_official_quotes(pd.DataFrame([
+            {
+                "trade_date": date(2026, 12, 18), "board": "GEM", "stock_code": "08218",
+                "stock_name": "ECHO", "currency": "HKD", "suspended": True,
+                "prev_close": None, "open": None, "high": None, "low": None, "close": None,
+                "bid": None, "ask": None, "volume": 0, "odd_lot_volume": 0, "amount": 0.0,
+                "raw_file_path": "raw/e_G261218.htm",
+            },
+            {
+                "trade_date": date(2026, 12, 18), "board": "Main Board", "stock_code": "00005",
+                "stock_name": "HSBC", "currency": "RMB", "suspended": False,
+                "prev_close": 70.0, "open": 70.0, "high": 71.0, "low": 69.5, "close": 70.5,
+                "bid": 70.4, "ask": 70.5, "volume": 50000, "odd_lot_volume": 0, "amount": 3525000.0,
+                "raw_file_path": "raw/d261218e.htm",
+            },
+        ]))
+        usd_conflict = pd.DataFrame([
+            {"stock_code": "00700", "trade_date": date(2026, 12, 18), "open": 51.0, "high": 52.0, "low": 50.5, "close": 51.5, "volume": 100000, "amount": None, "turnover_rate": None},
+        ])
+        store.save_bars(usd_conflict, "yahoo_finance", "raw", provider_used="yahoo_finance", currency="USD")
+
+    s2 = reconcile_bars(settings, build_canonical=True, report_tag="step2")
+    assert s2["skipped_non_hkd"] == 3
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        c2 = store.query_df("SELECT stock_code, suspended FROM canonical_daily_bars ORDER BY stock_code")
+        assert c2["stock_code"].tolist() == ["08218"]
+        assert bool(c2.iloc[0]["suspended"]) is True
+        # Stale active rows for 08218, 00700, 00005 must all be purged from daily_bars.
+        d2 = store.query_df("SELECT stock_code FROM daily_bars WHERE source = 'canonical'")
+        assert d2.empty
+
+
+def test_save_canonical_bars_direct_transition_to_suspended_clears_daily_bar(tmp_path):
+    with DuckDBStore(tmp_path / "direct.duckdb", tmp_path / "raw") as store:
+        active = pd.DataFrame([{
+            "stock_code": "08218", "trade_date": date(2026, 12, 18), "adjustment_type": "raw",
+            "currency": "HKD", "open": 0.07, "high": 0.07, "low": 0.07, "close": 0.07,
+            "volume": 12000, "amount": 840.0, "turnover_rate": 0.01, "suspended": False,
+            "is_zero_trade": False, "is_odd_lot_only": False, "nominal_close_outside_hl": False,
+            "primary_provider": "tencent_finance", "amount_provider": "tencent_finance",
+            "selection_reason": "policy_v1:priority_tencent_finance",
+        }])
+        store.save_canonical_bars(active)
+        assert len(store.query_df("SELECT * FROM daily_bars WHERE source = 'canonical'")) == 1
+
+        suspended = active.copy()
+        suspended["open"] = None
+        suspended["high"] = None
+        suspended["low"] = None
+        suspended["close"] = None
+        suspended["volume"] = 0
+        suspended["suspended"] = True
+        store.save_canonical_bars(suspended)
+        assert store.query_df("SELECT * FROM daily_bars WHERE source = 'canonical'").empty
+        canon = store.query_df("SELECT suspended FROM canonical_daily_bars")
+        assert len(canon) == 1 and bool(canon.iloc[0]["suspended"]) is True

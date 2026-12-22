@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from .calendar import HKEXCalendar
 from .config import hong_kong_today, load_settings
 from .features.price_volume import build_features
 from .ingestion import (
@@ -131,6 +132,12 @@ def build_parser() -> argparse.ArgumentParser:
     labels = sub.add_parser("build-labels", help="Build forward MFE/MAE labels")
     labels.add_argument("--source", choices=SOURCE_CHOICES, default=None)
     labels.add_argument("--horizons", default=None)
+    labels.add_argument(
+        "--max-entry-session-gap",
+        type=int,
+        default=None,
+        help="Maximum allowed XHKG session distance between signal and entry/adjacent bars (defaults to config)",
+    )
     labels.add_argument("--dry-run", action="store_true")
 
     study = sub.add_parser("event-study", help="Evaluate volume/price event conditions")
@@ -420,6 +427,14 @@ def _run(args: argparse.Namespace) -> int:
                 raise ValueError
         except ValueError as exc:
             raise SystemExit("--horizons must contain positive integers, e.g. 10,20,30") from exc
+        max_entry_session_gap = (
+            args.max_entry_session_gap
+            if args.max_entry_session_gap is not None
+            else getattr(settings, "max_entry_session_gap", 5)
+        )
+        if max_entry_session_gap < 1:
+            raise SystemExit("--max-entry-session-gap must be >= 1")
+        calendar = HKEXCalendar()
         with DuckDBStore(settings.db_path, settings.raw_dir) as store:
             bars = store.query_df(
                 "SELECT stock_code, trade_date, open, high, low, close, volume "
@@ -428,17 +443,36 @@ def _run(args: argparse.Namespace) -> int:
             )
             num_codes = int(bars["stock_code"].nunique()) if not bars.empty else 0
             if args.dry_run:
-                print(f"Would compute horizons {horizons} for {len(bars):,} bars across {num_codes:,} securities ({source_name}/{adjustment_type}).")
+                print(
+                    f"Would compute horizons {horizons} for {len(bars):,} bars across {num_codes:,} "
+                    f"securities ({source_name}/{adjustment_type}, max_entry_session_gap={max_entry_session_gap} XHKG sessions)."
+                )
                 return 0
             if bars.empty:
                 store.replace_derived_table_scope("forward_labels", pd.DataFrame(), source_name, adjustment_type)
                 print(f"Built 0 label rows for {source_name}/{adjustment_type}.")
                 return 0
-            labels_df = build_labels(bars, horizons=horizons, adjustment_type=adjustment_type)
+            bar_dates = pd.to_datetime(bars["trade_date"], errors="coerce").dt.date.dropna()
+            is_approx = False
+            if not bar_dates.empty:
+                first_d, last_d = bar_dates.min(), bar_dates.max()
+                is_approx = not calendar.is_authoritative_range(first_d, last_d)
+                store.save_trading_calendar(calendar.build_calendar_frame(first_d, last_d))
+            labels_df = build_labels(
+                bars,
+                horizons=horizons,
+                adjustment_type=adjustment_type,
+                calendar=calendar,
+                max_entry_session_gap=max_entry_session_gap,
+            )
             total_rows = store.replace_derived_table_scope(
                 "forward_labels", labels_df, source_name, adjustment_type
             )
-        print(f"Built {total_rows:,} label rows across {num_codes:,} securities ({source_name}/{adjustment_type}).")
+        cal_note = "approx_mon_fri_outside_xhkg_horizon" if is_approx else "exchange_calendars:XHKG"
+        print(
+            f"Built {total_rows:,} label rows across {num_codes:,} securities "
+            f"({source_name}/{adjustment_type}, max_entry_session_gap={max_entry_session_gap}, calendar={cal_note})."
+        )
         return 0
 
     if args.command == "event-study":
@@ -557,7 +591,10 @@ def _run(args: argparse.Namespace) -> int:
                 "FROM daily_bars GROUP BY source, adjustment_type ORDER BY source, adjustment_type"
             )
             pcounts = store.query_df(
-                "SELECT provider_name, adjustment_type, COUNT(*) AS rows, COUNT(DISTINCT stock_code) AS securities, "
+                "SELECT provider_name, adjustment_type, "
+                "COUNT(*) AS versions, "
+                "COUNT(DISTINCT (stock_code, trade_date)) AS latest_rows, "
+                "COUNT(DISTINCT stock_code) AS securities, "
                 "MIN(trade_date) AS first_date, MAX(trade_date) AS last_date "
                 "FROM provider_daily_bars GROUP BY provider_name, adjustment_type ORDER BY provider_name, adjustment_type"
             )

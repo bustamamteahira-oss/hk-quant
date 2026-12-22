@@ -26,6 +26,7 @@ class Settings:
     rolling_windows: tuple[int, ...] = (20, 60)
     horizons: tuple[int, ...] = (10, 20, 30)
     event_cooldown_sessions: int = 10
+    max_entry_session_gap: int = 5
 
 
 def hong_kong_today():
@@ -68,6 +69,9 @@ def load_settings(path: str | Path | None = None) -> Settings:
     event_cooldown = int(features.get("event_cooldown_sessions", 10))
     if event_cooldown < 1:
         raise ValueError("features.event_cooldown_sessions must be >= 1")
+    max_entry_session_gap = int(features.get("max_entry_session_gap", 5))
+    if max_entry_session_gap < 1:
+        raise ValueError("features.max_entry_session_gap must be >= 1")
 
     return Settings(
         data_dir=data_dir,
@@ -84,4 +88,5 @@ def load_settings(path: str | Path | None = None) -> Settings:
         rolling_windows=rolling_windows,
         horizons=horizons,
         event_cooldown_sessions=event_cooldown,
+        max_entry_session_gap=max_entry_session_gap,
     )

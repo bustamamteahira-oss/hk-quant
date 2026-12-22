@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import logging
 from bisect import bisect_right
 from datetime import date, timedelta
 from functools import lru_cache
 
 import pandas as pd
 
+LOG = logging.getLogger(__name__)
 EXCHANGE_CODE = "XHKG"
+AUTH_SOURCE = "exchange_calendars:XHKG"
+APPROX_SOURCE = "approx_mon_fri"
 
 
 @lru_cache(maxsize=1)
@@ -17,11 +21,14 @@ def _load_xhkg_calendar():
 
 
 class HKEXCalendar:
-    """Authoritative HKEX (XHKG) trading calendar with safe horizon extension.
+    """HKEX (XHKG) trading calendar with explicit horizon provenance.
 
-    Uses ``exchange_calendars`` for dates covered by ``XHKG``. Dates outside
-    the library's built-in horizon (such as pre-coverage archives or synthetic
-    future test dates) fall back to Mon-Fri business days so callers never crash.
+    Uses ``exchange_calendars`` for dates covered by ``XHKG`` (authoritative
+    exchange holidays). Dates outside the library's built-in horizon can either
+    raise ``ValueError`` (when ``allow_approx=False``) or fall back to a clearly
+    flagged Mon-Fri approximation (``calendar_source='approx_mon_fri'``,
+    ``is_approximate=True``) with a warning logged. Approximated dates must NOT
+    be treated as authoritative HKEX holiday calendars.
     """
 
     def __init__(self, calendar=None) -> None:
@@ -30,6 +37,7 @@ class HKEXCalendar:
         self._last_session: date = self._cal.last_session.date()
         self._all_sessions: list[date] = [ts.date() for ts in self._cal.sessions]
         self._session_set: set[date] = set(self._all_sessions)
+        self._warned_approx_ranges: set[tuple[date, date]] = set()
 
     @property
     def exchange(self) -> str:
@@ -43,9 +51,37 @@ class HKEXCalendar:
     def last_session(self) -> date:
         return self._last_session
 
-    def sessions_in_range(self, start_date: date, end_date: date) -> list[date]:
+    def is_authoritative_date(self, day: date) -> bool:
+        return self._first_session <= day <= self._last_session
+
+    def is_authoritative_range(self, start_date: date, end_date: date) -> bool:
+        if end_date < start_date:
+            return True
+        return self._first_session <= start_date and end_date <= self._last_session
+
+    def calendar_source_for_date(self, day: date) -> str:
+        return AUTH_SOURCE if self.is_authoritative_date(day) else APPROX_SOURCE
+
+    def _check_horizon(self, start_date: date, end_date: date, *, allow_approx: bool) -> None:
+        if self.is_authoritative_range(start_date, end_date):
+            return
+        msg = (
+            f"Date range {start_date}..{end_date} extends outside authoritative "
+            f"exchange_calendars XHKG horizon ({self._first_session}..{self._last_session})"
+        )
+        if not allow_approx:
+            raise ValueError(msg)
+        key = (start_date, end_date)
+        if key not in self._warned_approx_ranges:
+            self._warned_approx_ranges.add(key)
+            LOG.warning("%s; using approximate Mon-Fri fallback (is_approximate=True).", msg)
+
+    def sessions_in_range(
+        self, start_date: date, end_date: date, *, allow_approx: bool = True
+    ) -> list[date]:
         if end_date < start_date:
             return []
+        self._check_horizon(start_date, end_date, allow_approx=allow_approx)
         sessions: list[date] = []
 
         if start_date < self._first_session:
@@ -66,12 +102,15 @@ class HKEXCalendar:
 
         return sessions
 
-    def is_session(self, day: date) -> bool:
-        if self._first_session <= day <= self._last_session:
+    def is_session(self, day: date, *, allow_approx: bool = True) -> bool:
+        if self.is_authoritative_date(day):
             return day in self._session_set
+        self._check_horizon(day, day, allow_approx=allow_approx)
         return day.weekday() < 5
 
-    def session_distance(self, d1: date, d2: date) -> int:
+    def session_distance(
+        self, d1: date, d2: date, *, allow_approx: bool = True
+    ) -> int:
         """Count HKEX sessions ``s`` such that ``d1 < s <= d2``.
 
         Returns 0 when ``d1 == d2`` and negative values when ``d2 < d1``.
@@ -81,18 +120,22 @@ class HKEXCalendar:
         if d1 == d2:
             return 0
         if d2 < d1:
-            return -self.session_distance(d2, d1)
+            return -self.session_distance(d2, d1, allow_approx=allow_approx)
 
         if self._first_session <= d1 and d2 <= self._last_session:
             return bisect_right(self._all_sessions, d2) - bisect_right(
                 self._all_sessions, d1
             )
 
-        sessions = self.sessions_in_range(d1 + timedelta(days=1), d2)
+        sessions = self.sessions_in_range(
+            d1 + timedelta(days=1), d2, allow_approx=allow_approx
+        )
         return len(sessions)
 
-    def build_calendar_frame(self, start_date: date, end_date: date) -> pd.DataFrame:
-        sessions = self.sessions_in_range(start_date, end_date)
+    def build_calendar_frame(
+        self, start_date: date, end_date: date, *, allow_approx: bool = True
+    ) -> pd.DataFrame:
+        sessions = self.sessions_in_range(start_date, end_date, allow_approx=allow_approx)
         if not sessions:
             return pd.DataFrame(
                 columns=[
@@ -101,9 +144,13 @@ class HKEXCalendar:
                     "session_index",
                     "prev_trade_date",
                     "next_trade_date",
+                    "calendar_source",
+                    "is_approximate",
                 ]
             )
         n = len(sessions)
+        sources = [self.calendar_source_for_date(d) for d in sessions]
+        approx_flags = [not self.is_authoritative_date(d) for d in sessions]
         return pd.DataFrame(
             {
                 "exchange": [EXCHANGE_CODE] * n,
@@ -111,5 +158,7 @@ class HKEXCalendar:
                 "session_index": list(range(n)),
                 "prev_trade_date": [None, *sessions[:-1]],
                 "next_trade_date": [*sessions[1:], None],
+                "calendar_source": sources,
+                "is_approximate": approx_flags,
             }
         )

@@ -44,7 +44,9 @@ _QUOTE_LINE2_RE = re.compile(
 )
 _SALES_START_RE = re.compile(r"^\s*(\d{1,5})\s+(.*)$")
 _TRADE_TOKEN_RE = re.compile(r"([A-Z]?)([0-9][0-9,]*)-([0-9]+(?:\.[0-9]+)?)")
-_FILENAME_DATE_RE = re.compile(r"(?:d|e_G)(\d{2})(\d{2})(\d{2})(?:e)?\.htm$", re.IGNORECASE)
+_FILENAME_DATE_RE = re.compile(
+    r"(?:d|e_G)(\d{2})(\d{2})(\d{2})(?:e)?(?:__[0-9a-f]+)?\.htm$", re.IGNORECASE
+)
 
 
 def _clean_html_text(raw_html: str) -> str:
@@ -322,7 +324,7 @@ class HKEXDailyQuotationsProvider:
         meta_path = archive_dir / f"{filename}.meta.json"
 
         if archive_path.exists() and not force:
-            raw_html = archive_path.read_text(encoding="utf-8", errors="replace")
+            raw_html = archive_path.read_bytes().decode("iso-8859-1", errors="replace")
             return parse_daily_quotation_html(
                 raw_html, trade_date, board, raw_file_path=str(archive_path)
             )
@@ -351,18 +353,42 @@ class HKEXDailyQuotationsProvider:
             LOG.warning("HKEX quotation response missing QUOTATIONS section: %s", url)
             return None
 
+        new_sha = hashlib.sha256(raw_bytes).hexdigest()
         archive_dir.mkdir(parents=True, exist_ok=True)
-        archive_path.write_text(raw_html, encoding="utf-8")
-        meta = {
+        supersedes: str | None = None
+        target_path = archive_path
+        target_meta_path = meta_path
+        if archive_path.exists():
+            existing_sha = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+            if existing_sha == new_sha:
+                # Identical bytes: leave original file and metadata untouched.
+                return parse_daily_quotation_html(
+                    raw_html, trade_date, board, raw_file_path=str(archive_path)
+                )
+            # Revised upstream response: keep original immutable archive and save a versioned copy.
+            versioned_name = f"{archive_path.stem}__{new_sha[:12]}{archive_path.suffix}"
+            target_path = archive_dir / versioned_name
+            target_meta_path = archive_dir / f"{versioned_name}.meta.json"
+            supersedes = filename
+            if target_path.exists():
+                return parse_daily_quotation_html(
+                    raw_html, trade_date, board, raw_file_path=str(target_path)
+                )
+
+        target_path.write_bytes(raw_bytes)
+        meta: dict[str, object] = {
             "source_url": url,
             "board": "GEM" if board.lower() == "gem" else "Main Board",
             "trade_date": trade_date.isoformat(),
-            "filename": filename,
-            "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+            "filename": target_path.name,
+            "sha256": new_sha,
+            "encoding_assumed": "iso-8859-1",
             "retrieved_at": datetime.now(timezone.utc).isoformat(),
             "bytes": len(raw_bytes),
         }
-        meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        if supersedes is not None:
+            meta["supersedes"] = supersedes
+        target_meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
         return parse_daily_quotation_html(
-            raw_html, trade_date, board, raw_file_path=str(archive_path)
+            raw_html, trade_date, board, raw_file_path=str(target_path)
         )

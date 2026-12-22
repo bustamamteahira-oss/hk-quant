@@ -21,12 +21,33 @@ def test_xhkg_calendar_recognizes_weekends_and_holidays():
 
 
 def test_xhkg_calendar_extends_safely_beyond_library_horizon():
+    import pytest
+
     cal = HKEXCalendar()
+    assert cal.is_authoritative_date(date(2026, 12, 18)) is True
+    assert cal.is_authoritative_date(date(2005, 1, 3)) is False
+    assert cal.is_authoritative_date(date(2040, 1, 2)) is False
+
     far_start = date(2040, 1, 2)
     far_end = date(2040, 1, 6)
     sessions = cal.sessions_in_range(far_start, far_end)
     assert len(sessions) == 5
     assert cal.session_distance(date(2040, 1, 2), date(2040, 1, 4)) == 2
+
+    approx_frame = cal.build_calendar_frame(far_start, far_end)
+    assert approx_frame["is_approximate"].all()
+    assert (approx_frame["calendar_source"] == "approx_mon_fri").all()
+
+    auth_frame = cal.build_calendar_frame(date(2026, 12, 14), date(2026, 12, 21))
+    assert not auth_frame["is_approximate"].any()
+    assert (auth_frame["calendar_source"] == "exchange_calendars:XHKG").all()
+
+    with pytest.raises(ValueError, match="outside authoritative"):
+        cal.sessions_in_range(far_start, far_end, allow_approx=False)
+    with pytest.raises(ValueError, match="outside authoritative"):
+        cal.is_session(far_start, allow_approx=False)
+    with pytest.raises(ValueError, match="outside authoritative"):
+        cal.session_distance(far_start, far_end, allow_approx=False)
 
 
 def test_trading_calendar_persists_in_duckdb(tmp_path):

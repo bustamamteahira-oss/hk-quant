@@ -98,12 +98,14 @@ def audit_bars(
         non_session_rows = 0
         calendar_stale_close_rows = 0
         max_possible_fill_run_len = 0
+        calendar_is_approximate = False
 
         if not all_rows.empty:
             all_rows["trade_date"] = pd.to_datetime(all_rows["trade_date"]).dt.date
             first_d = all_rows["trade_date"].min()
             last_d = all_rows["trade_date"].max()
             calendar = HKEXCalendar()
+            calendar_is_approximate = not calendar.is_authoritative_range(first_d, last_d)
             cal_frame = calendar.build_calendar_frame(first_d, last_d)
             store.save_trading_calendar(cal_frame)
             session_index_map = dict(
@@ -227,6 +229,7 @@ def audit_bars(
     row["non_session_rows"] = non_session_rows
     row["calendar_stale_close_rows"] = calendar_stale_close_rows
     row["max_possible_fill_run_len"] = max_possible_fill_run_len
+    row["calendar_is_approximate"] = calendar_is_approximate
     row["universe_mode"] = getattr(settings, "universe_mode", "current_survivors_backfill")
     row["adjustment_type"] = adjustment_type
     row["security_scope"] = (
@@ -263,6 +266,7 @@ def _format_report(summary: dict, per_security: pd.DataFrame) -> str:
         f"- Negative activity rows: {_safe_int(summary.get('negative_activity_rows')):,}",
         f"- Zero-volume rows: {_safe_int(summary.get('zero_volume_rows')):,}",
         "", "## HKEX calendar & run-length diagnostics (XHKG)", "",
+        f"- Calendar authoritative (`exchange_calendars:XHKG`): {'no (approx Mon-Fri used outside horizon)' if summary.get('calendar_is_approximate') else 'yes'}",
         f"- Missing exchange sessions inside per-security span: {_safe_int(summary.get('missing_exchange_sessions')):,}",
         f"- Non-session rows (outside XHKG calendar): {_safe_int(summary.get('non_session_rows')):,}",
         f"- Adjacent-session stale closes (gap = 1 XHKG session): {_safe_int(summary.get('calendar_stale_close_rows')):,}",

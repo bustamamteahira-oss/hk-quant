@@ -106,7 +106,7 @@ def sync_hkex_quotations(
                     continue
                 if end_date and trade_date > end_date:
                     continue
-                html = path.read_text(encoding="utf-8", errors="replace")
+                html = path.read_bytes().decode("iso-8859-1", errors="replace")
                 parsed = parse_daily_quotation_html(
                     html, trade_date, board, raw_file_path=str(path)
                 )
@@ -282,7 +282,7 @@ def reconcile_bars(
             f"""
             SELECT provider_name, stock_code, trade_date, currency,
                    open, high, low, close, volume, amount, turnover_rate, suspended
-            FROM provider_daily_bars
+            FROM provider_daily_bars_latest
             WHERE {where_sql}
             ORDER BY stock_code, trade_date, provider_name
             """,
@@ -355,6 +355,12 @@ def reconcile_bars(
         skipped_non_hkd = 0
 
         for (code, tdate), grp in pbars.groupby(["stock_code", "trade_date"], sort=True):
+            by_provider: dict[str, dict] = {
+                rec["provider_name"]: rec for rec in grp.to_dict("records")
+            }
+            providers = sorted(by_provider)
+            official = hkex_map.get((code, tdate))
+            official_suspended = bool(official["suspended"]) if official is not None else None
             # Guard against comparing non-HKD counters (e.g. RMB/USD) as HKD.
             sec_ccy = sec_currency_map.get(code)
             currencies = {
@@ -362,16 +368,18 @@ def reconcile_bars(
                 for c in grp["currency"].dropna().tolist()
                 if str(c).strip()
             }
+            if official is not None and official.get("currency") and not pd.isna(official.get("currency")):
+                off_ccy = str(official["currency"]).strip().upper()
+                if off_ccy:
+                    currencies.add(off_ccy)
+            if sec_ccy:
+                currencies.add(sec_ccy)
             eff_ccy = sec_ccy or (next(iter(currencies)) if len(currencies) == 1 else "HKD")
-            if len(currencies) > 1 or not is_hkd_currency(eff_ccy):
+            currency_conflict = len(currencies) > 1 or any(
+                not is_hkd_currency(c) for c in currencies
+            ) or not is_hkd_currency(eff_ccy)
+            if currency_conflict:
                 skipped_non_hkd += 1
-
-            by_provider: dict[str, dict] = {
-                rec["provider_name"]: rec for rec in grp.to_dict("records")
-            }
-            providers = sorted(by_provider)
-            official = hkex_map.get((code, tdate))
-            official_suspended = bool(official["suspended"]) if official is not None else None
             is_session = calendar.is_session(tdate)
             board_lot = board_lot_map.get(code, 0)
 
@@ -402,9 +410,9 @@ def reconcile_bars(
 
             # Classify conflict type deterministically.
             detail_parts: list[str] = []
-            if not is_hkd_currency(eff_ccy) or len(currencies) > 1:
+            if currency_conflict:
                 conflict_type = "currency_mismatch_or_non_hkd"
-                detail_parts.append(f"currencies={sorted(currencies or {eff_ccy})}")
+                detail_parts.append(f"currencies={sorted(currencies or {eff_ccy})}, sec_ccy={sec_ccy}")
             elif official_suspended is True:
                 conflict_type = "confirmed_suspended"
                 detail_parts.append("HKEX official TRADING SUSPENDED/HALTED")
@@ -484,6 +492,10 @@ def reconcile_bars(
             )
 
             if build_canonical:
+                # Non-HKD or mixed-currency records must never enter HKD canonical bars
+                # without an explicit FX conversion pipeline.
+                if currency_conflict:
+                    continue
                 if official_suspended is True:
                     canonical_records.append(
                         {
@@ -609,10 +621,17 @@ def reconcile_bars(
         audit_df = pd.DataFrame(audit_records)
         store.save_cross_source_audit(audit_df)
         canonical_count = 0
-        if build_canonical and canonical_records:
+        if build_canonical:
             canon_df = pd.DataFrame(canonical_records)
-            canonical_count = store.save_canonical_bars(canon_df, sync_to_daily_bars=True)
+            scope_start = start_date or min_d
+            scope_end = end_date or max_d
+            canonical_count = store.save_canonical_bars(
+                canon_df,
+                sync_to_daily_bars=True,
+                purge_scope=(codes_present, scope_start, scope_end, norm_adj),
+            )
 
+    calendar_is_approx = not calendar.is_authoritative_range(min_d, max_d)
     settings.reports_dir.mkdir(parents=True, exist_ok=True)
     safe_tag = "".join(
         ch if ch.isalnum() or ch in {"_", "-"} else "_"
@@ -638,9 +657,10 @@ def reconcile_bars(
         "",
         f"- Adjustment type: `{norm_adj}`",
         f"- Date range: `{min_d}` to `{max_d}`",
+        f"- Calendar authoritative (`exchange_calendars:XHKG`): **{'no (approx Mon-Fri used outside horizon)' if calendar_is_approx else 'yes'}**",
         f"- Securities audited: **{len(codes_present):,}**",
         f"- Security-date rows audited: **{len(audit_df):,}**",
-        f"- Non-HKD / mixed-currency rows flagged: **{skipped_non_hkd:,}**",
+        f"- Non-HKD / mixed-currency rows excluded from canonical: **{skipped_non_hkd:,}**",
         f"- Canonical bars built (`policy_v1`): **{canonical_count:,}**",
         f"- Conflict detail CSV: `{conflicts_csv.name}` ({len(conflicts_df):,} rows)",
         "",
@@ -669,6 +689,8 @@ def reconcile_bars(
         "securities": int(len(codes_present)),
         "first_date": str(min_d),
         "last_date": str(max_d),
+        "skipped_non_hkd": int(skipped_non_hkd),
+        "calendar_is_approximate": bool(calendar_is_approx),
         "conflict_counts": {k: int(v) for k, v in counts.items()},
         "canonical_rows": int(canonical_count),
         "report_path": str(report_md),

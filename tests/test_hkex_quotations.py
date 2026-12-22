@@ -95,3 +95,63 @@ def test_hkex_quotations_provider_archives_html_and_metadata(tmp_path):
     assert htm_path.exists()
     assert meta_path.exists()
     assert "sha256" in meta_path.read_text(encoding="utf-8")
+
+
+def test_hkex_quotations_preserves_raw_bytes_sha256_and_versions_force_revision(tmp_path):
+    import hashlib
+    import json
+
+    from hkrocket.providers.hkex_daily_quotations import infer_quotation_date_and_board
+
+    # Include non-ASCII ISO-8859-1 bytes (NBSP \xa0 and accented \xe9) so UTF-8 re-encoding would alter SHA-256.
+    non_ascii_v1 = _SAMPLE_GEM_HTML.replace("GLOBALSTRAT", "CAF\xe9\xa0GROUP").encode("iso-8859-1")
+    non_ascii_v2 = _SAMPLE_GEM_HTML.replace("GLOBALSTRAT", "CAF\xe9\xa0REV2").encode("iso-8859-1")
+    payloads = [non_ascii_v1, non_ascii_v1, non_ascii_v2]
+
+    class _FakeResp:
+        status_code = 200
+
+        def __init__(self, content):
+            self.content = content
+
+        def raise_for_status(self):
+            pass
+
+    class _FakeSession:
+        headers = {}
+
+        def get(self, url, timeout=None):
+            return _FakeResp(payloads.pop(0))
+
+        def close(self):
+            pass
+
+    provider = HKEXDailyQuotationsProvider(session=_FakeSession(), request_interval_seconds=0)
+    provider.fetch_and_parse(date(2026, 12, 18), "gem", tmp_path)
+
+    htm_v1 = tmp_path / "hkex_daily_quotations" / "2026" / "e_G261218.htm"
+    meta_v1 = json.loads((tmp_path / "hkex_daily_quotations" / "2026" / "e_G261218.htm.meta.json").read_text())
+    disk_bytes_v1 = htm_v1.read_bytes()
+    assert disk_bytes_v1 == non_ascii_v1
+    assert hashlib.sha256(disk_bytes_v1).hexdigest() == meta_v1["sha256"]
+    assert len(disk_bytes_v1) == meta_v1["bytes"]
+
+    # Identical bytes with force=True must NOT overwrite or create duplicate version files.
+    provider.fetch_and_parse(date(2026, 12, 18), "gem", tmp_path, force=True)
+    assert len(list((tmp_path / "hkex_daily_quotations" / "2026").glob("*.htm"))) == 1
+
+    # Revised bytes with force=True keep original file untouched and write a versioned sibling.
+    df_v2 = provider.fetch_and_parse(date(2026, 12, 18), "gem", tmp_path, force=True)
+    assert df_v2 is not None
+    files = sorted((tmp_path / "hkex_daily_quotations" / "2026").glob("*.htm"))
+    assert len(files) == 2
+    assert htm_v1.read_bytes() == non_ascii_v1
+
+    sha_v2 = hashlib.sha256(non_ascii_v2).hexdigest()
+    htm_v2 = tmp_path / "hkex_daily_quotations" / "2026" / f"e_G261218__{sha_v2[:12]}.htm"
+    assert htm_v2.exists()
+    assert hashlib.sha256(htm_v2.read_bytes()).hexdigest() == sha_v2
+    meta_v2 = json.loads((htm_v2.parent / f"{htm_v2.name}.meta.json").read_text())
+    assert meta_v2["supersedes"] == "e_G261218.htm"
+    assert meta_v2["sha256"] == sha_v2
+    assert infer_quotation_date_and_board(htm_v2) == (date(2026, 12, 18), "gem")
