@@ -60,15 +60,15 @@ hkrocket status
 | 命令 | 用途 |
 |---|---|
 | `sync-universe` | 获取当期 HKEX 官方证券清单快照（含 Category/Board/Board Lot/ISIN/Currency） |
-| `sync-hkex-quotations` | 下载或离线重放（`--from-dir`）HKEX 主板与 GEM 每日报价单 HTML，留存 SHA-256 元数据 |
+| `sync-hkex-quotations` | 下载或离线重放（`--from-dir`，按 `.meta.json` `retrieved_at` 顺序）HKEX 主板与 GEM 每日报价单 HTML，留存原始字节 SHA-256 与带 UTC 时间戳的修订版本 |
 | `sync-factors` | 同步新浪港股复权因子序列（`hfq.js` / `qfq.js`）至 `corporate_action_events` |
 | `prepare-validation-batch` | 生成可复现、按板块分层的普通股验证清单 CSV |
 | `backfill-bars` | 历史日 K 回补，支持断点续跑、`--codes-file`、`--allow-unlisted`、`--force`、`--retry-failed` |
 | `update-daily` | 更新当前股票池和最近日 K |
-| `reconcile-bars` | 对 `provider_daily_bars` 执行跨源对账，可选 `--build-canonical` 按 `policy_v1` 构建研究主线 |
+| `reconcile-bars` | 对 `provider_daily_bars` 执行跨源对账（按 `adjustment_type` 隔离），可选 `--build-canonical` 与 `--policy-version` 构建版本化研究主线 |
 | `audit-bars` | 基于 `XHKG` 官方交易日历输出数据覆盖、质量标记、名义收盘价偏离与最大连续疑似填充时长 |
 | `build-features` | 按 `(source, adjustment_type)` 隔离生成量价特征 |
-| `build-labels` | 按 `(source, adjustment_type)` 隔离生成前瞻 MFE/MAE 标签（已接入 `XHKG` 交易日历与 `--max-entry-session-gap`） |
+| `build-labels` | 按 `(source, adjustment_type)` 隔离生成前瞻 MFE/MAE 标签（严格按 `XHKG` 固定交易日窗口切片，`window_mode='xhkg_sessions'`，支持 `--max-entry-session-gap`） |
 | `event-study --horizon N` | 统计指定 N 日标签与数据源的放量异动条件 |
 | `scan` | 导出指定数据源最新交易日的规则型候选 CSV（不是模型概率） |
 | `status` | 查看本地库各层表（含版本账本 `provider_daily_bars`、官方报价单、公司行动、跨源对账与 canonical）覆盖状态 |
@@ -79,7 +79,7 @@ hkrocket status
 
 `sync-universe` 默认下载 HKEX 官方当前证券清单；如官方表格不可用，则退回 Sina 当前证券列表。HKEX 表格里出现的 Category、Board、Board Lot、ISIN、Currency 字段会保留。
 
-`auto` 模式的逻辑来源记为 `hk_auto`，实际 provider 记录在 `daily_bars.provider_used`，同时所有单源观测会自动追加到 append-only 版本账本 `provider_daily_bars`（配合 `provider_daily_bars_latest` 视图查询最新观测）。非 HKD 或币种冲突记录严禁进入 `canonical_daily_bars` 与 `daily_bars`，`canonical` 重建会事务性清理已转停牌/非 HKD 的过期研究 bar。遇到 403/429 或明确限流时，该 provider 在本次批处理中熔断（Yahoo 在共享云端 IP 实测会返回 HTTP 429 并立即熔断），不会继续重试。
+`auto` 模式的逻辑来源记为 `hk_auto`，实际 provider 记录在 `daily_bars.provider_used`，同时所有单源观测会自动追加到 append-only 版本账本 `provider_daily_bars`（配合 `provider_daily_bars_latest` 视图查询最新观测；标准化值或 `raw_file_sha256` 任一变化都会追加新版本）。币种检查为 **fail-closed**：非 HKD、未知（`NULL`/空/`UNKNOWN`）或币种冲突记录严禁进入 `canonical_daily_bars` 与 `daily_bars`；`cross_source_audit` 按 `(stock_code, trade_date, adjustment_type)` 隔离，`canonical_daily_bars` 按 `(stock_code, trade_date, adjustment_type, policy_version)` 隔离并保留 `primary_observation_id`/`amount_observation_id`，重算时即便标的缺失或为空也会事务性清理范围内过期研究 bar。遇到 403/429 或明确限流时，该 provider 在本次批处理中熔断（Yahoo 在共享云端 IP 实测会返回 HTTP 429 并立即熔断），不会继续重试。
 
 配置 `provider.adjustment` 可选择 provider 支持的价格口径。空字符串在库中统一记为 `raw`；`daily_features` 与 `forward_labels` 按 `(source, adjustment_type)` 严格隔离。369 adapter 仅支持 `raw`。
 
@@ -103,10 +103,10 @@ tests/                  单元与集成测试
 
 - 信号：交易日 `t` 收盘后。
 - 入场：下一条观测日线的开盘价，且入场日有正成交量。
-- 交易日历已接入 `exchange_calendars`（`XHKG`），写入 `trading_calendar`（含 `calendar_source`、`is_approximate`）；当前版本权威覆盖 **`2006-12-22` ~ `2027-12-22`**，范围外明确标记为 `approx_mon_fri`。审计在完整未过滤序列上计算 `max_possible_fill_run_len`。
-- `hkrocket build-labels` 默认使用 `XHKG` 交易日间隔（配置项 `features.max_entry_session_gap`，默认 `5`，支持 `--max-entry-session-gap` 覆盖），超出阈值的入场或窗口内间隔分别标为 `suspended_or_gap_entry` 与 `suspended_or_gap_window`。
-- `MFE_N = max(high[t+1:t+N]) / entry_open - 1`。
-- `MAE_N = min(low[t+1:t+N]) / entry_open - 1`。
+- 交易日历已接入 `exchange_calendars`（`XHKG`），写入 `trading_calendar`（含全局稳定 `session_index`、真实边界 `prev_trade_date`/`next_trade_date`、`calendar_source`、`is_approximate`）；当前版本权威覆盖 **`2006-12-22` ~ `2027-12-22`**，范围外明确标记为 `approx_mon_fri`。审计在完整未过滤序列上计算 `max_possible_fill_run_len`。
+- `hkrocket build-labels` 默认接入 `XHKG` 交易日历并严格按固定交易日窗口 `[entry_session, entry_session + horizon - 1]` 切片（`window_mode='xhkg_sessions'`，同时记录 `window_end_date`、`window_obs_count`、`window_span_sessions`），配置项 `features.max_entry_session_gap` 默认 `5`（支持 `--max-entry-session-gap` 覆盖），超出阈值的入场或窗口内间隔分别标为 `suspended_or_gap_entry` 与 `suspended_or_gap_window`。无日历直接调用函数时回退为按后续观测条数计算（`window_mode='observations'`）。
+- `MFE_N = max(high[entry_session : entry_session + N - 1]) / entry_open - 1`。
+- `MAE_N = min(low[entry_session : entry_session + N - 1]) / entry_open - 1`。
 - 未完成的未来窗口标记为 `insufficient_future_window`，不误记为负样本。
 - 成交额/成交量历史均线排除当日；3日异动以紧邻但不重叠的此前20日作为基准。
 

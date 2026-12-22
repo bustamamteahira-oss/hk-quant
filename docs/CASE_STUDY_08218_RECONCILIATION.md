@@ -193,8 +193,12 @@ Tencent 原始未复权价格序列：`2020-07-31` 收盘 `0.027`（80,000 股�
 
 ## 4. 下游研究管线闭环验证
 
-在 `canonical/raw` 口径下，完整研究管线已跑通（且外部审计修复后 `build-labels` CLI 已正式接入 `HKEXCalendar` 与 `--max-entry-session-gap`，`daily_features` 与 `forward_labels` 仍按 `(source, adjustment_type)` 隔离）：
+在 `canonical/raw`（`policy_v1`）口径下，完整研究管线已跑通并完成第二轮外部审计加固（`cross_source_audit` 按 `(stock_code, trade_date, adjustment_type)` 隔离、`canonical_daily_bars` 按 `(stock_code, trade_date, adjustment_type, policy_version)` 隔离并保留 `primary_observation_id`/`amount_observation_id`、`trading_calendar` 全局稳定 `session_index=3338..4922` 且边界无 `NULL`、`build-labels` 严格按固定 XHKG 交易日窗口切片）：
 - `daily_features`: **7,184** 行（10 只证券）
-- `forward_labels`: **21,552** 行（`10 / 20 / 30` 交易日窗口）
+- `forward_labels`: **21,552** 行（`window_mode='xhkg_sessions'`，`window_span_sessions` 严格等于 `horizon`）：
+  - `horizon=10`: `complete_raw_unadjusted=4,975`（`window_obs_count` `5..10`），`suspended_or_gap_window=4`，`suspended_or_gap_entry=3`，`insufficient_future_window=100`
+  - `horizon=20`: `complete_raw_unadjusted=4,887`（`window_obs_count` `15..20`），`suspended_or_gap_window=17`，`suspended_or_gap_entry=3`，`insufficient_future_window=200`
+  - `horizon=30`: `complete_raw_unadjusted=4,818`（`window_obs_count` `26..30`），`suspended_or_gap_window=25`，`suspended_or_gap_entry=3`，`insufficient_future_window=300`
 - `event-study --source canonical --horizon 20`: 输出 `reports/event_study_latest.csv` 与 `.md`（9 组阈值配置）
 - `scan --source canonical`: 输出 `reports/daily_candidates_latest.csv`（最新日无满足默认阈值候选，正常导出 0 行表头）
+- 本轮试点 7,184 行对账结果与首轮一致，新增 `amount_conflict_zero_vs_positive` 分类在 10 股试点中为 **0**（14 条 `amount_suspect_zero` 均为 `< 100 HKD` 单源碎股日）。
