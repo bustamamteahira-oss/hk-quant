@@ -310,6 +310,7 @@ def reconcile_bars(
                 "rows_audited": 0,
                 "securities": 0,
                 "skipped_non_hkd": 0,
+                "skipped_non_session": 0,
                 "policy_version": norm_policy,
                 "adjustment_type": norm_adj,
                 "conflict_counts": {},
@@ -373,6 +374,7 @@ def reconcile_bars(
         audit_records: list[dict] = []
         canonical_records: list[dict] = []
         skipped_non_hkd = 0
+        skipped_non_session = 0
 
         for (code, tdate), grp in pbars.groupby(["stock_code", "trade_date"], sort=True):
             by_provider: dict[str, dict] = {
@@ -405,6 +407,8 @@ def reconcile_bars(
             if currency_conflict:
                 skipped_non_hkd += 1
             is_session = calendar.is_session(tdate)
+            if not is_session:
+                skipped_non_session += 1
             board_lot = board_lot_map.get(code, 0)
 
             closes = [
@@ -450,6 +454,9 @@ def reconcile_bars(
                 conflict_type = "currency_mismatch_or_non_hkd"
                 label = sorted(currencies) if currencies else ["UNKNOWN"]
                 detail_parts.append(f"currencies={label}, sec_ccy={sec_ccy}")
+            elif not is_session:
+                conflict_type = "non_session_date"
+                detail_parts.append("date is not an XHKG trading session")
             elif official_suspended is True:
                 conflict_type = "confirmed_suspended"
                 detail_parts.append("HKEX official TRADING SUSPENDED/HALTED")
@@ -538,8 +545,8 @@ def reconcile_bars(
             )
 
             if build_canonical:
-                # Non-HKD, unknown, or mixed-currency records must never enter HKD canonical bars.
-                if currency_conflict:
+                # Non-HKD, unknown, mixed-currency, or non-XHKG-session rows must never enter canonical bars.
+                if currency_conflict or not is_session:
                     continue
                 if official_suspended is True:
                     hk_obs = by_provider.get("hkex_daily_quotations") or {}
@@ -751,6 +758,7 @@ def reconcile_bars(
         f"- Securities audited: **{len(codes_present):,}**",
         f"- Security-date rows audited: **{len(audit_df):,}**",
         f"- Non-HKD / unknown / mixed-currency rows excluded from canonical: **{skipped_non_hkd:,}**",
+        f"- Non-XHKG-session rows excluded from canonical: **{skipped_non_session:,}**",
         f"- Canonical bars built (`{norm_policy}`): **{canonical_count:,}**",
         f"- Conflict detail CSV: `{conflicts_csv.name}` ({len(conflicts_df):,} rows)",
         "",
@@ -782,6 +790,7 @@ def reconcile_bars(
         "adjustment_type": norm_adj,
         "policy_version": norm_policy,
         "skipped_non_hkd": int(skipped_non_hkd),
+        "skipped_non_session": int(skipped_non_session),
         "calendar_is_approximate": bool(calendar_is_approx),
         "conflict_counts": {k: int(v) for k, v in counts.items()},
         "canonical_rows": int(canonical_count),

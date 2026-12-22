@@ -28,7 +28,7 @@ from .ingestion.validation import validate_candidate_codes
 from .labels.mfe_mae import build_labels, price_basis_label
 from .providers.base import RateLimitError
 from .research.event_study import run_event_study, write_event_study_report
-from .storage.duckdb_store import DuckDBStore
+from .storage.duckdb_store import DuckDBStore, normalize_policy_version
 
 
 SOURCE_CHOICES = [
@@ -109,6 +109,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     audit = sub.add_parser("audit-bars", help="Write bar coverage and data-quality reports")
     audit.add_argument("--source", choices=SOURCE_CHOICES, default=None)
+    audit.add_argument("--policy-version", default=None, help="Canonical policy version (canonical source only)")
     audit.add_argument("--sample-size", type=int, default=50)
     audit.add_argument("--codes-file", default=None, help="Audit only securities in this CSV manifest")
     audit.add_argument("--allow-unlisted", action="store_true")
@@ -128,10 +129,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     features = sub.add_parser("build-features", help="Build price/volume features")
     features.add_argument("--source", choices=SOURCE_CHOICES, default=None)
+    features.add_argument("--policy-version", default=None, help="Canonical policy version (canonical source only)")
     features.add_argument("--dry-run", action="store_true")
 
     labels = sub.add_parser("build-labels", help="Build forward MFE/MAE labels")
     labels.add_argument("--source", choices=SOURCE_CHOICES, default=None)
+    labels.add_argument("--policy-version", default=None, help="Canonical policy version (canonical source only)")
     labels.add_argument("--horizons", default=None)
     labels.add_argument(
         "--max-entry-session-gap",
@@ -139,16 +142,30 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Maximum allowed XHKG session distance between signal and entry/adjacent bars (defaults to config)",
     )
+    labels.add_argument(
+        "--min-window-coverage",
+        type=float,
+        default=None,
+        help="Minimum observed-bar ratio (window_obs_count / horizon) required for complete label status (default from config: 1.0)",
+    )
     labels.add_argument("--dry-run", action="store_true")
 
     study = sub.add_parser("event-study", help="Evaluate volume/price event conditions")
     study.add_argument("--source", choices=SOURCE_CHOICES, default=None)
+    study.add_argument("--policy-version", default=None, help="Canonical policy version (canonical source only)")
     study.add_argument("--horizon", type=int, default=20)
     study.add_argument("--cooldown", type=int, default=None)
+    study.add_argument(
+        "--min-window-coverage",
+        type=float,
+        default=None,
+        help="Minimum observed-bar ratio required for labels entering event study (default from config: 1.0)",
+    )
     study.add_argument("--dry-run", action="store_true")
 
     scan = sub.add_parser("scan", help="Export latest rule-based volume/price candidates")
     scan.add_argument("--source", choices=SOURCE_CHOICES, default=None)
+    scan.add_argument("--policy-version", default=None, help="Canonical policy version (canonical source only)")
     scan.add_argument("--min-amount-ratio", type=float, default=2.0)
     scan.add_argument("--min-return-1d", type=float, default=0.03)
     scan.add_argument("--limit", type=int, default=100)
@@ -181,6 +198,12 @@ def _provider_name(source: str) -> str:
 
 def _selected_source(args: argparse.Namespace, settings) -> str:
     return normalize_source_name(args.source or settings.default_source)
+
+
+def _selected_policy(source_name: str, raw_policy: str | None) -> str:
+    if source_name != "canonical" and raw_policy is not None and raw_policy.strip():
+        raise SystemExit("--policy-version only applies to --source canonical")
+    return normalize_policy_version(source_name, raw_policy)
 
 
 def _run(args: argparse.Namespace) -> int:
@@ -362,6 +385,7 @@ def _run(args: argparse.Namespace) -> int:
     if args.command == "audit-bars":
         source_name = _provider_name(_selected_source(args, settings))
         adjustment_type = settings.adjustment or "raw"
+        policy_version = _selected_policy(source_name, args.policy_version)
         if args.dry_run:
             if args.codes_file:
                 manifest_codes = read_codes_file(args.codes_file)
@@ -370,11 +394,14 @@ def _run(args: argparse.Namespace) -> int:
                         store, manifest_codes, allow_unlisted=args.allow_unlisted
                     )
                 print(
-                    f"Would audit {source_name}/{adjustment_type} bars for "
+                    f"Would audit {source_name}/{adjustment_type} (policy={policy_version or 'n/a'}) bars for "
                     f"{len(manifest_codes)} manifest securities."
                 )
             else:
-                print(f"Would audit {source_name}/{adjustment_type} bars and sample {args.sample_size} securities.")
+                print(
+                    f"Would audit {source_name}/{adjustment_type} (policy={policy_version or 'n/a'}) bars "
+                    f"and sample {args.sample_size} securities."
+                )
             return 0
         stock_codes = None
         report_tag = None
@@ -388,7 +415,7 @@ def _run(args: argparse.Namespace) -> int:
         summary = audit_bars(
             settings, sample_size=args.sample_size, source=source_name,
             adjustment_type=adjustment_type, stock_codes=stock_codes,
-            report_tag=report_tag,
+            report_tag=report_tag, policy_version=policy_version,
         )
         print(summary)
         report_name = f"data_quality_{report_tag}.md" if report_tag else "data_quality_latest.md"
@@ -398,30 +425,43 @@ def _run(args: argparse.Namespace) -> int:
     if args.command == "build-features":
         source_name = _provider_name(_selected_source(args, settings))
         adjustment_type = settings.adjustment or "raw"
+        policy_version = _selected_policy(source_name, args.policy_version)
         with DuckDBStore(settings.db_path, settings.raw_dir) as store:
             bars = store.query_df(
                 "SELECT stock_code, trade_date, open, high, low, close, volume, amount, turnover_rate "
-                "FROM daily_bars WHERE source = ? AND adjustment_type = ? ORDER BY stock_code, trade_date",
-                [source_name, adjustment_type],
+                "FROM daily_bars WHERE source = ? AND adjustment_type = ? "
+                "AND COALESCE(policy_version, '') = ? ORDER BY stock_code, trade_date",
+                [source_name, adjustment_type, policy_version],
             )
             num_codes = int(bars["stock_code"].nunique()) if not bars.empty else 0
             if args.dry_run:
-                print(f"Would compute features for {len(bars):,} bars across {num_codes:,} securities ({source_name}/{adjustment_type}).")
+                print(
+                    f"Would compute features for {len(bars):,} bars across {num_codes:,} securities "
+                    f"({source_name}/{adjustment_type}, policy={policy_version or 'n/a'})."
+                )
                 return 0
             if bars.empty:
-                store.replace_derived_table_scope("daily_features", pd.DataFrame(), source_name, adjustment_type)
-                print(f"Built 0 feature rows for {source_name}/{adjustment_type}.")
+                store.replace_derived_table_scope(
+                    "daily_features", pd.DataFrame(), source_name, adjustment_type,
+                    policy_version=policy_version,
+                )
+                print(f"Built 0 feature rows for {source_name}/{adjustment_type} (policy={policy_version or 'n/a'}).")
                 return 0
             features_df = build_features(bars)
             total_rows = store.replace_derived_table_scope(
-                "daily_features", features_df, source_name, adjustment_type
+                "daily_features", features_df, source_name, adjustment_type,
+                policy_version=policy_version,
             )
-        print(f"Built {total_rows:,} feature rows across {num_codes:,} securities ({source_name}/{adjustment_type}).")
+        print(
+            f"Built {total_rows:,} feature rows across {num_codes:,} securities "
+            f"({source_name}/{adjustment_type}, policy={policy_version or 'n/a'})."
+        )
         return 0
 
     if args.command == "build-labels":
         source_name = _provider_name(_selected_source(args, settings))
         adjustment_type = settings.adjustment or "raw"
+        policy_version = _selected_policy(source_name, args.policy_version)
         raw_horizons = args.horizons or ",".join(str(value) for value in settings.horizons)
         try:
             horizons = tuple(sorted({int(x.strip()) for x in raw_horizons.split(",") if x.strip()}))
@@ -436,23 +476,35 @@ def _run(args: argparse.Namespace) -> int:
         )
         if max_entry_session_gap < 1:
             raise SystemExit("--max-entry-session-gap must be >= 1")
+        min_window_coverage = (
+            args.min_window_coverage
+            if args.min_window_coverage is not None
+            else getattr(settings, "min_window_coverage", 1.0)
+        )
+        if not (0.0 < min_window_coverage <= 1.0):
+            raise SystemExit("--min-window-coverage must be in (0.0, 1.0]")
         calendar = HKEXCalendar()
         with DuckDBStore(settings.db_path, settings.raw_dir) as store:
             bars = store.query_df(
                 "SELECT stock_code, trade_date, open, high, low, close, volume "
-                "FROM daily_bars WHERE source = ? AND adjustment_type = ? ORDER BY stock_code, trade_date",
-                [source_name, adjustment_type],
+                "FROM daily_bars WHERE source = ? AND adjustment_type = ? "
+                "AND COALESCE(policy_version, '') = ? ORDER BY stock_code, trade_date",
+                [source_name, adjustment_type, policy_version],
             )
             num_codes = int(bars["stock_code"].nunique()) if not bars.empty else 0
             if args.dry_run:
                 print(
                     f"Would compute horizons {horizons} for {len(bars):,} bars across {num_codes:,} "
-                    f"securities ({source_name}/{adjustment_type}, max_entry_session_gap={max_entry_session_gap} XHKG sessions)."
+                    f"securities ({source_name}/{adjustment_type}, policy={policy_version or 'n/a'}, "
+                    f"max_entry_session_gap={max_entry_session_gap}, min_window_coverage={min_window_coverage:.2f})."
                 )
                 return 0
             if bars.empty:
-                store.replace_derived_table_scope("forward_labels", pd.DataFrame(), source_name, adjustment_type)
-                print(f"Built 0 label rows for {source_name}/{adjustment_type}.")
+                store.replace_derived_table_scope(
+                    "forward_labels", pd.DataFrame(), source_name, adjustment_type,
+                    policy_version=policy_version,
+                )
+                print(f"Built 0 label rows for {source_name}/{adjustment_type} (policy={policy_version or 'n/a'}).")
                 return 0
             bar_dates = pd.to_datetime(bars["trade_date"], errors="coerce").dt.date.dropna()
             is_approx = False
@@ -466,14 +518,18 @@ def _run(args: argparse.Namespace) -> int:
                 adjustment_type=adjustment_type,
                 calendar=calendar,
                 max_entry_session_gap=max_entry_session_gap,
+                min_window_coverage=min_window_coverage,
             )
             total_rows = store.replace_derived_table_scope(
-                "forward_labels", labels_df, source_name, adjustment_type
+                "forward_labels", labels_df, source_name, adjustment_type,
+                policy_version=policy_version,
             )
         cal_note = "approx_mon_fri_outside_xhkg_horizon" if is_approx else "exchange_calendars:XHKG"
         print(
             f"Built {total_rows:,} label rows across {num_codes:,} securities "
-            f"({source_name}/{adjustment_type}, max_entry_session_gap={max_entry_session_gap}, calendar={cal_note})."
+            f"({source_name}/{adjustment_type}, policy={policy_version or 'n/a'}, "
+            f"max_entry_session_gap={max_entry_session_gap}, "
+            f"min_window_coverage={min_window_coverage:.2f}, calendar={cal_note})."
         )
         return 0
 
@@ -483,23 +539,36 @@ def _run(args: argparse.Namespace) -> int:
         cooldown = args.cooldown if args.cooldown is not None else settings.event_cooldown_sessions
         if cooldown < 1:
             raise SystemExit("--cooldown must be >= 1")
+        min_window_coverage = (
+            args.min_window_coverage
+            if args.min_window_coverage is not None
+            else getattr(settings, "min_window_coverage", 1.0)
+        )
+        if not (0.0 < min_window_coverage <= 1.0):
+            raise SystemExit("--min-window-coverage must be in (0.0, 1.0]")
         source_name = _provider_name(_selected_source(args, settings))
         adjustment_type = settings.adjustment or "raw"
+        policy_version = _selected_policy(source_name, args.policy_version)
         _, complete_status = price_basis_label(adjustment_type)
+        calendar = HKEXCalendar()
+        calendar_source = "exchange_calendars:XHKG"
         with DuckDBStore(settings.db_path, settings.raw_dir) as store:
             if args.dry_run:
                 features_n = store.query_df(
                     "SELECT COUNT(*) AS n FROM daily_features "
-                    "WHERE COALESCE(source, 'hk_auto') = ? AND COALESCE(adjustment_type, 'raw') = ?",
-                    [source_name, adjustment_type],
+                    "WHERE COALESCE(source, 'hk_auto') = ? AND COALESCE(adjustment_type, 'raw') = ? "
+                    "AND COALESCE(policy_version, '') = ?",
+                    [source_name, adjustment_type, policy_version],
                 ).iloc[0, 0]
                 labels_n = store.query_df(
                     "SELECT COUNT(*) AS n FROM forward_labels "
-                    "WHERE horizon = ? AND COALESCE(source, 'hk_auto') = ? AND COALESCE(adjustment_type, 'raw') = ?",
-                    [args.horizon, source_name, adjustment_type],
+                    "WHERE horizon = ? AND COALESCE(source, 'hk_auto') = ? "
+                    "AND COALESCE(adjustment_type, 'raw') = ? AND COALESCE(policy_version, '') = ?",
+                    [args.horizon, source_name, adjustment_type, policy_version],
                 ).iloc[0, 0]
                 print(
-                    f"Would run {args.horizon}-session event study ({source_name}/{adjustment_type}) over "
+                    f"Would run {args.horizon}-session event study ({source_name}/{adjustment_type}, "
+                    f"policy={policy_version or 'n/a'}, min_window_coverage={min_window_coverage:.2f}) over "
                     f"{features_n:,} features and {labels_n:,} labels."
                 )
                 return 0
@@ -512,43 +581,68 @@ def _run(args: argparse.Namespace) -> int:
                 "ON f.stock_code = l.stock_code AND f.trade_date = l.signal_date "
                 "AND COALESCE(f.source, 'hk_auto') = COALESCE(l.source, 'hk_auto') "
                 "AND COALESCE(f.adjustment_type, 'raw') = COALESCE(l.adjustment_type, 'raw') "
+                "AND COALESCE(f.policy_version, '') = COALESCE(l.policy_version, '') "
                 "JOIN security_master sm ON sm.stock_code = f.stock_code "
                 "AND sm.instrument_type IN ('ordinary', 'ordinary_candidate') "
                 "WHERE l.horizon = ? AND l.label_status = ? "
+                "AND COALESCE(l.window_coverage_ratio, 0.0) >= ? "
                 "AND COALESCE(f.source, 'hk_auto') = ? AND COALESCE(f.adjustment_type, 'raw') = ? "
+                "AND COALESCE(f.policy_version, '') = ? "
                 "AND f.amount_ratio_1d IS NOT NULL AND f.return_1d IS NOT NULL "
                 "AND l.mfe IS NOT NULL AND l.mae IS NOT NULL",
-                [args.horizon, complete_status, source_name, adjustment_type],
+                [args.horizon, complete_status, min_window_coverage, source_name, adjustment_type, policy_version],
             ).iloc[0].to_dict()
             baseline = {key: (0 if pd.isna(value) else value) for key, value in baseline.items()}
-            sessions = store.query_df(
-                "SELECT DISTINCT trade_date FROM daily_features "
+            span_row = store.query_df(
+                "SELECT MIN(trade_date) AS min_d, MAX(trade_date) AS max_d FROM daily_features "
                 "WHERE COALESCE(source, 'hk_auto') = ? AND COALESCE(adjustment_type, 'raw') = ? "
-                "ORDER BY trade_date",
-                [source_name, adjustment_type],
-            )["trade_date"].tolist()
+                "AND COALESCE(policy_version, '') = ?",
+                [source_name, adjustment_type, policy_version],
+            ).iloc[0]
+            if pd.isna(span_row["min_d"]) or pd.isna(span_row["max_d"]):
+                sessions: list = []
+            else:
+                min_d = pd.Timestamp(span_row["min_d"]).date()
+                max_d = pd.Timestamp(span_row["max_d"]).date()
+                if not calendar.is_authoritative_range(min_d, max_d):
+                    calendar_source = "approx_mon_fri_outside_xhkg_horizon"
+                cal_frame = calendar.build_calendar_frame(min_d, max_d)
+                store.save_trading_calendar(cal_frame)
+                sessions = cal_frame["trade_date"].tolist()
             candidates = store.query_df(
                 "SELECT f.stock_code, f.trade_date, f.amount_ratio_1d, f.return_1d, "
-                "l.signal_date, l.horizon, l.mfe, l.mae, l.label_status "
+                "l.signal_date, l.horizon, l.mfe, l.mae, l.label_status, l.window_coverage_ratio "
                 "FROM daily_features f JOIN forward_labels l "
                 "ON f.stock_code = l.stock_code AND f.trade_date = l.signal_date "
                 "AND COALESCE(f.source, 'hk_auto') = COALESCE(l.source, 'hk_auto') "
                 "AND COALESCE(f.adjustment_type, 'raw') = COALESCE(l.adjustment_type, 'raw') "
+                "AND COALESCE(f.policy_version, '') = COALESCE(l.policy_version, '') "
                 "JOIN security_master sm ON sm.stock_code = f.stock_code "
                 "AND sm.instrument_type IN ('ordinary', 'ordinary_candidate') "
                 "WHERE l.horizon = ? AND l.label_status = ? "
+                "AND COALESCE(l.window_coverage_ratio, 0.0) >= ? "
                 "AND COALESCE(f.source, 'hk_auto') = ? AND COALESCE(f.adjustment_type, 'raw') = ? "
+                "AND COALESCE(f.policy_version, '') = ? "
                 "AND f.amount_ratio_1d >= 2.0 AND f.return_1d >= 0.03",
-                [args.horizon, complete_status, source_name, adjustment_type],
+                [args.horizon, complete_status, min_window_coverage, source_name, adjustment_type, policy_version],
             )
         result = run_event_study(
             candidates[["stock_code", "trade_date", "amount_ratio_1d", "return_1d"]],
-            candidates[["stock_code", "signal_date", "horizon", "mfe", "mae", "label_status"]],
+            candidates[["stock_code", "signal_date", "horizon", "mfe", "mae", "label_status", "window_coverage_ratio"]],
             cooldown_sessions=cooldown, baseline=baseline, session_dates=sessions,
             horizon=args.horizon, complete_status=complete_status,
+            min_window_coverage=min_window_coverage,
         )
-        csv_path, md_path = write_event_study_report(result, settings.reports_dir)
-        print(f"Wrote {csv_path} and {md_path}; configurations={len(result)}")
+        csv_path, md_path = write_event_study_report(
+            result, settings.reports_dir,
+            policy_version=policy_version,
+            min_window_coverage=min_window_coverage,
+            calendar_source=calendar_source,
+        )
+        print(
+            f"Wrote {csv_path} and {md_path}; configurations={len(result)} "
+            f"(policy={policy_version or 'n/a'}, min_window_coverage={min_window_coverage:.2f}, calendar={calendar_source})"
+        )
         return 0
 
     if args.command == "scan":
@@ -556,9 +650,11 @@ def _run(args: argparse.Namespace) -> int:
             raise SystemExit("--limit must be positive")
         source_name = _provider_name(_selected_source(args, settings))
         adjustment_type = settings.adjustment or "raw"
+        policy_version = _selected_policy(source_name, args.policy_version)
         if args.dry_run:
             print(
-                f"Would export latest-session candidates ({source_name}/{adjustment_type}) with amount_ratio_1d >= "
+                f"Would export latest-session candidates ({source_name}/{adjustment_type}, "
+                f"policy={policy_version or 'n/a'}) with amount_ratio_1d >= "
                 f"{args.min_amount_ratio:.2f} and return_1d >= {args.min_return_1d:.2%}."
             )
             return 0
@@ -572,13 +668,19 @@ def _run(args: argparse.Namespace) -> int:
                 "JOIN security_master sm ON f.stock_code = sm.stock_code "
                 "WHERE sm.instrument_type IN ('ordinary', 'ordinary_candidate') "
                 "AND COALESCE(f.source, 'hk_auto') = ? AND COALESCE(f.adjustment_type, 'raw') = ? "
+                "AND COALESCE(f.policy_version, '') = ? "
                 "AND f.trade_date = ("
                 "  SELECT MAX(trade_date) FROM daily_features "
-                "  WHERE COALESCE(source, 'hk_auto') = ? AND COALESCE(adjustment_type, 'raw') = ?"
+                "  WHERE COALESCE(source, 'hk_auto') = ? AND COALESCE(adjustment_type, 'raw') = ? "
+                "  AND COALESCE(policy_version, '') = ?"
                 ") "
                 "AND f.amount_ratio_1d >= ? AND f.return_1d >= ? "
                 "ORDER BY f.amount_ratio_1d DESC, f.return_1d DESC LIMIT ?",
-                [source_name, adjustment_type, source_name, adjustment_type, args.min_amount_ratio, args.min_return_1d, args.limit],
+                [
+                    source_name, adjustment_type, policy_version,
+                    source_name, adjustment_type, policy_version,
+                    args.min_amount_ratio, args.min_return_1d, args.limit,
+                ],
             )
         path = settings.reports_dir / "daily_candidates_latest.csv"
         candidates.to_csv(path, index=False)
@@ -588,9 +690,11 @@ def _run(args: argparse.Namespace) -> int:
     if args.command == "status":
         with DuckDBStore(settings.db_path, settings.raw_dir) as store:
             counts = store.query_df(
-                "SELECT source, adjustment_type, COUNT(*) AS rows, COUNT(DISTINCT stock_code) AS securities, "
+                "SELECT source, adjustment_type, COALESCE(policy_version, '') AS policy_version, "
+                "COUNT(*) AS rows, COUNT(DISTINCT stock_code) AS securities, "
                 "MIN(trade_date) AS first_date, MAX(trade_date) AS last_date "
-                "FROM daily_bars GROUP BY source, adjustment_type ORDER BY source, adjustment_type"
+                "FROM daily_bars GROUP BY source, adjustment_type, COALESCE(policy_version, '') "
+                "ORDER BY source, adjustment_type, policy_version"
             )
             pcounts = store.query_df(
                 "SELECT provider_name, adjustment_type, "

@@ -398,6 +398,17 @@ def test_canonical_preserves_multiple_policy_versions_and_observation_ids(tmp_pa
         assert canon["policy_version"].tolist() == ["policy_v1", "policy_v2"]
         assert canon["primary_observation_id"].tolist() == [obs_id, obs_id]
         assert canon["primary_version_num"].tolist() == [1, 1]
+        dbars = store.query_df(
+            "SELECT policy_version FROM daily_bars WHERE source = 'canonical' ORDER BY policy_version"
+        )
+        assert dbars["policy_version"].tolist() == ["policy_v1", "policy_v2"]
+        f_v1 = pd.DataFrame([{"stock_code": "00700", "trade_date": date(2026, 12, 18), "return_1d": 0.05}])
+        f_v2 = pd.DataFrame([{"stock_code": "00700", "trade_date": date(2026, 12, 18), "return_1d": 0.09}])
+        store.replace_derived_table_scope("daily_features", f_v1, "canonical", "raw", policy_version="policy_v1")
+        store.replace_derived_table_scope("daily_features", f_v2, "canonical", "raw", policy_version="policy_v2")
+        feats = store.query_df("SELECT policy_version, return_1d FROM daily_features ORDER BY policy_version")
+        assert feats["policy_version"].tolist() == ["policy_v1", "policy_v2"]
+        assert feats["return_1d"].tolist() == [0.05, 0.09]
 
 
 def test_raw_file_sha_change_appends_version_and_migration_handles_nan(tmp_path):
@@ -493,3 +504,57 @@ def test_reconcile_purges_missing_or_empty_codes_and_blocks_unknown_currency(tmp
     with DuckDBStore(settings.db_path, settings.raw_dir) as store:
         assert store.query_df("SELECT * FROM canonical_daily_bars").empty
         assert store.query_df("SELECT * FROM daily_bars WHERE source = 'canonical'").empty
+
+
+def test_reconcile_excludes_non_session_dates_from_canonical(tmp_path):
+    settings = _settings(tmp_path)
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        store.save_universe(
+            pd.DataFrame({
+                "stock_code": ["00700"], "name": ["TENCENT"], "board": ["Main Board"],
+                "instrument_type": ["ordinary_candidate"], "board_lot": pd.Series([100], dtype="Int64"),
+                "currency": ["HKD"],
+            }),
+            date(2026, 12, 21), "hkex_securities_list", "current_survivors_backfill",
+        )
+        # 2026-12-19 is a Saturday (non-XHKG session); 2026-12-21 is a valid Monday session.
+        bars = pd.DataFrame([
+            {
+                "stock_code": "00700", "trade_date": date(2026, 12, 19),
+                "open": 400.0, "high": 405.0, "low": 398.0, "close": 402.0,
+                "volume": 10000, "amount": 4020000.0, "turnover_rate": 0.1,
+            },
+            {
+                "stock_code": "00700", "trade_date": date(2026, 12, 21),
+                "open": 402.0, "high": 406.0, "low": 400.0, "close": 404.0,
+                "volume": 10000, "amount": 4040000.0, "turnover_rate": 0.1,
+            },
+        ])
+        store.save_bars(bars, "tencent_finance", "raw", provider_used="tencent_finance", currency="HKD")
+        stale_sat = pd.DataFrame([{
+            "stock_code": "00700", "trade_date": date(2026, 12, 19), "adjustment_type": "raw",
+            "policy_version": "policy_v1", "currency": "HKD", "open": 400.0, "high": 405.0,
+            "low": 398.0, "close": 402.0, "volume": 10000, "amount": 4020000.0, "turnover_rate": 0.1,
+            "suspended": False, "is_zero_trade": False, "is_odd_lot_only": False,
+            "nominal_close_outside_hl": False, "primary_provider": "tencent_finance",
+            "amount_provider": "tencent_finance", "selection_reason": "stale_seed",
+        }])
+        store.save_canonical_bars(stale_sat, policy_version="policy_v1")
+
+    res = reconcile_bars(settings, stock_codes=["00700"], build_canonical=True, report_tag="nonsess")
+    assert res["skipped_non_session"] == 1
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        audit = store.query_df(
+            "SELECT trade_date, is_hkex_session, conflict_type FROM cross_source_audit ORDER BY trade_date"
+        )
+        audit["trade_date"] = pd.to_datetime(audit["trade_date"]).dt.date
+        assert audit.loc[audit["trade_date"] == date(2026, 12, 19), "conflict_type"].iloc[0] == "non_session_date"
+        assert not bool(audit.loc[audit["trade_date"] == date(2026, 12, 19), "is_hkex_session"].iloc[0])
+        canon_dates = pd.to_datetime(
+            store.query_df("SELECT trade_date FROM canonical_daily_bars")["trade_date"]
+        ).dt.date.tolist()
+        daily_dates = pd.to_datetime(
+            store.query_df("SELECT trade_date FROM daily_bars WHERE source = 'canonical'")["trade_date"]
+        ).dt.date.tolist()
+        assert canon_dates == [date(2026, 12, 21)]
+        assert daily_dates == [date(2026, 12, 21)]

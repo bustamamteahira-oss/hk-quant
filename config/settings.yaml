@@ -22,3 +22,4 @@ features:
   horizons: [10, 20, 30]
   event_cooldown_sessions: 10
   max_entry_session_gap: 5
+  min_window_coverage: 1.0

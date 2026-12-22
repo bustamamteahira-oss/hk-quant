@@ -73,3 +73,18 @@ def test_nan_baseline_renders_as_na_not_nanx(tmp_path):
     report = report_path.read_text(encoding="utf-8")
     assert "n/a" in report
     assert "nanx" not in report
+
+
+def test_event_study_filters_sparse_window_coverage():
+    dates, features, labels = _fixtures()
+    sparse = labels.iloc[[0]].copy()
+    sparse["window_coverage_ratio"] = 0.5
+    assert run_event_study(
+        features.iloc[[0]], sparse, cooldown_sessions=1, session_dates=list(dates),
+        horizon=10, min_window_coverage=1.0,
+    ).empty
+    res = run_event_study(
+        features.iloc[[0]], sparse, cooldown_sessions=1, session_dates=list(dates),
+        horizon=10, min_window_coverage=0.5,
+    )
+    assert len(res) >= 1

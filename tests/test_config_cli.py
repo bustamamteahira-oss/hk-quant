@@ -174,3 +174,79 @@ def test_build_labels_cli_wires_xhkg_calendar_and_session_gap(tmp_path, monkeypa
         cal = store.query_df("SELECT COUNT(*) AS n, SUM(CASE WHEN is_approximate THEN 1 ELSE 0 END) AS approx FROM trading_calendar")
         assert int(cal.iloc[0]["n"]) > 0
         assert int(cal.iloc[0]["approx"]) == 0
+
+
+def test_event_study_cli_uses_xhkg_calendar_and_isolates_policy_version(tmp_path, monkeypatch):
+    from datetime import date
+
+    import pandas as pd
+    import pytest
+
+    from hkrocket.calendar import HKEXCalendar
+    from hkrocket.cli import _run
+    from hkrocket.storage.duckdb_store import DuckDBStore
+
+    monkeypatch.setenv("HKROCKET_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("HKROCKET_DB_PATH", raising=False)
+    monkeypatch.delenv("HKROCKET_RAW_DIR", raising=False)
+    monkeypatch.delenv("HKROCKET_REPORTS_DIR", raising=False)
+
+    cal = HKEXCalendar()
+    sessions = cal.sessions_in_range(date(2026, 6, 1), date(2026, 6, 30))
+    # Drop sessions[5] from ALL securities so feature-derived index compresses gap 10 -> 9!
+    kept_sessions = [d for i, d in enumerate(sessions[:11]) if i != 5]
+    event_a, event_b = sessions[0], sessions[10]
+
+    with DuckDBStore(tmp_path / "research.duckdb", tmp_path / "raw") as store:
+        store.save_universe(
+            pd.DataFrame({
+                "stock_code": ["00700"], "name": ["TENCENT"], "board": ["Main Board"],
+                "instrument_type": ["ordinary_candidate"], "board_lot": pd.Series([100], dtype="Int64"),
+                "currency": ["HKD"],
+            }),
+            date(2026, 6, 30), "hkex_securities_list", "current_survivors_backfill",
+        )
+        feats_v1 = pd.DataFrame([
+            {"stock_code": "00700", "trade_date": d, "amount_ratio_1d": 3.0 if d in (event_a, event_b) else 1.0, "return_1d": 0.05 if d in (event_a, event_b) else 0.0}
+            for d in kept_sessions
+        ])
+        labels_v1 = pd.DataFrame([
+            {
+                "stock_code": "00700", "signal_date": d, "horizon": 20, "mfe": 0.40, "mae": -0.05,
+                "label_status": "complete_raw_unadjusted", "window_coverage_ratio": 1.0,
+            }
+            for d in (event_a, event_b)
+        ])
+        labels_v2 = labels_v1.copy()
+        labels_v2["mfe"] = 0.05  # Distinct policy_v2 outcome to verify isolation.
+        store.replace_derived_table_scope("daily_features", feats_v1, "canonical", "raw", policy_version="policy_v1")
+        store.replace_derived_table_scope("forward_labels", labels_v1, "canonical", "raw", policy_version="policy_v1")
+        store.replace_derived_table_scope("daily_features", feats_v1, "canonical", "raw", policy_version="policy_v2")
+        store.replace_derived_table_scope("forward_labels", labels_v2, "canonical", "raw", policy_version="policy_v2")
+
+    parser = build_parser()
+    # True XHKG session distance between sessions[0] and sessions[10] is 10 >= cooldown 10 -> 2 events!
+    args_v1 = parser.parse_args([
+        "event-study", "--source", "canonical", "--policy-version", "policy_v1",
+        "--horizon", "20", "--cooldown", "10",
+    ])
+    assert _run(args_v1) == 0
+    df_v1 = pd.read_csv(tmp_path / "reports" / "event_study_latest.csv")
+    assert int(df_v1.iloc[0]["event_count"]) == 2
+    assert float(df_v1.iloc[0]["hit30_rate"]) == 1.0
+    md_v1 = (tmp_path / "reports" / "event_study_latest.md").read_text(encoding="utf-8")
+    assert "policy_v1" in md_v1
+    assert "exchange_calendars:XHKG" in md_v1
+
+    args_v2 = parser.parse_args([
+        "event-study", "--source", "canonical", "--policy-version", "policy_v2",
+        "--horizon", "20", "--cooldown", "10",
+    ])
+    assert _run(args_v2) == 0
+    df_v2 = pd.read_csv(tmp_path / "reports" / "event_study_latest.csv")
+    assert int(df_v2.iloc[0]["event_count"]) == 2
+    assert float(df_v2.iloc[0]["hit30_rate"]) == 0.0
+
+    bad = parser.parse_args(["event-study", "--source", "tencent", "--policy-version", "policy_v2"])
+    with pytest.raises(SystemExit, match="canonical"):
+        _run(bad)

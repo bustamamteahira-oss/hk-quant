@@ -7,7 +7,7 @@ import pandas as pd
 from ..calendar import HKEXCalendar
 from ..config import Settings
 from ..normalization import OHLC_PRICE_TOLERANCE
-from ..storage.duckdb_store import DuckDBStore
+from ..storage.duckdb_store import DuckDBStore, normalize_policy_version
 
 
 def audit_bars(
@@ -17,8 +17,10 @@ def audit_bars(
     adjustment_type: str | None = None,
     stock_codes: list[str] | None = None,
     report_tag: str | None = None,
+    policy_version: str | None = None,
 ) -> dict:
     adjustment_type = adjustment_type or getattr(settings, "adjustment", "") or "raw"
+    norm_policy = normalize_policy_version(source, policy_version)
     tolerance = OHLC_PRICE_TOLERANCE
     invalid_condition = (
         "open IS NULL OR high IS NULL OR low IS NULL OR close IS NULL "
@@ -33,8 +35,8 @@ def audit_bars(
         f"AND open >= low - {tolerance} AND open <= high + {tolerance} "
         f"AND (close < low - {tolerance} OR close > high + {tolerance})"
     )
-    where_clause = "source = ? AND adjustment_type = ?"
-    params: list[object] = [source, adjustment_type]
+    where_clause = "source = ? AND adjustment_type = ? AND COALESCE(policy_version, '') = ?"
+    params: list[object] = [source, adjustment_type, norm_policy]
     if stock_codes is not None:
         normalized_codes = sorted(set(stock_codes))
         if not normalized_codes:
@@ -232,6 +234,7 @@ def audit_bars(
     row["calendar_is_approximate"] = calendar_is_approximate
     row["universe_mode"] = getattr(settings, "universe_mode", "current_survivors_backfill")
     row["adjustment_type"] = adjustment_type
+    row["policy_version"] = norm_policy
     row["security_scope"] = (
         f"{len(set(stock_codes))} manifest securities ({report_tag or 'selected_codes'})"
         if stock_codes is not None
@@ -253,6 +256,7 @@ def _format_report(summary: dict, per_security: pd.DataFrame) -> str:
         "# Daily bar data quality report", "",
         f"- Universe mode: [{summary['universe_mode']}]",
         f"- Adjustment type: [{summary['adjustment_type']}]",
+        f"- Policy version: [{summary.get('policy_version') or '(non-canonical)'}]",
         f"- Security scope: [{summary.get('security_scope', 'all securities')}]",
         f"- Securities: {_safe_int(summary.get('securities')):,}",
         f"- Rows: {_safe_int(summary.get('rows')):,}",

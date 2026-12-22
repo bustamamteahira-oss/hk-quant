@@ -70,6 +70,15 @@ def _observation_content_hash(row: dict[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def normalize_policy_version(source: str, policy_version: str | None = None) -> str:
+    """Normalize policy_version: canonical defaults to 'policy_v1', raw sources use ''."""
+    norm_source = (source or "").strip().lower()
+    raw_policy = "" if policy_version is None else str(policy_version).strip()
+    if norm_source == "canonical":
+        return raw_policy or "policy_v1"
+    return raw_policy
+
+
 class DuckDBStore:
     """Local analytical store. Provider responses are archived separately."""
 
@@ -383,7 +392,8 @@ class DuckDBStore:
             CREATE TABLE IF NOT EXISTS daily_bars (
                 stock_code VARCHAR, trade_date DATE, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE,
                 volume BIGINT, amount DOUBLE, turnover_rate DOUBLE, adjustment_type VARCHAR,
-                source VARCHAR, pulled_at TIMESTAMP, provider_used VARCHAR
+                source VARCHAR, pulled_at TIMESTAMP, provider_used VARCHAR, currency VARCHAR,
+                policy_version VARCHAR DEFAULT ''
             )
         """)
         self.conn.execute("""
@@ -450,6 +460,11 @@ class DuckDBStore:
         self._ensure_column("universe_snapshot", "currency", "VARCHAR")
         self._ensure_column("daily_bars", "provider_used", "VARCHAR")
         self._ensure_column("daily_bars", "currency", "VARCHAR")
+        self._ensure_column("daily_bars", "policy_version", "VARCHAR")
+        self.conn.execute(
+            "UPDATE daily_bars SET policy_version = CASE WHEN source = 'canonical' THEN 'policy_v1' ELSE '' END "
+            "WHERE policy_version IS NULL"
+        )
         self._create_ingestion_state_table()
         self._migrate_ingestion_state()
         self.conn.execute("""
@@ -462,7 +477,8 @@ class DuckDBStore:
                 zero_volume_ratio_20 DOUBLE, distance_to_20d_high DOUBLE, distance_to_60d_high DOUBLE,
                 volatility_20 DOUBLE, volatility_60 DOUBLE, range_1d DOUBLE, close_location DOUBLE,
                 consecutive_up_days DOUBLE, median_amount_20 DOUBLE, median_amount_60 DOUBLE,
-                feature_version VARCHAR, source VARCHAR, adjustment_type VARCHAR
+                feature_version VARCHAR, source VARCHAR, adjustment_type VARCHAR,
+                policy_version VARCHAR DEFAULT ''
             )
         """)
         self.conn.execute("""
@@ -470,17 +486,30 @@ class DuckDBStore:
                 stock_code VARCHAR, signal_date DATE, horizon INTEGER, entry_date DATE, entry_price DOUBLE,
                 mfe DOUBLE, mae DOUBLE, days_to_20pct INTEGER, days_to_30pct INTEGER, days_to_50pct INTEGER,
                 label_status VARCHAR, price_basis VARCHAR, source VARCHAR, adjustment_type VARCHAR,
-                window_end_date DATE, window_obs_count INTEGER, window_span_sessions INTEGER, window_mode VARCHAR
+                window_end_date DATE, window_obs_count INTEGER, window_span_sessions INTEGER, window_mode VARCHAR,
+                window_coverage_ratio DOUBLE, window_coverage_status VARCHAR, policy_version VARCHAR DEFAULT ''
             )
         """)
         self._ensure_column("daily_features", "source", "VARCHAR")
         self._ensure_column("daily_features", "adjustment_type", "VARCHAR")
+        self._ensure_column("daily_features", "policy_version", "VARCHAR")
+        self.conn.execute(
+            "UPDATE daily_features SET policy_version = CASE WHEN COALESCE(source, 'hk_auto') = 'canonical' THEN 'policy_v1' ELSE '' END "
+            "WHERE policy_version IS NULL"
+        )
         self._ensure_column("forward_labels", "source", "VARCHAR")
         self._ensure_column("forward_labels", "adjustment_type", "VARCHAR")
         self._ensure_column("forward_labels", "window_end_date", "DATE")
         self._ensure_column("forward_labels", "window_obs_count", "INTEGER")
         self._ensure_column("forward_labels", "window_span_sessions", "INTEGER")
         self._ensure_column("forward_labels", "window_mode", "VARCHAR")
+        self._ensure_column("forward_labels", "window_coverage_ratio", "DOUBLE")
+        self._ensure_column("forward_labels", "window_coverage_status", "VARCHAR")
+        self._ensure_column("forward_labels", "policy_version", "VARCHAR")
+        self.conn.execute(
+            "UPDATE forward_labels SET policy_version = CASE WHEN COALESCE(source, 'hk_auto') = 'canonical' THEN 'policy_v1' ELSE '' END "
+            "WHERE policy_version IS NULL"
+        )
         self.conn.execute("""
             CREATE TABLE IF NOT EXISTS trading_calendar (
                 exchange VARCHAR NOT NULL,
@@ -782,6 +811,7 @@ class DuckDBStore:
         currency: str | None = None,
         raw_file_path: str | None = None,
         mirror_provider_table: bool = True,
+        policy_version: str | None = None,
     ) -> int:
         """Atomically upsert only dates actually returned in this batch.
 
@@ -795,11 +825,13 @@ class DuckDBStore:
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         normalized_adjustment = adjustment_type or "raw"
         actual_provider = provider_used or source
+        norm_policy = normalize_policy_version(source, policy_version)
         data = frame.copy()
         data["adjustment_type"] = normalized_adjustment
         data["source"] = source
         data["pulled_at"] = now
         data["provider_used"] = actual_provider
+        data["policy_version"] = norm_policy
         if currency is not None:
             data["currency"] = str(currency).strip().upper() or None
         elif "currency" in data.columns:
@@ -810,7 +842,8 @@ class DuckDBStore:
             data["currency"] = None
         fields = [
             "stock_code", "trade_date", "open", "high", "low", "close", "volume", "amount",
-            "turnover_rate", "adjustment_type", "source", "pulled_at", "provider_used", "currency",
+            "turnover_rate", "adjustment_type", "source", "pulled_at", "provider_used",
+            "currency", "policy_version",
         ]
         data = data[fields]
         data = data.sort_values(["stock_code", "trade_date"]).drop_duplicates(
@@ -827,16 +860,19 @@ class DuckDBStore:
                       AND daily_bars.trade_date = _bars_df.trade_date
                       AND daily_bars.source = _bars_df.source
                       AND daily_bars.adjustment_type = _bars_df.adjustment_type
+                      AND COALESCE(daily_bars.policy_version, '') = _bars_df.policy_version
                 )
             """)
             self.conn.execute("""
                 INSERT INTO daily_bars (
                     stock_code, trade_date, open, high, low, close, volume, amount,
-                    turnover_rate, adjustment_type, source, pulled_at, provider_used, currency
+                    turnover_rate, adjustment_type, source, pulled_at, provider_used,
+                    currency, policy_version
                 )
                 SELECT
                     stock_code, trade_date, open, high, low, close, volume, amount,
-                    turnover_rate, adjustment_type, source, pulled_at, provider_used, currency
+                    turnover_rate, adjustment_type, source, pulled_at, provider_used,
+                    currency, policy_version
                 FROM _bars_df
             """)
             self.conn.execute("COMMIT")
@@ -1198,8 +1234,9 @@ class DuckDBStore:
                     if sync_to_daily_bars:
                         self.conn.execute(
                             f"DELETE FROM daily_bars WHERE source = 'canonical' AND adjustment_type = ? "
+                            f"AND COALESCE(policy_version, '') = ? "
                             f"AND stock_code IN ({placeholders}){date_sql}",
-                            [norm_adj, *scope_codes, *date_params],
+                            [norm_adj, norm_policy, *scope_codes, *date_params],
                         )
 
             if not data.empty:
@@ -1223,7 +1260,9 @@ class DuckDBStore:
                     self.conn.unregister("_canonical_bars_df")
 
                 if sync_to_daily_bars:
-                    keys_df = data[["stock_code", "trade_date", "adjustment_type"]].drop_duplicates().copy()
+                    keys_df = data[
+                        ["stock_code", "trade_date", "adjustment_type", "policy_version"]
+                    ].drop_duplicates().copy()
                     self.conn.register("_canon_keys_df", keys_df)
                     try:
                         self.conn.execute("""
@@ -1234,6 +1273,7 @@ class DuckDBStore:
                                   WHERE daily_bars.stock_code = k.stock_code
                                     AND daily_bars.trade_date = k.trade_date
                                     AND daily_bars.adjustment_type = k.adjustment_type
+                                    AND COALESCE(daily_bars.policy_version, '') = k.policy_version
                               )
                         """)
                     finally:
@@ -1248,7 +1288,7 @@ class DuckDBStore:
                             [
                                 "stock_code", "trade_date", "open", "high", "low", "close",
                                 "volume", "amount", "turnover_rate", "adjustment_type",
-                                "primary_provider", "currency",
+                                "primary_provider", "currency", "policy_version",
                             ]
                         ].copy()
                         bar_rows = bar_rows.rename(columns={"primary_provider": "provider_used"})
@@ -1257,7 +1297,7 @@ class DuckDBStore:
                         daily_cols = [
                             "stock_code", "trade_date", "open", "high", "low", "close",
                             "volume", "amount", "turnover_rate", "adjustment_type",
-                            "source", "pulled_at", "provider_used", "currency",
+                            "source", "pulled_at", "provider_used", "currency", "policy_version",
                         ]
                         daily_col_list = ", ".join(daily_cols)
                         self.conn.register("_canon_daily_df", bar_rows[daily_cols])
@@ -1343,23 +1383,31 @@ class DuckDBStore:
             self.conn.unregister("_append_df")
 
     def replace_derived_table_scope(
-        self, table: str, frame: pd.DataFrame, source: str, adjustment_type: str = "raw"
+        self,
+        table: str,
+        frame: pd.DataFrame,
+        source: str,
+        adjustment_type: str = "raw",
+        policy_version: str | None = None,
     ) -> int:
-        """Transactionally replace only one (source, adjustment_type) slice of a derived table."""
+        """Transactionally replace one (source, adjustment_type, policy_version) derived slice."""
         if table not in {"daily_features", "forward_labels"}:
             raise ValueError(f"table replacement is not allowed: {table}")
         norm_adj = adjustment_type or "raw"
+        norm_policy = normalize_policy_version(source, policy_version)
         self.conn.execute("BEGIN TRANSACTION")
         try:
             self.conn.execute(
                 f"DELETE FROM {table} WHERE COALESCE(source, 'hk_auto') = ? "
-                "AND COALESCE(adjustment_type, 'raw') = ?",
-                [source, norm_adj],
+                "AND COALESCE(adjustment_type, 'raw') = ? "
+                "AND COALESCE(policy_version, '') = ?",
+                [source, norm_adj, norm_policy],
             )
             if not frame.empty:
                 data = frame.copy()
                 data["source"] = source
                 data["adjustment_type"] = norm_adj
+                data["policy_version"] = norm_policy
                 col_list = ", ".join(data.columns)
                 self.conn.register("_scope_df", data)
                 try:
