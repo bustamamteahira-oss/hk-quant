@@ -56,6 +56,10 @@ if [[ "$args" == *"backfill-bars --source {fail_source}"* ]]; then
   echo "simulated throttle for {fail_source}" >&2
   exit 2
 fi
+if [ -n "${{FAIL_REQUIRED_CMD:-}}" ] && [[ "$args" == *"$FAIL_REQUIRED_CMD"* ]]; then
+  echo "simulated required failure: $args" >&2
+  exit 2
+fi
 echo "ok: $args"
 exit 0
 """,
@@ -111,3 +115,25 @@ def test_runner_fails_when_run_checks_enabled_and_ruff_missing(tmp_path):
     )
     assert res.returncode == 1, f"stdout={res.stdout}\nstderr={res.stderr}"
     assert "缺少 ruff" in res.stdout
+
+
+def test_runner_normalizes_required_downstream_exit_2_to_1(tmp_path):
+    fake_repo = _prepare_stub_repo(tmp_path, include_ruff=True, fail_source="none")
+    env = os.environ.copy()
+    env.update({
+        "STAGE": "downstream",
+        "RUN_CHECKS": "0",
+        "USE_CAFFEINATE": "0",
+        "FAIL_REQUIRED_CMD": "reconcile-bars",
+    })
+    res = subprocess.run(
+        ["bash", str(fake_repo / "scripts" / "run_full_local.sh")],
+        cwd=fake_repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res.returncode == 1, f"stdout={res.stdout}\nstderr={res.stderr}"
+    assert "运行结束" in res.stdout
+    assert "最终退出码: 1" in res.stdout

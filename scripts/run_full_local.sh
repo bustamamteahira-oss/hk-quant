@@ -100,8 +100,9 @@ run_required() {
   local rc=0
   run_capture "$@" || rc=$?
   if [ "${rc}" -ne 0 ]; then
-    log_msg "[ERROR] ${desc} 失败（退出码 ${rc}）。完整日志见: ${LOG_FILE}"
-    return "${rc}"
+    UNEXPECTED_FAILURE=1
+    log_msg "[ERROR] ${desc} 失败（原始退出码 ${rc}，归类为硬失败退出码 1）。完整日志见: ${LOG_FILE}"
+    return 1
   fi
   return 0
 }
@@ -336,15 +337,22 @@ if [ "${DISK_LOW}" = "1" ]; then
   log_warn "可用磁盘空间 ${FREE_GB} GB 低于建议值 ${MIN_FREE_GB} GB（全量运行含 raw HTML/JSON 建议预留 >= 10 GB）。"
 fi
 
-# 计算香港时区日期（避免 GNU/BSD date 差异）
+# 计算香港时区默认结束日期：若早于 16:30 HKT（尚未收盘清算），回退至上一个已完成交易日
 if [ -z "${END:-}" ]; then
   END="$("${PYTHON_BIN}" -c '
 from datetime import datetime, timezone, timedelta
 try:
     from zoneinfo import ZoneInfo
-    print(datetime.now(ZoneInfo("Asia/Hong_Kong")).date().isoformat())
+    now_hk = datetime.now(ZoneInfo("Asia/Hong_Kong"))
 except Exception:
-    print(datetime.now(timezone(timedelta(hours=8))).date().isoformat())
+    now_hk = datetime.now(timezone(timedelta(hours=8)))
+cutoff_d = now_hk.date() - timedelta(days=1) if (now_hk.hour, now_hk.minute) < (16, 30) else now_hk.date()
+try:
+    from hkrocket.calendar import HKEXCalendar
+    sessions = HKEXCalendar().sessions_in_range(cutoff_d - timedelta(days=14), cutoff_d)
+    print(sessions[-1].isoformat() if sessions else cutoff_d.isoformat())
+except Exception:
+    print(cutoff_d.isoformat())
 ')"
 fi
 
@@ -670,23 +678,23 @@ run_downstream() {
     fi
   fi
   rec_args+=(--start "${START}" --end "${END}" --policy-version "${POLICY_VERSION}" --build-canonical)
-  run_required "跨源对账并构建 canonical (${POLICY_VERSION})" hk "${rec_args[@]}"
+  run_required "跨源对账并构建 canonical (${POLICY_VERSION})" hk "${rec_args[@]}" || return 1
 
   run_required "构建量价特征 (daily_features)" \
-    hk build-features --source canonical --policy-version "${POLICY_VERSION}"
+    hk build-features --source canonical --policy-version "${POLICY_VERSION}" || return 1
 
   run_required "构建固定 XHKG 窗口标签 (forward_labels)" \
-    hk build-labels --source canonical --policy-version "${POLICY_VERSION}" --horizons "${HORIZONS}"
+    hk build-labels --source canonical --policy-version "${POLICY_VERSION}" --horizons "${HORIZONS}" || return 1
 
-  run_required "数据质量审计 (audit-bars)" hk "${aud_args[@]}"
+  run_required "数据质量审计 (audit-bars)" hk "${aud_args[@]}" || return 1
 
   run_required "事件研究 (event-study horizon=20)" \
-    hk event-study --source canonical --policy-version "${POLICY_VERSION}" --horizon 20
+    hk event-study --source canonical --policy-version "${POLICY_VERSION}" --horizon 20 || return 1
 
   run_required "导出最新候选池 (scan)" \
-    hk scan --source canonical --policy-version "${POLICY_VERSION}"
+    hk scan --source canonical --policy-version "${POLICY_VERSION}" || return 1
 
-  run_required "查看数据库状态 (status)" hk status
+  run_required "查看数据库状态 (status)" hk status || return 1
 }
 
 # ------------------------------ 主流程分发 ------------------------------
@@ -720,8 +728,11 @@ case "${STAGE}" in
     ;;
 
   downstream)
-    run_downstream "${CODES_FILE}"
-    verify_architecture "${POLICY_VERSION}" || FINAL_RC=$?
+    if run_downstream "${CODES_FILE}"; then
+      verify_architecture "${POLICY_VERSION}" || FINAL_RC=1
+    else
+      FINAL_RC=1
+    fi
     ;;
 
   smoke|batch200|full)
@@ -795,8 +806,11 @@ case "${STAGE}" in
       log_msg "跳过 sync-factors (SKIP_FACTORS=1)"
     fi
 
-    run_downstream "${MANIFEST}"
-    verify_architecture "${POLICY_VERSION}" || FINAL_RC=$?
+    if run_downstream "${MANIFEST}"; then
+      verify_architecture "${POLICY_VERSION}" || FINAL_RC=1
+    else
+      FINAL_RC=1
+    fi
     ;;
 esac
 

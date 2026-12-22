@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import math
 import time
+from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
 
@@ -25,6 +26,11 @@ from ..providers.sina_factors import SinaHKFactorProvider
 from ..storage.duckdb_store import DuckDBStore
 
 LOG = logging.getLogger(__name__)
+
+
+@contextmanager
+def _null_code_filter():
+    yield None, []
 
 # Priority order for canonical daily bar selection (policy_v1).
 # Board-lot active days prefer official HKEX quotations (when open/high/low are
@@ -318,30 +324,30 @@ def reconcile_bars(
 
     calendar = HKEXCalendar()
     with DuckDBStore(settings.db_path, settings.raw_dir) as store:
-        filters = ["adjustment_type = ?"]
-        params: list[object] = [norm_adj]
-        if requested_codes is not None:
-            placeholders = ", ".join("?" for _ in requested_codes)
-            filters.append(f"stock_code IN ({placeholders})")
-            params.extend(requested_codes)
-        if start_date is not None:
-            filters.append("trade_date >= ?")
-            params.append(start_date)
-        if end_date is not None:
-            filters.append("trade_date <= ?")
-            params.append(end_date)
-        where_sql = " AND ".join(filters)
+        with store.codes_filter_sql(requested_codes, table_name="_rec_req_codes") if requested_codes is not None else _null_code_filter() as (req_code_sql, req_code_params):
+            filters = ["adjustment_type = ?"]
+            params: list[object] = [norm_adj]
+            if req_code_sql is not None:
+                filters.append(req_code_sql)
+                params.extend(req_code_params)
+            if start_date is not None:
+                filters.append("trade_date >= ?")
+                params.append(start_date)
+            if end_date is not None:
+                filters.append("trade_date <= ?")
+                params.append(end_date)
+            where_sql = " AND ".join(filters)
 
-        pbars = store.query_df(
-            f"""
-            SELECT observation_id, version_num, provider_name, stock_code, trade_date, currency,
-                   open, high, low, close, volume, amount, turnover_rate, suspended
-            FROM provider_daily_bars_latest
-            WHERE {where_sql}
-            ORDER BY stock_code, trade_date, provider_name
-            """,
-            params,
-        )
+            pbars = store.query_df(
+                f"""
+                SELECT observation_id, version_num, provider_name, stock_code, trade_date, currency,
+                       open, high, low, close, volume, amount, turnover_rate, suspended
+                FROM provider_daily_bars_latest
+                WHERE {where_sql}
+                ORDER BY stock_code, trade_date, provider_name
+                """,
+                params,
+            )
         if pbars.empty:
             if build_canonical and requested_codes is not None:
                 store.save_canonical_bars(
@@ -366,45 +372,62 @@ def reconcile_bars(
         min_d, max_d = pbars["trade_date"].min(), pbars["trade_date"].max()
         store.save_trading_calendar(calendar.build_calendar_frame(min_d, max_d))
 
-        placeholders = ", ".join("?" for _ in codes_present)
-        sm = store.query_df(
-            f"SELECT stock_code, board_lot, currency FROM security_master WHERE stock_code IN ({placeholders})",
-            codes_present,
+        # When reconciling the entire database (requested_codes is None), avoid building
+        # a 17k-parameter IN list against metadata tables; load them directly.
+        meta_ctx = (
+            store.codes_filter_sql(codes_present, table_name="_rec_meta_codes")
+            if requested_codes is not None
+            else _null_code_filter()
         )
-        board_lot_map = {
-            r.stock_code: int(r.board_lot)
-            for r in sm.itertuples(index=False)
-            if r.board_lot is not None and not pd.isna(r.board_lot) and int(r.board_lot) > 0
-        }
-        sec_currency_map = {
-            r.stock_code: (None if r.currency is None or pd.isna(r.currency) else (str(r.currency).strip().upper() or None))
-            for r in sm.itertuples(index=False)
-        }
+        with meta_ctx as (meta_code_sql, meta_code_params):
+            sm_where = f" WHERE {meta_code_sql}" if meta_code_sql is not None else ""
+            sm = store.query_df(
+                f"SELECT stock_code, board_lot, currency FROM security_master{sm_where}",
+                meta_code_params,
+            )
+            board_lot_map = {
+                r.stock_code: int(r.board_lot)
+                for r in sm.itertuples(index=False)
+                if r.board_lot is not None and not pd.isna(r.board_lot) and int(r.board_lot) > 0
+            }
+            sec_currency_map = {
+                r.stock_code: (None if r.currency is None or pd.isna(r.currency) else (str(r.currency).strip().upper() or None))
+                for r in sm.itertuples(index=False)
+            }
 
-        hkex = store.query_df(
-            f"""
-            SELECT trade_date, stock_code, currency, suspended, open, high, low, close,
-                   volume, odd_lot_volume, amount
-            FROM hkex_official_quotes
-            WHERE stock_code IN ({placeholders}) AND trade_date BETWEEN ? AND ?
-            """,
-            [*codes_present, min_d, max_d],
-        )
-        hkex_map: dict[tuple[str, date], dict] = {}
-        if not hkex.empty:
-            hkex["trade_date"] = pd.to_datetime(hkex["trade_date"]).dt.date
-            for rec in hkex.to_dict("records"):
-                hkex_map[(rec["stock_code"], rec["trade_date"])] = rec
+            hkex_where = (
+                f"{meta_code_sql} AND trade_date BETWEEN ? AND ?"
+                if meta_code_sql is not None
+                else "trade_date BETWEEN ? AND ?"
+            )
+            hkex = store.query_df(
+                f"""
+                SELECT trade_date, stock_code, currency, suspended, open, high, low, close,
+                       volume, odd_lot_volume, amount
+                FROM hkex_official_quotes
+                WHERE {hkex_where}
+                """,
+                [*meta_code_params, min_d, max_d],
+            )
+            hkex_map: dict[tuple[str, date], dict] = {}
+            if not hkex.empty:
+                hkex["trade_date"] = pd.to_datetime(hkex["trade_date"]).dt.date
+                for rec in hkex.to_dict("records"):
+                    hkex_map[(rec["stock_code"], rec["trade_date"])] = rec
 
-        ca = store.query_df(
-            f"""
-            SELECT stock_code, ex_date, action_type, split_ratio
-            FROM corporate_action_events
-            WHERE stock_code IN ({placeholders})
-              AND action_type IN ('split', 'consolidation', 'dividend', 'bonus_or_rights', 'hfq_factor')
-            """,
-            codes_present,
-        )
+            ca_where = (
+                f"{meta_code_sql} AND action_type IN ('split', 'consolidation', 'dividend', 'bonus_or_rights', 'hfq_factor')"
+                if meta_code_sql is not None
+                else "action_type IN ('split', 'consolidation', 'dividend', 'bonus_or_rights', 'hfq_factor')"
+            )
+            ca = store.query_df(
+                f"""
+                SELECT stock_code, ex_date, action_type, split_ratio
+                FROM corporate_action_events
+                WHERE {ca_where}
+                """,
+                meta_code_params,
+            )
         action_dates_map: dict[str, set[date]] = {}
         if not ca.empty:
             ca["ex_date"] = pd.to_datetime(ca["ex_date"]).dt.date

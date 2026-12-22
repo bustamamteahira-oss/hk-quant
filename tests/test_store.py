@@ -285,3 +285,95 @@ def test_save_provider_bars_500_501_2000_code_join_equivalence(tmp_path):
         ).iloc[0, 0]
         assert int(unrelated_max_ver) == 1
 
+
+def test_ingestion_state_merges_across_weekend_and_holiday(tmp_path):
+    from datetime import date
+
+    with DuckDBStore(tmp_path / "research.duckdb", tmp_path / "raw") as store:
+        # Friday 2026-12-18 + Monday 2026-12-21 (weekend only, zero missing XHKG sessions) must merge.
+        store.set_ingestion_state(
+            "00001", "tencent_finance", "success", rows=10,
+            requested_start_date=date(2020, 1, 1), requested_end_date=date(2026, 12, 18),
+        )
+        store.set_ingestion_state(
+            "00001", "tencent_finance", "success", rows=1,
+            requested_start_date=date(2026, 12, 21), requested_end_date=date(2026, 12, 21),
+        )
+        row = store.query_df(
+            "SELECT requested_start_date, requested_end_date FROM ingestion_state WHERE stock_code = '00001'"
+        ).iloc[0]
+        assert pd.Timestamp(row["requested_start_date"]).date() == date(2020, 1, 1)
+        assert pd.Timestamp(row["requested_end_date"]).date() == date(2026, 12, 21)
+
+        # Christmas Eve Thu 2026-12-24 + Mon 2026-12-28 (Fri Xmas holiday + weekend) must also merge.
+        store.set_ingestion_state(
+            "00001", "tencent_finance", "success", rows=3,
+            requested_start_date=date(2026, 12, 22), requested_end_date=date(2026, 12, 24),
+        )
+        store.set_ingestion_state(
+            "00001", "tencent_finance", "success", rows=1,
+            requested_start_date=date(2026, 12, 28), requested_end_date=date(2026, 12, 28),
+        )
+        row2 = store.query_df(
+            "SELECT requested_start_date, requested_end_date FROM ingestion_state WHERE stock_code = '00001'"
+        ).iloc[0]
+        assert pd.Timestamp(row2["requested_start_date"]).date() == date(2020, 1, 1)
+        assert pd.Timestamp(row2["requested_end_date"]).date() == date(2026, 12, 28)
+
+
+def test_save_canonical_bars_purge_scope_and_reconcile_over_500_codes(tmp_path):
+    from datetime import date
+
+    from hkrocket.ingestion.reconcile import reconcile_bars
+
+    codes_505 = [f"{i + 1:05d}" for i in range(505)]
+    purge_501 = codes_505[:501]
+    settings = type(
+        "SettingsStub",
+        (),
+        {
+            "db_path": tmp_path / "research.duckdb",
+            "raw_dir": tmp_path / "raw",
+            "reports_dir": tmp_path / "reports",
+            "adjustment": "raw",
+        },
+    )()
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        store.save_universe(
+            pd.DataFrame({
+                "stock_code": codes_505,
+                "name": [f"S{c}" for c in codes_505],
+                "board": ["Main Board"] * len(codes_505),
+                "instrument_type": ["ordinary_candidate"] * len(codes_505),
+                "currency": ["HKD"] * len(codes_505),
+            }),
+            date(2026, 12, 21), "hkex_securities_list", "current_survivors_backfill",
+        )
+        bars = pd.DataFrame([
+            {
+                "stock_code": c, "trade_date": date(2026, 12, 18),
+                "open": 10.0, "high": 10.5, "low": 9.8, "close": 10.2,
+                "volume": 1000, "amount": 10200.0, "turnover_rate": 0.1,
+            }
+            for c in codes_505
+        ])
+        store.save_bars(bars, "tencent_finance", "raw", provider_used="tencent_finance", currency="HKD")
+
+    # Reconcile all 505 (>500) using both requested_codes=None and explicit >500 list.
+    s_all = reconcile_bars(settings, build_canonical=True, report_tag="all505")
+    assert s_all["canonical_rows"] == 505
+    s_sub = reconcile_bars(settings, stock_codes=purge_501, build_canonical=True, report_tag="sub501")
+    assert s_sub["canonical_rows"] == 501
+
+    # Purge 501 codes via empty save_canonical_bars; remaining 4 codes must stay intact.
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        store.save_canonical_bars(
+            pd.DataFrame(), sync_to_daily_bars=True, policy_version="policy_v1",
+            purge_scope=(purge_501, None, None, "raw"),
+        )
+        rem_canon = int(store.query_df("SELECT COUNT(*) FROM canonical_daily_bars").iloc[0, 0])
+        rem_daily = int(store.query_df("SELECT COUNT(*) FROM daily_bars WHERE source = 'canonical'").iloc[0, 0])
+    assert rem_canon == 4
+    assert rem_daily == 4
+
+

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -30,9 +30,28 @@ class Settings:
     min_window_coverage: float = 1.0
 
 
-def hong_kong_today():
+def hong_kong_now() -> datetime:
+    """Return the current datetime in the Hong Kong market timezone."""
+    return datetime.now(ZoneInfo("Asia/Hong_Kong"))
+
+
+def hong_kong_today() -> date:
     """Return the current calendar date in the Hong Kong market timezone."""
-    return datetime.now(ZoneInfo("Asia/Hong_Kong")).date()
+    return hong_kong_now().date()
+
+
+def completed_hk_date(
+    now_hk: datetime | None = None,
+    cutoff_hour: int = 16,
+    cutoff_minute: int = 30,
+) -> date:
+    """Return the latest calendar date whose HKEX session close is complete (after cutoff HKT)."""
+    ts = now_hk if now_hk is not None else hong_kong_now()
+    if ts.tzinfo is not None:
+        ts = ts.astimezone(ZoneInfo("Asia/Hong_Kong"))
+    if (ts.hour, ts.minute) < (cutoff_hour, cutoff_minute):
+        return ts.date() - timedelta(days=1)
+    return ts.date()
 
 
 def load_settings(path: str | Path | None = None) -> Settings:

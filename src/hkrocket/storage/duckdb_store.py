@@ -3,7 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from datetime import datetime, timezone
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -144,6 +145,31 @@ class DuckDBStore:
         }
         if column not in columns:
             self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {sql_type}")
+
+    @contextmanager
+    def codes_filter_sql(
+        self,
+        codes: list[str],
+        column: str = "stock_code",
+        table_name: str = "_hkrocket_req_codes",
+        *,
+        threshold: int = 500,
+    ):
+        """Yield (sql_predicate, params), avoiding large parameterized SQL IN lists."""
+        unique_codes = sorted({str(c) for c in codes})
+        if not unique_codes:
+            yield "1 = 0", []
+            return
+        if len(unique_codes) <= threshold:
+            placeholders = ", ".join("?" for _ in unique_codes)
+            yield f"{column} IN ({placeholders})", unique_codes
+            return
+        df = pd.DataFrame({"stock_code": unique_codes})
+        self.conn.register(table_name, df)
+        try:
+            yield f"{column} IN (SELECT stock_code FROM {table_name})", []
+        finally:
+            self.conn.unregister(table_name)
 
     def _create_provider_daily_bars_table(self) -> None:
         self.conn.execute("""
@@ -988,36 +1014,20 @@ class DuckDBStore:
         codes = sorted(data["stock_code"].astype(str).unique().tolist())
         min_d = data["trade_date"].min()
         max_d = data["trade_date"].max()
-        if len(codes) <= 500:
-            placeholders = ", ".join("?" for _ in codes)
+        with self.codes_filter_sql(
+            codes, column="p.stock_code", table_name="_provider_bars_req_codes"
+        ) as (code_sql, code_params):
             existing_rows = self.conn.execute(
                 f"""
-                SELECT stock_code, trade_date, version_num, content_hash, raw_file_sha256
-                FROM provider_daily_bars_latest
-                WHERE provider_name = ?
-                  AND adjustment_type = ?
-                  AND stock_code IN ({placeholders})
-                  AND trade_date BETWEEN ? AND ?
+                SELECT p.stock_code, p.trade_date, p.version_num, p.content_hash, p.raw_file_sha256
+                FROM provider_daily_bars_latest p
+                WHERE p.provider_name = ?
+                  AND p.adjustment_type = ?
+                  AND {code_sql}
+                  AND p.trade_date BETWEEN ? AND ?
                 """,
-                [provider_name, norm_adj, *codes, min_d, max_d],
+                [provider_name, norm_adj, *code_params, min_d, max_d],
             ).fetchall()
-        else:
-            req_codes_df = pd.DataFrame({"stock_code": codes})
-            self.conn.register("_provider_bars_req_codes", req_codes_df)
-            try:
-                existing_rows = self.conn.execute(
-                    """
-                    SELECT p.stock_code, p.trade_date, p.version_num, p.content_hash, p.raw_file_sha256
-                    FROM provider_daily_bars_latest p
-                    INNER JOIN _provider_bars_req_codes c ON p.stock_code = c.stock_code
-                    WHERE p.provider_name = ?
-                      AND p.adjustment_type = ?
-                      AND p.trade_date BETWEEN ? AND ?
-                    """,
-                    [provider_name, norm_adj, min_d, max_d],
-                ).fetchall()
-            finally:
-                self.conn.unregister("_provider_bars_req_codes")
         latest_map: dict[tuple[str, Any], tuple[int, str, str | None]] = {
             (str(r[0]), r[1]): (int(r[2]), str(r[3]), None if r[4] is None else str(r[4]))
             for r in existing_rows
@@ -1236,7 +1246,6 @@ class DuckDBStore:
                 scope_codes, scope_start, scope_end, scope_adj = purge_scope
                 norm_adj = (scope_adj or "raw").strip().lower()
                 if scope_codes:
-                    placeholders = ", ".join("?" for _ in scope_codes)
                     date_clauses: list[str] = []
                     date_params: list[Any] = []
                     if scope_start is not None:
@@ -1246,18 +1255,21 @@ class DuckDBStore:
                         date_clauses.append("trade_date <= ?")
                         date_params.append(scope_end)
                     date_sql = (" AND " + " AND ".join(date_clauses)) if date_clauses else ""
-                    self.conn.execute(
-                        f"DELETE FROM canonical_daily_bars WHERE adjustment_type = ? "
-                        f"AND policy_version = ? AND stock_code IN ({placeholders}){date_sql}",
-                        [norm_adj, norm_policy, *scope_codes, *date_params],
-                    )
-                    if sync_to_daily_bars:
+                    with self.codes_filter_sql(
+                        scope_codes, table_name="_purge_codes"
+                    ) as (code_sql, code_params):
                         self.conn.execute(
-                            f"DELETE FROM daily_bars WHERE source = 'canonical' AND adjustment_type = ? "
-                            f"AND COALESCE(policy_version, '') = ? "
-                            f"AND stock_code IN ({placeholders}){date_sql}",
-                            [norm_adj, norm_policy, *scope_codes, *date_params],
+                            f"DELETE FROM canonical_daily_bars WHERE adjustment_type = ? "
+                            f"AND policy_version = ? AND {code_sql}{date_sql}",
+                            [norm_adj, norm_policy, *code_params, *date_params],
                         )
+                        if sync_to_daily_bars:
+                            self.conn.execute(
+                                f"DELETE FROM daily_bars WHERE source = 'canonical' AND adjustment_type = ? "
+                                f"AND COALESCE(policy_version, '') = ? "
+                                f"AND {code_sql}{date_sql}",
+                                [norm_adj, norm_policy, *code_params, *date_params],
+                            )
 
             if not data.empty:
                 col_list = ", ".join(columns)
@@ -1358,6 +1370,60 @@ class DuckDBStore:
         """Update status without erasing successful coverage metadata on a later failure."""
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         adjustment_type = adjustment_type or "raw"
+        new_req_start = (
+            None
+            if requested_start_date is None or pd.isna(requested_start_date)
+            else (requested_start_date if isinstance(requested_start_date, date) and not isinstance(requested_start_date, pd.Timestamp) else pd.Timestamp(requested_start_date).date())
+        )
+        new_req_end = (
+            None
+            if requested_end_date is None or pd.isna(requested_end_date)
+            else (requested_end_date if isinstance(requested_end_date, date) and not isinstance(requested_end_date, pd.Timestamp) else pd.Timestamp(requested_end_date).date())
+        )
+
+        merged_req_start: date | None = None
+        merged_req_end: date | None = None
+        existing = self.conn.execute(
+            "SELECT requested_start_date, requested_end_date FROM ingestion_state "
+            "WHERE stock_code = ? AND source = ? AND adjustment_type = ?",
+            [stock_code, source, adjustment_type],
+        ).fetchall()
+        old_start: date | None = None
+        old_end: date | None = None
+        if existing:
+            raw_s, raw_e = existing[0]
+            if raw_s is not None and not pd.isna(raw_s):
+                old_start = raw_s if isinstance(raw_s, date) and not isinstance(raw_s, pd.Timestamp) else pd.Timestamp(raw_s).date()
+            if raw_e is not None and not pd.isna(raw_e):
+                old_end = raw_e if isinstance(raw_e, date) and not isinstance(raw_e, pd.Timestamp) else pd.Timestamp(raw_e).date()
+
+        if new_req_start is None or new_req_end is None:
+            merged_req_start, merged_req_end = old_start, old_end
+        elif old_start is None or old_end is None:
+            merged_req_start, merged_req_end = new_req_start, new_req_end
+        elif new_req_start <= old_end and new_req_end >= old_start:
+            # Overlapping ranges merge directly.
+            merged_req_start = min(old_start, new_req_start)
+            merged_req_end = max(old_end, new_req_end)
+        else:
+            # Non-overlapping ranges merge iff zero XHKG trading sessions lie in the gap
+            # (e.g., Friday -> Monday across a weekend or holiday closure).
+            if new_req_start > old_end:
+                gap_lo, gap_hi = old_end + timedelta(days=1), new_req_start - timedelta(days=1)
+            else:
+                gap_lo, gap_hi = new_req_end + timedelta(days=1), old_start - timedelta(days=1)
+            if gap_lo > gap_hi:
+                merged_req_start = min(old_start, new_req_start)
+                merged_req_end = max(old_end, new_req_end)
+            else:
+                from ..calendar import HKEXCalendar
+
+                if not HKEXCalendar().sessions_in_range(gap_lo, gap_hi):
+                    merged_req_start = min(old_start, new_req_start)
+                    merged_req_end = max(old_end, new_req_end)
+                else:
+                    merged_req_start, merged_req_end = new_req_start, new_req_end
+
         self.conn.execute("""
             INSERT INTO ingestion_state (
                 stock_code, source, adjustment_type, status, rows, first_date,
@@ -1371,29 +1437,11 @@ class DuckDBStore:
                 last_date = COALESCE(EXCLUDED.last_date, ingestion_state.last_date),
                 last_error = EXCLUDED.last_error,
                 updated_at = EXCLUDED.updated_at,
-                requested_start_date = CASE
-                    WHEN EXCLUDED.requested_start_date IS NULL OR EXCLUDED.requested_end_date IS NULL
-                        THEN ingestion_state.requested_start_date
-                    WHEN ingestion_state.requested_start_date IS NULL OR ingestion_state.requested_end_date IS NULL
-                        THEN EXCLUDED.requested_start_date
-                    WHEN EXCLUDED.requested_start_date <= ingestion_state.requested_end_date + 1
-                         AND EXCLUDED.requested_end_date >= ingestion_state.requested_start_date - 1
-                        THEN LEAST(ingestion_state.requested_start_date, EXCLUDED.requested_start_date)
-                    ELSE EXCLUDED.requested_start_date
-                END,
-                requested_end_date = CASE
-                    WHEN EXCLUDED.requested_start_date IS NULL OR EXCLUDED.requested_end_date IS NULL
-                        THEN ingestion_state.requested_end_date
-                    WHEN ingestion_state.requested_start_date IS NULL OR ingestion_state.requested_end_date IS NULL
-                        THEN EXCLUDED.requested_end_date
-                    WHEN EXCLUDED.requested_start_date <= ingestion_state.requested_end_date + 1
-                         AND EXCLUDED.requested_end_date >= ingestion_state.requested_start_date - 1
-                        THEN GREATEST(ingestion_state.requested_end_date, EXCLUDED.requested_end_date)
-                    ELSE EXCLUDED.requested_end_date
-                END
+                requested_start_date = EXCLUDED.requested_start_date,
+                requested_end_date = EXCLUDED.requested_end_date
         """, [
             stock_code, source, adjustment_type, status, rows, first_date, last_date,
-            last_error, now, requested_start_date, requested_end_date,
+            last_error, now, merged_req_start, merged_req_end,
         ])
 
     def get_ingestion_status(
