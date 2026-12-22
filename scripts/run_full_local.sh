@@ -700,119 +700,117 @@ run_downstream() {
 # ------------------------------ 主流程分发 ------------------------------
 FINAL_RC=0
 
-case "${STAGE}" in
-  status)
-    run_required "查看数据库状态 (status)" hk status
-    verify_architecture "${POLICY_VERSION}" || FINAL_RC=$?
-    ;;
+run_stage() {
+  case "${STAGE}" in
+    status)
+      run_required "查看数据库状态 (status)" hk status || return 1
+      verify_architecture "${POLICY_VERSION}" || return 1
+      ;;
 
-  dryrun)
-    run_required "预演 sync-universe" hk sync-universe --source auto --dry-run
-    run_required "预演 sync-hkex-quotations" hk sync-hkex-quotations --start "${HKEX_START}" --end "${END}" --boards main,gem --dry-run
-    run_required "预演 backfill-bars (tencent)" hk backfill-bars --source tencent --start "${START}" --end "${END}" --exclude-unknown --dry-run
-    run_required "预演 backfill-bars (sina)" hk backfill-bars --source sina --start "${START}" --end "${END}" --exclude-unknown --dry-run
-    run_required "预演 backfill-bars (yahoo)" hk backfill-bars --source yahoo --start "${START}" --end "${END}" --exclude-unknown --dry-run
-    run_required "预演 sync-factors" hk sync-factors --dry-run
-    run_required "预演 reconcile-bars" hk reconcile-bars --start "${START}" --end "${END}" --policy-version "${POLICY_VERSION}" --build-canonical --dry-run
-    run_required "预演 build-features" hk build-features --source canonical --policy-version "${POLICY_VERSION}" --dry-run
-    run_required "预演 build-labels" hk build-labels --source canonical --policy-version "${POLICY_VERSION}" --horizons "${HORIZONS}" --dry-run
-    run_required "预演 audit-bars" hk audit-bars --source canonical --policy-version "${POLICY_VERSION}" --dry-run
-    run_required "预演 event-study" hk event-study --source canonical --policy-version "${POLICY_VERSION}" --horizon 20 --dry-run
-    run_required "预演 scan" hk scan --source canonical --policy-version "${POLICY_VERSION}" --dry-run
-    ;;
+    dryrun)
+      run_required "预演 sync-universe" hk sync-universe --source auto --dry-run || return 1
+      run_required "预演 sync-hkex-quotations" hk sync-hkex-quotations --start "${HKEX_START}" --end "${END}" --boards main,gem --dry-run || return 1
+      run_required "预演 backfill-bars (tencent)" hk backfill-bars --source tencent --start "${START}" --end "${END}" --exclude-unknown --dry-run || return 1
+      run_required "预演 backfill-bars (sina)" hk backfill-bars --source sina --start "${START}" --end "${END}" --exclude-unknown --dry-run || return 1
+      run_required "预演 backfill-bars (yahoo)" hk backfill-bars --source yahoo --start "${START}" --end "${END}" --exclude-unknown --dry-run || return 1
+      run_required "预演 sync-factors" hk sync-factors --dry-run || return 1
+      run_required "预演 reconcile-bars" hk reconcile-bars --start "${START}" --end "${END}" --policy-version "${POLICY_VERSION}" --build-canonical --dry-run || return 1
+      run_required "预演 build-features" hk build-features --source canonical --policy-version "${POLICY_VERSION}" --dry-run || return 1
+      run_required "预演 build-labels" hk build-labels --source canonical --policy-version "${POLICY_VERSION}" --horizons "${HORIZONS}" --dry-run || return 1
+      run_required "预演 audit-bars" hk audit-bars --source canonical --policy-version "${POLICY_VERSION}" --dry-run || return 1
+      run_required "预演 event-study" hk event-study --source canonical --policy-version "${POLICY_VERSION}" --horizon 20 --dry-run || return 1
+      run_required "预演 scan" hk scan --source canonical --policy-version "${POLICY_VERSION}" --dry-run || return 1
+      ;;
 
-  hkex_daily)
-    run_required "归档最近 ${HKEX_DAYS} 天 HKEX 官方报价单 (${HKEX_START} ~ ${END})" \
-      hk sync-hkex-quotations --start "${HKEX_START}" --end "${END}" --boards main,gem
-    run_required "查看数据库状态 (status)" hk status
-    ;;
+    hkex_daily)
+      run_required "归档最近 ${HKEX_DAYS} 天 HKEX 官方报价单 (${HKEX_START} ~ ${END})" \
+        hk sync-hkex-quotations --start "${HKEX_START}" --end "${END}" --boards main,gem || return 1
+      run_required "查看数据库状态 (status)" hk status || return 1
+      ;;
 
-  downstream)
-    if run_downstream "${CODES_FILE}"; then
-      verify_architecture "${POLICY_VERSION}" || FINAL_RC=1
-    else
-      FINAL_RC=1
-    fi
-    ;;
+    downstream)
+      run_downstream "${CODES_FILE}" || return 1
+      verify_architecture "${POLICY_VERSION}" || return 1
+      ;;
 
-  smoke|batch200|full)
-    if [ "${SKIP_UNIVERSE}" != "1" ]; then
-      run_required "同步 HKEX 证券主表 (sync-universe)" hk sync-universe --source auto
-    else
-      log_msg "跳过 sync-universe (SKIP_UNIVERSE=1)"
-    fi
-
-    MANIFEST=""
-    SCOPE_ARGS=()
-    FACTOR_SCOPE_ARGS=()
-    if [ "${STAGE}" = "smoke" ]; then
-      MANIFEST="${CODES_FILE:-${REPO_ROOT}/reports/pilot_cross_source.csv}"
-      ensure_pilot_manifest "${MANIFEST}"
-      SCOPE_ARGS+=(--codes-file "${MANIFEST}")
-      FACTOR_SCOPE_ARGS+=(--codes-file "${MANIFEST}")
-      if [ "${ALLOW_UNLISTED}" = "1" ]; then
-        SCOPE_ARGS+=(--allow-unlisted)
-        FACTOR_SCOPE_ARGS+=(--allow-unlisted)
-      fi
-      log_msg "冒烟模式: 仅运行试点 10 股清单 ${MANIFEST}"
-      log_msg "提示: 若本地已跑过 full，建议设置 POLICY_VERSION=policy_smoke 隔离结果。"
-    elif [ "${STAGE}" = "batch200" ]; then
-      MANIFEST="${CODES_FILE:-${REPO_ROOT}/reports/validation_batch_${SAMPLE_SIZE}.csv}"
-      if [ -z "${CODES_FILE}" ]; then
-        run_required "生成分层抽样清单 (${SAMPLE_SIZE} 只, seed=${BATCH_SEED})" \
-          hk prepare-validation-batch --size "${SAMPLE_SIZE}" --seed "${BATCH_SEED}" \
-          --output "${MANIFEST}" --include-existing-bars
-      fi
-      SCOPE_ARGS+=(--codes-file "${MANIFEST}")
-      FACTOR_SCOPE_ARGS+=(--codes-file "${MANIFEST}")
-      if [ "${ALLOW_UNLISTED}" = "1" ]; then
-        SCOPE_ARGS+=(--allow-unlisted)
-        FACTOR_SCOPE_ARGS+=(--allow-unlisted)
-      fi
-    else
-      SCOPE_ARGS+=(--exclude-unknown)
-      log_msg "全量模式: 目标为全部 ordinary_candidate (约 2,815 只，不含 unknown)。预计耗时 4-8 小时，支持 Ctrl-C 中断后断点续跑。"
-    fi
-
-    if [ "${SKIP_HKEX}" != "1" ]; then
-      run_allow_partial "归档 HKEX 官方报价单全市场 (${HKEX_START} ~ ${END})" \
-        hk sync-hkex-quotations --start "${HKEX_START}" --end "${END}" --boards main,gem
-    else
-      log_msg "跳过 sync-hkex-quotations (SKIP_HKEX=1)"
-    fi
-
-    run_allow_partial "回补日线 Tencent (${START} ~ ${END})" \
-      hk backfill-bars --source tencent --start "${START}" --end "${END}" "${SCOPE_ARGS[@]}" --retry-failed
-
-    run_allow_partial "回补日线 Sina (${START} ~ ${END})" \
-      hk backfill-bars --source sina --start "${START}" --end "${END}" "${SCOPE_ARGS[@]}" --retry-failed
-
-    if [ "${SKIP_YAHOO}" != "1" ]; then
-      run_allow_partial "回补日线 Yahoo Finance (${START} ~ ${END})" \
-        hk backfill-bars --source yahoo --start "${START}" --end "${END}" "${SCOPE_ARGS[@]}" --retry-failed
-    else
-      log_msg "跳过 Yahoo Finance (SKIP_YAHOO=1；如需测试请设 SKIP_YAHOO=0)"
-    fi
-
-    if [ "${SKIP_FACTORS}" != "1" ]; then
-      if [ -n "${MANIFEST}" ]; then
-        run_allow_partial "同步 Sina 复权因子/公司行动 (hfq/qfq)" \
-          hk sync-factors "${FACTOR_SCOPE_ARGS[@]}"
+    smoke|batch200|full)
+      if [ "${SKIP_UNIVERSE}" != "1" ]; then
+        run_required "同步 HKEX 证券主表 (sync-universe)" hk sync-universe --source auto || return 1
       else
-        run_allow_partial "同步 Sina 复权因子/公司行动 (hfq/qfq，全池 ordinary_candidate)" \
-          hk sync-factors
+        log_msg "跳过 sync-universe (SKIP_UNIVERSE=1)"
       fi
-    else
-      log_msg "跳过 sync-factors (SKIP_FACTORS=1)"
-    fi
 
-    if run_downstream "${MANIFEST}"; then
-      verify_architecture "${POLICY_VERSION}" || FINAL_RC=1
-    else
-      FINAL_RC=1
-    fi
-    ;;
-esac
+      MANIFEST=""
+      SCOPE_ARGS=()
+      FACTOR_SCOPE_ARGS=()
+      if [ "${STAGE}" = "smoke" ]; then
+        MANIFEST="${CODES_FILE:-${REPO_ROOT}/reports/pilot_cross_source.csv}"
+        ensure_pilot_manifest "${MANIFEST}"
+        SCOPE_ARGS+=(--codes-file "${MANIFEST}")
+        FACTOR_SCOPE_ARGS+=(--codes-file "${MANIFEST}")
+        if [ "${ALLOW_UNLISTED}" = "1" ]; then
+          SCOPE_ARGS+=(--allow-unlisted)
+          FACTOR_SCOPE_ARGS+=(--allow-unlisted)
+        fi
+        log_msg "冒烟模式: 仅运行试点 10 股清单 ${MANIFEST}"
+        log_msg "提示: 若本地已跑过 full，建议设置 POLICY_VERSION=policy_smoke 隔离结果。"
+      elif [ "${STAGE}" = "batch200" ]; then
+        MANIFEST="${CODES_FILE:-${REPO_ROOT}/reports/validation_batch_${SAMPLE_SIZE}.csv}"
+        if [ -z "${CODES_FILE}" ]; then
+          run_required "生成分层抽样清单 (${SAMPLE_SIZE} 只, seed=${BATCH_SEED})" \
+            hk prepare-validation-batch --size "${SAMPLE_SIZE}" --seed "${BATCH_SEED}" \
+            --output "${MANIFEST}" --include-existing-bars || return 1
+        fi
+        SCOPE_ARGS+=(--codes-file "${MANIFEST}")
+        FACTOR_SCOPE_ARGS+=(--codes-file "${MANIFEST}")
+        if [ "${ALLOW_UNLISTED}" = "1" ]; then
+          SCOPE_ARGS+=(--allow-unlisted)
+          FACTOR_SCOPE_ARGS+=(--allow-unlisted)
+        fi
+      else
+        SCOPE_ARGS+=(--exclude-unknown)
+        log_msg "全量模式: 目标为全部 ordinary_candidate (约 2,815 只，不含 unknown)。预计耗时 4-8 小时，支持 Ctrl-C 中断后断点续跑。"
+      fi
+
+      if [ "${SKIP_HKEX}" != "1" ]; then
+        run_allow_partial "归档 HKEX 官方报价单全市场 (${HKEX_START} ~ ${END})" \
+          hk sync-hkex-quotations --start "${HKEX_START}" --end "${END}" --boards main,gem
+      else
+        log_msg "跳过 sync-hkex-quotations (SKIP_HKEX=1)"
+      fi
+
+      run_allow_partial "回补日线 Tencent (${START} ~ ${END})" \
+        hk backfill-bars --source tencent --start "${START}" --end "${END}" "${SCOPE_ARGS[@]}" --retry-failed
+
+      run_allow_partial "回补日线 Sina (${START} ~ ${END})" \
+        hk backfill-bars --source sina --start "${START}" --end "${END}" "${SCOPE_ARGS[@]}" --retry-failed
+
+      if [ "${SKIP_YAHOO}" != "1" ]; then
+        run_allow_partial "回补日线 Yahoo Finance (${START} ~ ${END})" \
+          hk backfill-bars --source yahoo --start "${START}" --end "${END}" "${SCOPE_ARGS[@]}" --retry-failed
+      else
+        log_msg "跳过 Yahoo Finance (SKIP_YAHOO=1；如需测试请设 SKIP_YAHOO=0)"
+      fi
+
+      if [ "${SKIP_FACTORS}" != "1" ]; then
+        if [ -n "${MANIFEST}" ]; then
+          run_allow_partial "同步 Sina 复权因子/公司行动 (hfq/qfq)" \
+            hk sync-factors "${FACTOR_SCOPE_ARGS[@]}"
+        else
+          run_allow_partial "同步 Sina 复权因子/公司行动 (hfq/qfq，全池 ordinary_candidate)" \
+            hk sync-factors
+        fi
+      else
+        log_msg "跳过 sync-factors (SKIP_FACTORS=1)"
+      fi
+
+      run_downstream "${MANIFEST}" || return 1
+      verify_architecture "${POLICY_VERSION}" || return 1
+      ;;
+  esac
+}
+
+run_stage || FINAL_RC=1
 
 # ------------------------------ 结束汇总 ------------------------------
 echo ""

@@ -137,3 +137,48 @@ def test_runner_normalizes_required_downstream_exit_2_to_1(tmp_path):
     assert res.returncode == 1, f"stdout={res.stdout}\nstderr={res.stderr}"
     assert "运行结束" in res.stdout
     assert "最终退出码: 1" in res.stdout
+
+
+def test_runner_normalizes_status_failure_exit_2_to_1(tmp_path):
+    fake_repo = _prepare_stub_repo(tmp_path, include_ruff=True, fail_source="none")
+    env = os.environ.copy()
+    env.update({
+        "STAGE": "status",
+        "RUN_CHECKS": "0",
+        "USE_CAFFEINATE": "0",
+        "FAIL_REQUIRED_CMD": "status",
+    })
+    res = subprocess.run(
+        ["bash", str(fake_repo / "scripts" / "run_full_local.sh")],
+        cwd=fake_repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res.returncode == 1, f"stdout={res.stdout}\nstderr={res.stderr}"
+    assert "运行结束" in res.stdout
+    assert "最终退出码: 1" in res.stdout
+
+
+def test_runner_normalizes_sync_universe_failure_exit_2_to_1(tmp_path):
+    fake_repo = _prepare_stub_repo(tmp_path, include_ruff=True, fail_source="none")
+    env = os.environ.copy()
+    env.update({
+        "STAGE": "smoke",
+        "RUN_CHECKS": "0",
+        "USE_CAFFEINATE": "0",
+        "FAIL_REQUIRED_CMD": "sync-universe",
+    })
+    res = subprocess.run(
+        ["bash", str(fake_repo / "scripts" / "run_full_local.sh")],
+        cwd=fake_repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res.returncode == 1, f"stdout={res.stdout}\nstderr={res.stderr}"
+    assert "运行结束" in res.stdout
+    assert "最终退出码: 1" in res.stdout
+
