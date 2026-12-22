@@ -202,8 +202,8 @@ def normalize_webbsite_quotes(frame: pd.DataFrame, issue_id: int) -> pd.DataFram
         else:
             result[target] = None
 
-    result["volume"] = pd.to_numeric(result["volume"], errors="coerce").astype("Int64")
-    result["adj_volume"] = pd.to_numeric(result["adj_volume"], errors="coerce").astype("Int64")
+    result["volume"] = pd.to_numeric(result["volume"], errors="coerce").round().astype("Int64")
+    result["adj_volume"] = pd.to_numeric(result["adj_volume"], errors="coerce").round().astype("Int64")
     result = (
         result.sort_values("trade_date")
         .drop_duplicates(["issue_id", "trade_date"], keep="last")

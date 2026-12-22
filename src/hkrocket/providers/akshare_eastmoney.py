@@ -4,6 +4,8 @@ from datetime import date
 
 import pandas as pd
 
+from ..normalization import normalize_stock_code
+
 
 class AkShareEastmoneyProvider:
     """AKShare wrapper for Eastmoney Hong Kong spot and daily history endpoints."""
@@ -22,7 +24,7 @@ class AkShareEastmoneyProvider:
 
     def get_daily_bars(self, stock_code: str, start_date: date, end_date: date, adjustment: str = "") -> pd.DataFrame:
         return self.ak.stock_hk_hist_em(
-            symbol=stock_code,
+            symbol=normalize_stock_code(stock_code),
             period="daily",
             start_date=start_date.strftime("%Y%m%d"),
             end_date=end_date.strftime("%Y%m%d"),

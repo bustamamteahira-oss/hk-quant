@@ -32,6 +32,7 @@ def run_event_study(
     baseline: dict | None = None,
     session_dates: list | None = None,
     horizon: int = 20,
+    complete_status: str = "complete_raw_unadjusted",
 ) -> pd.DataFrame:
     if features.empty or labels.empty:
         return pd.DataFrame()
@@ -40,7 +41,7 @@ def run_event_study(
     features["trade_date"] = pd.to_datetime(features["trade_date"]).dt.date
     labels["signal_date"] = pd.to_datetime(labels["signal_date"]).dt.date
     eligible_labels = labels[
-        (labels["horizon"] == horizon) & (labels["label_status"] == "complete_raw_unadjusted")
+        (labels["horizon"] == horizon) & (labels["label_status"] == complete_status)
     ]
     data = features.merge(
         eligible_labels,

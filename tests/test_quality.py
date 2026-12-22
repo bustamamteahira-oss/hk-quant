@@ -142,3 +142,23 @@ def test_audit_can_be_scoped_to_validation_manifest(tmp_path: Path):
     assert "1 manifest securities" in report
     details = pd.read_csv(settings.reports_dir / "invalid_ohlc_validation_batch_50.csv")
     assert details.empty
+
+
+def test_audit_run_lengths_break_across_active_trading_days(tmp_path: Path):
+    settings = _settings(tmp_path)
+    bars = pd.DataFrame([
+        {"stock_code": "08218", "trade_date": pd.Timestamp("2026-01-02").date(), "open": 0.1, "high": 0.1, "low": 0.1, "close": 0.1, "volume": 1000, "amount": 100.0, "turnover_rate": 0.01},
+        {"stock_code": "08218", "trade_date": pd.Timestamp("2026-01-05").date(), "open": 0.1, "high": 0.1, "low": 0.1, "close": 0.1, "volume": 0, "amount": 0.0, "turnover_rate": 0.0},
+        {"stock_code": "08218", "trade_date": pd.Timestamp("2026-01-06").date(), "open": 0.1, "high": 0.1, "low": 0.1, "close": 0.1, "volume": 0, "amount": 0.0, "turnover_rate": 0.0},
+        # Active price-changing row breaks the run and must NOT appear in flags CSV
+        {"stock_code": "08218", "trade_date": pd.Timestamp("2026-01-07").date(), "open": 0.1, "high": 0.15, "low": 0.1, "close": 0.14, "volume": 50000, "amount": 6000.0, "turnover_rate": 0.1},
+        {"stock_code": "08218", "trade_date": pd.Timestamp("2026-01-08").date(), "open": 0.14, "high": 0.14, "low": 0.14, "close": 0.14, "volume": 0, "amount": 0.0, "turnover_rate": 0.0},
+    ])
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        store.save_bars(bars, "tencent_finance", "raw", provider_used="tencent_finance")
+
+    summary = audit_bars(settings, source="tencent_finance")
+    assert summary["possible_price_fill_rows"] == 3
+    assert summary["max_possible_fill_run_len"] == 2
+    flags = pd.read_csv(settings.reports_dir / "bar_quality_flags_latest.csv")
+    assert flags["possible_fill_run_len"].max() == 2

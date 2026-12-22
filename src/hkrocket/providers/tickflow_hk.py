@@ -5,6 +5,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+from ..normalization import normalize_stock_code
 from .base import RateLimitError
 
 _HK_TZ = ZoneInfo("Asia/Hong_Kong")
@@ -54,10 +55,7 @@ class TickFlowHKProvider:
     ) -> pd.DataFrame:
         if adjustment:
             raise ValueError("TickFlow adapter currently requests raw daily bars only")
-        code = str(stock_code).strip().replace(".HK", "").replace("hk", "")
-        if not code.isdigit() or not (1 <= len(code) <= 5):
-            raise ValueError(f"Invalid HKEX stock code for TickFlow: {stock_code!r}")
-        symbol = f"{code.zfill(5)}.HK"
+        symbol = f"{normalize_stock_code(stock_code)}.HK"
         start_ms = int(datetime.combine(start_date, time.min, _HK_TZ).timestamp() * 1000)
         end_ms = int(datetime.combine(end_date, time.max, _HK_TZ).timestamp() * 1000)
 

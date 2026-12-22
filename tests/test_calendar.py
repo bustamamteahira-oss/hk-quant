@@ -1,0 +1,70 @@
+from datetime import date
+
+import pandas as pd
+
+from hkrocket.calendar import HKEXCalendar
+from hkrocket.labels.mfe_mae import compute_labels_for_security
+from hkrocket.storage.duckdb_store import DuckDBStore
+
+
+def test_xhkg_calendar_recognizes_weekends_and_holidays():
+    cal = HKEXCalendar()
+    # 2026-12-18 (Fri) is open; 2026-12-19 (Sat), 2026-12-20 (Sun), 2026-12-25 (Xmas) closed.
+    assert cal.is_session(date(2026, 12, 18))
+    assert not cal.is_session(date(2026, 12, 19))
+    assert not cal.is_session(date(2026, 12, 20))
+    assert not cal.is_session(date(2026, 12, 25))
+    assert cal.is_session(date(2026, 12, 21))
+    assert cal.session_distance(date(2026, 12, 18), date(2026, 12, 21)) == 1
+    assert cal.session_distance(date(2026, 12, 21), date(2026, 12, 18)) == -1
+    assert cal.session_distance(date(2026, 12, 18), date(2026, 12, 18)) == 0
+
+
+def test_xhkg_calendar_extends_safely_beyond_library_horizon():
+    cal = HKEXCalendar()
+    far_start = date(2040, 1, 2)
+    far_end = date(2040, 1, 6)
+    sessions = cal.sessions_in_range(far_start, far_end)
+    assert len(sessions) == 5
+    assert cal.session_distance(date(2040, 1, 2), date(2040, 1, 4)) == 2
+
+
+def test_trading_calendar_persists_in_duckdb(tmp_path):
+    cal = HKEXCalendar()
+    frame = cal.build_calendar_frame(date(2026, 12, 14), date(2026, 12, 21))
+    with DuckDBStore(tmp_path / "cal.duckdb", tmp_path / "raw") as store:
+        saved = store.save_trading_calendar(frame)
+        assert saved == len(frame)
+        reloaded = store.query_df(
+            "SELECT trade_date, session_index FROM trading_calendar WHERE exchange = 'XHKG' ORDER BY trade_date"
+        )
+        assert len(reloaded) == saved
+        assert reloaded.iloc[0]["session_index"] == 0
+
+
+def test_labels_support_xhkg_session_gap_and_adjustment_status():
+    cal = HKEXCalendar()
+    bars = pd.DataFrame({
+        "stock_code": ["00700"] * 4,
+        "trade_date": [
+            date(2026, 12, 17),
+            date(2026, 12, 18),
+            date(2026, 12, 21),
+            date(2026, 12, 22),
+        ],
+        "open": [100.0, 100.0, 105.0, 110.0],
+        "high": [102.0, 110.0, 125.0, 130.0],
+        "low": [99.0, 98.0, 104.0, 108.0],
+        "close": [101.0, 106.0, 120.0, 125.0],
+        "volume": [1000, 1000, 1000, 1000],
+    })
+    labels = compute_labels_for_security(
+        bars,
+        horizons=(2,),
+        adjustment_type="qfq",
+        calendar=cal,
+        max_entry_session_gap=1,
+    )
+    assert labels.iloc[0]["label_status"] == "complete_qfq"
+    assert labels.iloc[0]["price_basis"] == "qfq"
+    assert abs(labels.iloc[0]["mfe"] - 0.25) < 1e-9

@@ -6,7 +6,7 @@ import pandas as pd
 
 from .akshare_eastmoney import AkShareEastmoneyProvider
 from .akshare_sina import AkShareSinaProvider
-from .base import ProviderChainError, RateLimitError
+from .base import ProviderChainError, RateLimitError, is_rate_limited_error
 from .provider_369 import Provider369
 from .stooq_archive import StooqArchiveProvider
 from .tencent_hk import TencentHKProvider
@@ -25,22 +25,7 @@ _SOURCE_FACTORIES = {
 }
 
 
-def _is_rate_limited(exc: Exception) -> bool:
-    message = f"{type(exc).__name__}: {exc}".lower()
-    return any(
-        marker in message
-        for marker in (
-            "429",
-            "403 forbidden",
-            "rate limit",
-            "too many requests",
-            "频率限制",
-            "访问频率",
-            "请求过多",
-            "被限流",
-            "被封",
-        )
-    )
+_is_rate_limited = is_rate_limited_error
 
 
 class AutoFallbackProvider:
@@ -78,7 +63,10 @@ class AutoFallbackProvider:
             summary = " | ".join(f"{key}: {value}" for key, value in self._disabled.items())
             if any("rate-limited" in reason for reason in self._disabled.values()):
                 raise RateLimitError(f"All auto data providers are disabled for this run: {summary}")
-            raise ProviderChainError(f"All auto data providers are disabled for this run: {summary}")
+            raise ProviderChainError(
+                f"All auto data providers are disabled for this run: {summary}",
+                all_disabled=True,
+            )
         failures: list[str] = []
         first_usable_without_amount = None
         saw_rate_limit = False

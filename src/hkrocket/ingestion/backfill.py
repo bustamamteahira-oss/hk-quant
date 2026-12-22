@@ -32,6 +32,7 @@ def backfill_bars(
     end_date: date | None = None, limit: int | None = None, include_unknown: bool = True,
     force: bool = False, retry_failed: bool = False,
     codes_file: str | Path | None = None,
+    allow_unlisted: bool = False,
 ) -> dict[str, int]:
     source = normalize_source_name(source)
     end_date = end_date or hong_kong_today()
@@ -39,7 +40,9 @@ def backfill_bars(
         raise ValueError("--limit cannot be combined with --codes-file")
     with DuckDBStore(settings.db_path, settings.raw_dir) as store:
         if codes_file is not None:
-            codes = validate_candidate_codes(store, read_codes_file(codes_file))
+            codes = validate_candidate_codes(
+                store, read_codes_file(codes_file), allow_unlisted=allow_unlisted
+            )
         else:
             codes = store.get_universe(include_unknown=include_unknown)
     if not codes and codes_file is None:
@@ -75,11 +78,6 @@ def backfill_bars(
                         "rows": rows, "error": "",
                     })
                 except ProviderChainError as exc:
-                    LOG.error(
-                        "Backfill paused because all configured data providers failed on %s: %s",
-                        code,
-                        exc,
-                    )
                     counts["failed"] += 1
                     store.set_ingestion_state(
                         code, provider.name, "failed", last_error=str(exc),
@@ -89,7 +87,18 @@ def backfill_bars(
                         "stock_code": code, "status": "provider_chain_failed",
                         "rows": 0, "error": str(exc),
                     })
-                    break
+                    if getattr(exc, "all_disabled", False):
+                        LOG.error(
+                            "Backfill paused because all configured data providers are disabled on %s: %s",
+                            code,
+                            exc,
+                        )
+                        break
+                    LOG.warning(
+                        "All providers failed for single security %s; continuing batch: %s",
+                        code,
+                        exc,
+                    )
                 except RateLimitError as exc:
                     LOG.error("Backfill paused after provider throttling on %s: %s", code, exc)
                     counts["rate_limited"] += 1
@@ -116,8 +125,11 @@ def backfill_bars(
                     )
                     LOG.info("Backfill %s/%s: %s", index, len(codes), counts)
                     progress.clear()
-                if source != "stooq":
-                    time.sleep(settings.request_interval_seconds)
+                if source != "stooq" and settings.request_interval_seconds > 0:
+                    provider_interval = float(getattr(provider, "request_interval_seconds", 0.0) or 0.0)
+                    extra_sleep = max(0.0, settings.request_interval_seconds - provider_interval)
+                    if extra_sleep > 0:
+                        time.sleep(extra_sleep)
 
             if progress:
                 settings.reports_dir.mkdir(parents=True, exist_ok=True)
@@ -153,17 +165,23 @@ def update_daily(settings: Settings, source: str = "auto", lookback_days: int = 
                     counts["success" if rows else "no_data"] += 1
                     counts["rows"] += rows
                 except ProviderChainError as exc:
-                    LOG.error(
-                        "Daily update paused because all configured data providers failed on %s: %s",
-                        code,
-                        exc,
-                    )
                     counts["failed"] += 1
                     store.set_ingestion_state(
                         code, provider.name, "failed", last_error=str(exc),
                         adjustment_type=adjustment_type,
                     )
-                    break
+                    if getattr(exc, "all_disabled", False):
+                        LOG.error(
+                            "Daily update paused because all configured data providers are disabled on %s: %s",
+                            code,
+                            exc,
+                        )
+                        break
+                    LOG.warning(
+                        "All providers failed for single security %s during daily update; continuing: %s",
+                        code,
+                        exc,
+                    )
                 except RateLimitError as exc:
                     LOG.error("Daily update paused after provider throttling on %s: %s", code, exc)
                     counts["rate_limited"] += 1
@@ -179,8 +197,11 @@ def update_daily(settings: Settings, source: str = "auto", lookback_days: int = 
                         code, provider.name, "failed", last_error=str(exc),
                         adjustment_type=adjustment_type,
                     )
-                if source != "stooq":
-                    time.sleep(settings.request_interval_seconds)
+                if source != "stooq" and settings.request_interval_seconds > 0:
+                    provider_interval = float(getattr(provider, "request_interval_seconds", 0.0) or 0.0)
+                    extra_sleep = max(0.0, settings.request_interval_seconds - provider_interval)
+                    if extra_sleep > 0:
+                        time.sleep(extra_sleep)
                 if index % 100 == 0:
                     LOG.info("Daily update %s/%s: %s", index, len(codes), counts)
     finally:

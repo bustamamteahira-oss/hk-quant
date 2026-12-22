@@ -25,7 +25,10 @@ class StooqArchiveProvider:
             for path in self.archive_dir.rglob("*.hk.txt"):
                 stem = path.name[:-7]
                 if stem.isdigit():
-                    files[normalize_stock_code(stem)] = path
+                    try:
+                        files[normalize_stock_code(stem)] = path
+                    except ValueError:
+                        continue
             self._files = files
         return self._files
 

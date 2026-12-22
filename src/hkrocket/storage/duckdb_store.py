@@ -170,27 +170,159 @@ class DuckDBStore:
                 zero_volume_ratio_20 DOUBLE, distance_to_20d_high DOUBLE, distance_to_60d_high DOUBLE,
                 volatility_20 DOUBLE, volatility_60 DOUBLE, range_1d DOUBLE, close_location DOUBLE,
                 consecutive_up_days DOUBLE, median_amount_20 DOUBLE, median_amount_60 DOUBLE,
-                feature_version VARCHAR
+                feature_version VARCHAR, source VARCHAR, adjustment_type VARCHAR
             )
         """)
         self.conn.execute("""
             CREATE TABLE IF NOT EXISTS forward_labels (
                 stock_code VARCHAR, signal_date DATE, horizon INTEGER, entry_date DATE, entry_price DOUBLE,
                 mfe DOUBLE, mae DOUBLE, days_to_20pct INTEGER, days_to_30pct INTEGER, days_to_50pct INTEGER,
-                label_status VARCHAR, price_basis VARCHAR
+                label_status VARCHAR, price_basis VARCHAR, source VARCHAR, adjustment_type VARCHAR
+            )
+        """)
+        self._ensure_column("daily_features", "source", "VARCHAR")
+        self._ensure_column("daily_features", "adjustment_type", "VARCHAR")
+        self._ensure_column("forward_labels", "source", "VARCHAR")
+        self._ensure_column("forward_labels", "adjustment_type", "VARCHAR")
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS trading_calendar (
+                exchange VARCHAR NOT NULL,
+                trade_date DATE NOT NULL,
+                session_index INTEGER NOT NULL,
+                prev_trade_date DATE,
+                next_trade_date DATE,
+                PRIMARY KEY (exchange, trade_date)
+            )
+        """)
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS provider_daily_bars (
+                provider_name VARCHAR NOT NULL,
+                stock_code VARCHAR NOT NULL,
+                trade_date DATE NOT NULL,
+                adjustment_type VARCHAR NOT NULL DEFAULT 'raw',
+                currency VARCHAR DEFAULT 'HKD',
+                open DOUBLE,
+                high DOUBLE,
+                low DOUBLE,
+                close DOUBLE,
+                adj_close DOUBLE,
+                volume BIGINT,
+                amount DOUBLE,
+                turnover_rate DOUBLE,
+                suspended BOOLEAN,
+                raw_file_path VARCHAR,
+                logical_source VARCHAR,
+                pulled_at TIMESTAMP NOT NULL,
+                PRIMARY KEY (provider_name, stock_code, trade_date, adjustment_type)
+            )
+        """)
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS corporate_action_events (
+                provider_name VARCHAR NOT NULL,
+                stock_code VARCHAR NOT NULL,
+                ex_date DATE NOT NULL,
+                action_type VARCHAR NOT NULL,
+                split_ratio DOUBLE,
+                cash_dividend DOUBLE,
+                raw_factor DOUBLE,
+                description VARCHAR,
+                pulled_at TIMESTAMP NOT NULL,
+                PRIMARY KEY (provider_name, stock_code, ex_date, action_type)
+            )
+        """)
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS hkex_official_quotes (
+                trade_date DATE NOT NULL,
+                board VARCHAR NOT NULL,
+                stock_code VARCHAR NOT NULL,
+                stock_name VARCHAR,
+                currency VARCHAR,
+                suspended BOOLEAN NOT NULL,
+                prev_close DOUBLE,
+                open DOUBLE,
+                high DOUBLE,
+                low DOUBLE,
+                close DOUBLE,
+                bid DOUBLE,
+                ask DOUBLE,
+                volume BIGINT,
+                odd_lot_volume BIGINT,
+                amount DOUBLE,
+                raw_file_path VARCHAR,
+                pulled_at TIMESTAMP NOT NULL,
+                PRIMARY KEY (trade_date, stock_code)
+            )
+        """)
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS cross_source_audit (
+                stock_code VARCHAR NOT NULL,
+                trade_date DATE NOT NULL,
+                is_hkex_session BOOLEAN NOT NULL,
+                providers_present VARCHAR NOT NULL,
+                provider_count INTEGER NOT NULL,
+                official_suspended BOOLEAN,
+                close_min DOUBLE,
+                close_max DOUBLE,
+                close_rel_spread DOUBLE,
+                volume_min BIGINT,
+                volume_max BIGINT,
+                amount_min DOUBLE,
+                amount_max DOUBLE,
+                amount_rel_spread DOUBLE,
+                conflict_type VARCHAR NOT NULL,
+                conflict_detail VARCHAR,
+                audited_at TIMESTAMP NOT NULL,
+                PRIMARY KEY (stock_code, trade_date)
+            )
+        """)
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS canonical_daily_bars (
+                stock_code VARCHAR NOT NULL,
+                trade_date DATE NOT NULL,
+                adjustment_type VARCHAR NOT NULL DEFAULT 'raw',
+                currency VARCHAR NOT NULL DEFAULT 'HKD',
+                open DOUBLE,
+                high DOUBLE,
+                low DOUBLE,
+                close DOUBLE,
+                volume BIGINT,
+                amount DOUBLE,
+                turnover_rate DOUBLE,
+                suspended BOOLEAN,
+                is_zero_trade BOOLEAN NOT NULL,
+                is_odd_lot_only BOOLEAN NOT NULL,
+                nominal_close_outside_hl BOOLEAN NOT NULL,
+                primary_provider VARCHAR NOT NULL,
+                amount_provider VARCHAR,
+                selection_reason VARCHAR NOT NULL,
+                built_at TIMESTAMP NOT NULL,
+                PRIMARY KEY (stock_code, trade_date, adjustment_type)
             )
         """)
 
     def save_raw_frame(self, frame: pd.DataFrame, relative_path: str) -> str:
         path = self.raw_dir / relative_path
         path.parent.mkdir(parents=True, exist_ok=True)
-        frame.to_parquet(path, index=False)
+        out = frame.copy(deep=False)
+        safe_attrs = {
+            k: v
+            for k, v in (frame.attrs or {}).items()
+            if k not in {"raw_payload", "raw_payloads", "corporate_actions"}
+        }
+        out.attrs = json.loads(json.dumps(safe_attrs, default=str)) if safe_attrs else {}
+        out.to_parquet(path, index=False)
         return str(path)
 
     def save_raw_json(self, payload: dict[str, Any], relative_path: str) -> str:
         path = self.raw_dir / relative_path
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+        return str(path)
+
+    def save_raw_text(self, text: str, relative_path: str) -> str:
+        path = self.raw_dir / relative_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
         return str(path)
 
     def save_universe(self, frame: pd.DataFrame, snapshot_date, source: str, universe_mode: str) -> None:
@@ -396,21 +528,28 @@ class DuckDBStore:
         source: str,
         adjustment_type: str = "raw",
         provider_used: str | None = None,
+        *,
+        currency: str | None = None,
+        raw_file_path: str | None = None,
+        mirror_provider_table: bool = True,
     ) -> int:
         """Atomically upsert only dates actually returned in this batch.
 
         Exact-key replacement is safer than deleting a min/max date range: an incomplete
         provider response must not erase valid dates missing from that response.
+        Also mirrors rows into ``provider_daily_bars`` keyed by actual ``provider_name``
+        so different providers never overwrite one another.
         """
         if frame.empty:
             return 0
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         normalized_adjustment = adjustment_type or "raw"
+        actual_provider = provider_used or source
         data = frame.copy()
         data["adjustment_type"] = normalized_adjustment
         data["source"] = source
         data["pulled_at"] = now
-        data["provider_used"] = provider_used or source
+        data["provider_used"] = actual_provider
         fields = [
             "stock_code", "trade_date", "open", "high", "low", "close", "volume", "amount",
             "turnover_rate", "adjustment_type", "source", "pulled_at", "provider_used",
@@ -448,7 +587,227 @@ class DuckDBStore:
             raise
         finally:
             self.conn.unregister("_bars_df")
+        if mirror_provider_table:
+            self.save_provider_bars(
+                frame,
+                provider_name=actual_provider,
+                adjustment_type=normalized_adjustment,
+                currency=currency or "HKD",
+                raw_file_path=raw_file_path,
+                logical_source=source,
+            )
         return len(data)
+
+    def _upsert_frame(
+        self,
+        table: str,
+        frame: pd.DataFrame,
+        columns: list[str],
+        key_columns: list[str],
+        temp_name: str,
+    ) -> int:
+        if frame.empty:
+            return 0
+        data = frame.copy()
+        for column in columns:
+            if column not in data.columns:
+                data[column] = None
+        data = data[columns].drop_duplicates(key_columns, keep="last").reset_index(drop=True)
+        # Convert nullable pandas string/extension dtypes cleanly for DuckDB registration
+        where_clause = " AND ".join(f"{table}.{col} = {temp_name}.{col}" for col in key_columns)
+        col_list = ", ".join(columns)
+        self.conn.register(temp_name, data)
+        self.conn.execute("BEGIN TRANSACTION")
+        try:
+            self.conn.execute(
+                f"DELETE FROM {table} WHERE EXISTS (SELECT 1 FROM {temp_name} WHERE {where_clause})"
+            )
+            self.conn.execute(
+                f"INSERT INTO {table} ({col_list}) SELECT {col_list} FROM {temp_name}"
+            )
+            self.conn.execute("COMMIT")
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise
+        finally:
+            self.conn.unregister(temp_name)
+        return len(data)
+
+    def save_trading_calendar(self, frame: pd.DataFrame) -> int:
+        columns = ["exchange", "trade_date", "session_index", "prev_trade_date", "next_trade_date"]
+        return self._upsert_frame(
+            "trading_calendar", frame, columns, ["exchange", "trade_date"], "_calendar_df"
+        )
+
+    def save_provider_bars(
+        self,
+        frame: pd.DataFrame,
+        provider_name: str,
+        adjustment_type: str = "raw",
+        currency: str = "HKD",
+        raw_file_path: str | None = None,
+        logical_source: str | None = None,
+    ) -> int:
+        """Persist immutable provider-specific daily observations keyed by provider identity."""
+        if frame.empty:
+            return 0
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        data = frame.copy()
+        data["provider_name"] = provider_name
+        data["adjustment_type"] = adjustment_type or "raw"
+        if "currency" not in data.columns or data["currency"].isna().all():
+            data["currency"] = currency or "HKD"
+        else:
+            data["currency"] = data["currency"].fillna(currency or "HKD")
+        if "raw_file_path" not in data.columns:
+            data["raw_file_path"] = raw_file_path
+        elif raw_file_path is not None:
+            data["raw_file_path"] = data["raw_file_path"].fillna(raw_file_path)
+        data["logical_source"] = logical_source or provider_name
+        data["pulled_at"] = now
+        columns = [
+            "provider_name", "stock_code", "trade_date", "adjustment_type", "currency",
+            "open", "high", "low", "close", "adj_close", "volume", "amount",
+            "turnover_rate", "suspended", "raw_file_path", "logical_source", "pulled_at",
+        ]
+        return self._upsert_frame(
+            "provider_daily_bars",
+            data,
+            columns,
+            ["provider_name", "stock_code", "trade_date", "adjustment_type"],
+            "_provider_bars_df",
+        )
+
+    def save_corporate_actions(self, frame: pd.DataFrame) -> int:
+        if frame.empty:
+            return 0
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        data = frame.copy()
+        if "pulled_at" not in data.columns:
+            data["pulled_at"] = now
+        else:
+            data["pulled_at"] = data["pulled_at"].fillna(now)
+        columns = [
+            "provider_name", "stock_code", "ex_date", "action_type",
+            "split_ratio", "cash_dividend", "raw_factor", "description", "pulled_at",
+        ]
+        return self._upsert_frame(
+            "corporate_action_events",
+            data,
+            columns,
+            ["provider_name", "stock_code", "ex_date", "action_type"],
+            "_corp_actions_df",
+        )
+
+    def save_hkex_official_quotes(self, frame: pd.DataFrame) -> int:
+        if frame.empty:
+            return 0
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        data = frame.copy()
+        if "pulled_at" not in data.columns:
+            data["pulled_at"] = now
+        else:
+            data["pulled_at"] = data["pulled_at"].fillna(now)
+        columns = [
+            "trade_date", "board", "stock_code", "stock_name", "currency", "suspended",
+            "prev_close", "open", "high", "low", "close", "bid", "ask",
+            "volume", "odd_lot_volume", "amount", "raw_file_path", "pulled_at",
+        ]
+        return self._upsert_frame(
+            "hkex_official_quotes",
+            data,
+            columns,
+            ["trade_date", "stock_code"],
+            "_hkex_quotes_df",
+        )
+
+    def save_cross_source_audit(self, frame: pd.DataFrame) -> int:
+        if frame.empty:
+            return 0
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        data = frame.copy()
+        if "audited_at" not in data.columns:
+            data["audited_at"] = now
+        else:
+            data["audited_at"] = data["audited_at"].fillna(now)
+        columns = [
+            "stock_code", "trade_date", "is_hkex_session", "providers_present",
+            "provider_count", "official_suspended", "close_min", "close_max",
+            "close_rel_spread", "volume_min", "volume_max", "amount_min", "amount_max",
+            "amount_rel_spread", "conflict_type", "conflict_detail", "audited_at",
+        ]
+        return self._upsert_frame(
+            "cross_source_audit",
+            data,
+            columns,
+            ["stock_code", "trade_date"],
+            "_xsource_audit_df",
+        )
+
+    def save_canonical_bars(
+        self, frame: pd.DataFrame, *, sync_to_daily_bars: bool = True
+    ) -> int:
+        if frame.empty:
+            return 0
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        data = frame.copy()
+        if "built_at" not in data.columns:
+            data["built_at"] = now
+        else:
+            data["built_at"] = data["built_at"].fillna(now)
+        if "adjustment_type" not in data.columns:
+            data["adjustment_type"] = "raw"
+        columns = [
+            "stock_code", "trade_date", "adjustment_type", "currency",
+            "open", "high", "low", "close", "volume", "amount", "turnover_rate",
+            "suspended", "is_zero_trade", "is_odd_lot_only", "nominal_close_outside_hl",
+            "primary_provider", "amount_provider", "selection_reason", "built_at",
+        ]
+        saved = self._upsert_frame(
+            "canonical_daily_bars",
+            data,
+            columns,
+            ["stock_code", "trade_date", "adjustment_type"],
+            "_canonical_bars_df",
+        )
+        if sync_to_daily_bars:
+            not_suspended = ~data["suspended"].fillna(False).astype(bool)
+            has_ohlcv = data[["open", "high", "low", "close", "volume"]].notna().all(axis=1)
+            eligible = data.loc[not_suspended & has_ohlcv].copy()
+            if not eligible.empty:
+                for adj_type, grp in eligible.groupby("adjustment_type", sort=False):
+                    # Delete and replace exact keys in daily_bars under source='canonical'
+                    # without mirroring canonical back into provider_daily_bars.
+                    now_ts = datetime.now(timezone.utc).replace(tzinfo=None)
+                    bar_rows = grp[
+                        ["stock_code", "trade_date", "open", "high", "low", "close",
+                         "volume", "amount", "turnover_rate", "primary_provider"]
+                    ].copy()
+                    bar_rows = bar_rows.rename(columns={"primary_provider": "provider_used"})
+                    bar_rows["adjustment_type"] = str(adj_type or "raw")
+                    bar_rows["source"] = "canonical"
+                    bar_rows["pulled_at"] = now_ts
+                    self._upsert_frame(
+                        "daily_bars",
+                        bar_rows,
+                        [
+                            "stock_code", "trade_date", "open", "high", "low", "close",
+                            "volume", "amount", "turnover_rate", "adjustment_type",
+                            "source", "pulled_at", "provider_used",
+                        ],
+                        ["stock_code", "trade_date", "source", "adjustment_type"],
+                        "_canon_daily_df",
+                    )
+        return saved
+
+    def get_security_currency(self, stock_code: str) -> str | None:
+        rows = self.conn.execute(
+            "SELECT currency FROM security_master WHERE stock_code = ?", [stock_code]
+        ).fetchall()
+        if not rows or rows[0][0] is None:
+            return None
+        value = str(rows[0][0]).strip().upper()
+        return value or None
 
     def latest_bar_date(self, stock_code: str, source: str, adjustment_type: str = "raw"):
         rows = self.conn.execute("""
@@ -502,8 +861,42 @@ class DuckDBStore:
             raise ValueError(f"table append is not allowed: {table}")
         if frame.empty:
             return
-        self.conn.register("_append_df", frame)
+        cols = [c for c in frame.columns]
+        col_list = ", ".join(cols)
+        self.conn.register("_append_df", frame[cols])
         try:
-            self.conn.execute(f"INSERT INTO {table} SELECT * FROM _append_df")
+            self.conn.execute(f"INSERT INTO {table} ({col_list}) SELECT {col_list} FROM _append_df")
         finally:
             self.conn.unregister("_append_df")
+
+    def replace_derived_table_scope(
+        self, table: str, frame: pd.DataFrame, source: str, adjustment_type: str = "raw"
+    ) -> int:
+        """Transactionally replace only one (source, adjustment_type) slice of a derived table."""
+        if table not in {"daily_features", "forward_labels"}:
+            raise ValueError(f"table replacement is not allowed: {table}")
+        norm_adj = adjustment_type or "raw"
+        self.conn.execute("BEGIN TRANSACTION")
+        try:
+            self.conn.execute(
+                f"DELETE FROM {table} WHERE COALESCE(source, 'hk_auto') = ? "
+                "AND COALESCE(adjustment_type, 'raw') = ?",
+                [source, norm_adj],
+            )
+            if not frame.empty:
+                data = frame.copy()
+                data["source"] = source
+                data["adjustment_type"] = norm_adj
+                col_list = ", ".join(data.columns)
+                self.conn.register("_scope_df", data)
+                try:
+                    self.conn.execute(
+                        f"INSERT INTO {table} ({col_list}) SELECT {col_list} FROM _scope_df"
+                    )
+                finally:
+                    self.conn.unregister("_scope_df")
+            self.conn.execute("COMMIT")
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise
+        return len(frame)
