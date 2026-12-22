@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import math
+import time
 from datetime import date
 from pathlib import Path
 
@@ -136,12 +137,16 @@ def sync_hkex_quotations(
 
     owns_provider = provider is None
     client = provider or HKEXDailyQuotationsProvider()
+    total_tasks = len(sessions) * len(boards)
+    done_tasks = 0
     try:
         with DuckDBStore(settings.db_path, settings.raw_dir) as store:
             if sessions:
                 store.save_trading_calendar(calendar.build_calendar_frame(start_date, end_date))
             for session_date in sessions:
                 for board in boards:
+                    done_tasks += 1
+                    t0 = time.monotonic()
                     parsed = client.fetch_and_parse(
                         session_date, board, settings.raw_dir, force=force
                     )
@@ -151,12 +156,24 @@ def sync_hkex_quotations(
                     summary["files_processed"] += 1
                     if code_filter is not None and not parsed.empty:
                         parsed = parsed[parsed["stock_code"].isin(code_filter)].copy()
+                    row_n = len(parsed)
+                    susp_n = int(parsed["suspended"].sum()) if not parsed.empty else 0
                     if not parsed.empty:
                         saved = store.save_hkex_official_quotes(parsed)
                         _mirror_hkex_quotes_to_provider_bars(store, parsed)
                         summary["rows_saved"] += saved
-                        summary["suspended_rows"] += int(parsed["suspended"].sum())
+                        summary["suspended_rows"] += susp_n
                         summary["active_rows"] += int((~parsed["suspended"]).sum())
+                    LOG.info(
+                        "HKEX %d/%d (%s %s): %d rows (suspended=%d) in %.1fs",
+                        done_tasks,
+                        total_tasks,
+                        session_date.isoformat(),
+                        board,
+                        row_n,
+                        susp_n,
+                        time.monotonic() - t0,
+                    )
     finally:
         if owns_provider:
             client.close()

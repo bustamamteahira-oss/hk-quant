@@ -986,18 +986,35 @@ class DuckDBStore:
         codes = sorted(data["stock_code"].astype(str).unique().tolist())
         min_d = data["trade_date"].min()
         max_d = data["trade_date"].max()
-        placeholders = ", ".join("?" for _ in codes)
-        existing_rows = self.conn.execute(
-            f"""
-            SELECT stock_code, trade_date, version_num, content_hash, raw_file_sha256
-            FROM provider_daily_bars_latest
-            WHERE provider_name = ?
-              AND adjustment_type = ?
-              AND stock_code IN ({placeholders})
-              AND trade_date BETWEEN ? AND ?
-            """,
-            [provider_name, norm_adj, *codes, min_d, max_d],
-        ).fetchall()
+        if len(codes) <= 500:
+            placeholders = ", ".join("?" for _ in codes)
+            existing_rows = self.conn.execute(
+                f"""
+                SELECT stock_code, trade_date, version_num, content_hash, raw_file_sha256
+                FROM provider_daily_bars_latest
+                WHERE provider_name = ?
+                  AND adjustment_type = ?
+                  AND stock_code IN ({placeholders})
+                  AND trade_date BETWEEN ? AND ?
+                """,
+                [provider_name, norm_adj, *codes, min_d, max_d],
+            ).fetchall()
+        else:
+            code_set = set(codes)
+            existing_rows = [
+                r
+                for r in self.conn.execute(
+                    """
+                    SELECT stock_code, trade_date, version_num, content_hash, raw_file_sha256
+                    FROM provider_daily_bars_latest
+                    WHERE provider_name = ?
+                      AND adjustment_type = ?
+                      AND trade_date BETWEEN ? AND ?
+                    """,
+                    [provider_name, norm_adj, min_d, max_d],
+                ).fetchall()
+                if str(r[0]) in code_set
+            ]
         latest_map: dict[tuple[str, Any], tuple[int, str, str | None]] = {
             (str(r[0]), r[1]): (int(r[2]), str(r[3]), None if r[4] is None else str(r[4]))
             for r in existing_rows

@@ -173,11 +173,13 @@ case "${STAGE}" in
     ;;
 esac
 
+export PYTHONUNBUFFERED=1
+
 # 按模式设置默认参数（允许通过环境变量覆盖）
 case "${STAGE}" in
   smoke)
     START="${START:-2024-01-01}"
-    HKEX_DAYS="${HKEX_DAYS:-65}"
+    HKEX_DAYS="${HKEX_DAYS:-10}"
     SKIP_YAHOO="${SKIP_YAHOO:-0}"
     RUN_CHECKS="${RUN_CHECKS:-1}"
     ;;
