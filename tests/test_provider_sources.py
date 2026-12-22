@@ -425,3 +425,66 @@ def test_save_raw_frame_sanitizes_date_and_payload_attrs(tmp_path):
     assert loaded.attrs.get("pulled_date") == "2026-12-22"
     assert "corporate_actions" not in loaded.attrs
     assert "raw_payloads" not in loaded.attrs
+
+
+def test_backfill_refetches_legacy_success_missing_from_provider_ledger(tmp_path, monkeypatch):
+    from hkrocket.ingestion.backfill import backfill_bars
+    from hkrocket.storage.duckdb_store import DuckDBStore
+
+    settings = type(
+        "SettingsStub",
+        (),
+        {
+            "db_path": tmp_path / "research.duckdb",
+            "raw_dir": tmp_path / "raw",
+            "reports_dir": tmp_path / "reports",
+            "adjustment": "raw",
+            "request_interval_seconds": 0,
+            "max_retries": 0,
+            "retry_backoff_seconds": 0,
+            "universe_mode": "current_survivors_backfill",
+        },
+    )()
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        store.save_universe(
+            pd.DataFrame({
+                "stock_code": ["00001", "00002"],
+                "name": ["InLedger", "LegacyMissing"],
+                "board": ["Main Board", "Main Board"],
+                "instrument_type": ["ordinary_candidate", "ordinary_candidate"],
+            }),
+            date(2026, 12, 21),
+            "hkex",
+            "current_survivors_backfill",
+        )
+        bar = pd.DataFrame([{
+            "stock_code": "00001", "trade_date": date(2026, 12, 18),
+            "open": 10.0, "high": 10.5, "low": 9.8, "close": 10.2,
+            "volume": 1000, "amount": 10200.0, "turnover_rate": 0.1,
+        }])
+        store.save_bars(bar, "tencent_finance", "raw", provider_used="tencent_finance", currency="HKD")
+        store.set_ingestion_state("00001", "tencent_finance", "success", rows=1, adjustment_type="raw")
+        # Legacy PR #2 DB case: marked success in ingestion_state without provider_daily_bars rows.
+        store.set_ingestion_state("00002", "tencent_finance", "success", rows=10, adjustment_type="raw")
+
+    class FakeProvider:
+        name = "tencent_finance"
+
+        def close(self):
+            pass
+
+    called = []
+
+    def fake_fetch(settings, source, code, *args, **kwargs):
+        called.append(code)
+        return 7
+
+    monkeypatch.setattr("hkrocket.ingestion.backfill.make_provider", lambda source: FakeProvider())
+    monkeypatch.setattr("hkrocket.ingestion.backfill.fetch_and_store_one", fake_fetch)
+
+    counts = backfill_bars(settings, source="tencent", start_date=date(2024, 1, 1), end_date=date(2026, 12, 22))
+    assert called == ["00002"]
+    assert counts["skipped"] == 1
+    assert counts["success"] == 1
+    assert counts["rows"] == 7
+

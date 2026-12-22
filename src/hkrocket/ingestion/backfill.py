@@ -58,11 +58,27 @@ def backfill_bars(
     adjustment_type = settings.adjustment or "raw"
     try:
         with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+            ledger_codes = {
+                str(r[0])
+                for r in store.conn.execute(
+                    "SELECT DISTINCT stock_code FROM provider_daily_bars "
+                    "WHERE adjustment_type = ? AND (provider_name = ? OR logical_source = ?)",
+                    [adjustment_type, provider.name, provider.name],
+                ).fetchall()
+            }
             for index, code in enumerate(codes, start=1):
                 status = store.get_ingestion_status(code, provider.name, adjustment_type)
                 if not force and status == "success":
-                    counts["skipped"] += 1
-                    continue
+                    if code in ledger_codes:
+                        counts["skipped"] += 1
+                        continue
+                    LOG.warning(
+                        "Legacy ingestion_state='success' for %s (%s/%s) is missing from "
+                        "provider_daily_bars; refetching into immutable ledger.",
+                        code,
+                        provider.name,
+                        adjustment_type,
+                    )
                 if not retry_failed and status in {"failed", "rate_limited"}:
                     counts["skipped"] += 1
                     continue
@@ -71,6 +87,8 @@ def backfill_bars(
                         settings, source, code, start_date, end_date, settings.adjustment,
                         provider=provider, store=store,
                     )
+                    if rows > 0:
+                        ledger_codes.add(code)
                     counts["success" if rows else "no_data"] += 1
                     counts["rows"] += rows
                     progress.append({

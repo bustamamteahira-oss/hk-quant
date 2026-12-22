@@ -590,6 +590,22 @@ with DuckDBStore(settings.db_path, settings.raw_dir) as store:
     print("\n[ingestion_state 断点续跑状态]")
     print(ing.to_string(index=False) if not ing.empty else "(空)")
 
+    legacy_gap = store.query_df(
+        "SELECT i.source, i.adjustment_type, COUNT(*) AS missing_in_ledger "
+        "FROM ingestion_state i "
+        "WHERE i.status = 'success' "
+        "  AND NOT EXISTS ("
+        "    SELECT 1 FROM provider_daily_bars p "
+        "    WHERE p.stock_code = i.stock_code "
+        "      AND p.adjustment_type = i.adjustment_type "
+        "      AND (p.provider_name = i.source OR p.logical_source = i.source)"
+        "  ) "
+        "GROUP BY 1, 2 ORDER BY 1, 2"
+    )
+    if not legacy_gap.empty:
+        print("\n[WARN] 以下 ingestion_state=success 标的缺失于 provider_daily_bars（旧库遗留，重跑 backfill 会自动补拉）:")
+        print(legacy_gap.to_string(index=False))
+
 print("\n[10 股试点基准参考 (2024-01-02 ~ 2026-12-21, policy_v1)]")
 print("  cross_source_audit: 7,184 行 | consistent_active=4,686, single_provider_only=2,221,")
 print("                      nominal_close_vs_trade_range=142, amount_scale_mismatch=111, consistent_zero_trade=24")
