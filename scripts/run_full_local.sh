@@ -293,7 +293,29 @@ PYTEST_BIN="${REPO_ROOT}/.venv/bin/pytest"
 PY_VER="$("${PYTHON_BIN}" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")')"
 log_msg "Python: ${PYTHON_BIN} (${PY_VER})"
 
-if [ ! -x "${HKROCKET_BIN}" ] || [ "${FORCE_INSTALL}" = "1" ]; then
+MISSING_DEPS="$("${PYTHON_BIN}" -c '
+import importlib.util
+required = [
+    "akshare",
+    "duckdb",
+    "exchange_calendars",
+    "numpy",
+    "openpyxl",
+    "pandas",
+    "pyarrow",
+    "yaml",
+    "requests",
+    "dotenv",
+    "hkrocket",
+]
+missing = [m for m in required if importlib.util.find_spec(m) is None]
+print(" ".join(missing))
+' || true)"
+
+if [ ! -x "${HKROCKET_BIN}" ] || [ "${FORCE_INSTALL}" = "1" ] || [ -n "${MISSING_DEPS}" ]; then
+  if [ -n "${MISSING_DEPS}" ]; then
+    log_msg "检测到 .venv 缺少依赖: ${MISSING_DEPS}，自动执行 pip install -e .[dev] 补齐..."
+  fi
   run_required "安装/更新项目依赖 pip install -e .[dev]" \
     "${PYTHON_BIN}" -m pip install -e "${REPO_ROOT}[dev]"
 fi
