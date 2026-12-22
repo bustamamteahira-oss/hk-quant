@@ -1,0 +1,676 @@
+from __future__ import annotations
+
+import logging
+import math
+from datetime import date
+from pathlib import Path
+
+import pandas as pd
+
+from ..calendar import HKEXCalendar
+from ..config import Settings
+from ..normalization import (
+    OHLC_PRICE_TOLERANCE,
+    is_hkd_currency,
+    normalize_stock_code,
+)
+from ..providers.hkex_daily_quotations import (
+    HKEXDailyQuotationsProvider,
+    infer_quotation_date_and_board,
+    parse_daily_quotation_html,
+)
+from ..providers.sina_factors import SinaHKFactorProvider
+from ..storage.duckdb_store import DuckDBStore
+
+LOG = logging.getLogger(__name__)
+
+# Priority order for canonical daily bar selection (policy_v1).
+# Board-lot active days prefer official HKEX quotations (when open/high/low are
+# all present from sales records), then exact-HKD Sina, then Tencent, then Yahoo.
+_CANONICAL_PRIMARY_ORDER = (
+    "hkex_daily_quotations",
+    "akshare_sina",
+    "tencent_finance",
+    "yahoo_finance",
+)
+_AMOUNT_PROVIDER_ORDER = (
+    "hkex_daily_quotations",
+    "akshare_sina",
+    "tencent_finance",
+    "tickflow_free",
+)
+
+
+def _mirror_hkex_quotes_to_provider_bars(
+    store: DuckDBStore, frame: pd.DataFrame
+) -> int:
+    """Mirror non-suspended HKEX official quotes into immutable provider_daily_bars.
+
+    Leaves ``open``, ``high``, and ``low`` NULL whenever the exchange reported
+    ``-`` (zero board-lot trades), never fabricating OHLC values.
+    """
+    if frame.empty:
+        return 0
+    mirrored = frame.copy()
+    mirrored["turnover_rate"] = None
+    mirrored["adj_close"] = None
+    return store.save_provider_bars(
+        mirrored[
+            [
+                "stock_code", "trade_date", "currency", "open", "high", "low",
+                "close", "adj_close", "volume", "amount", "turnover_rate",
+                "suspended", "raw_file_path",
+            ]
+        ],
+        provider_name="hkex_daily_quotations",
+        adjustment_type="raw",
+        logical_source="hkex_daily_quotations",
+    )
+
+
+def sync_hkex_quotations(
+    settings: Settings,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    *,
+    boards: tuple[str, ...] = ("main", "gem"),
+    local_dir: str | Path | None = None,
+    stock_codes: list[str] | None = None,
+    force: bool = False,
+    dry_run: bool = False,
+    provider: HKEXDailyQuotationsProvider | None = None,
+) -> dict:
+    """Download or import official HKEX Daily Quotations HTML files."""
+    code_filter = {normalize_stock_code(c) for c in stock_codes} if stock_codes else None
+    calendar = HKEXCalendar()
+    summary = {
+        "files_processed": 0,
+        "files_missing": 0,
+        "rows_saved": 0,
+        "suspended_rows": 0,
+        "active_rows": 0,
+    }
+
+    if local_dir is not None:
+        base = Path(local_dir)
+        files = sorted(base.rglob("*.htm"))
+        if dry_run:
+            summary["files_found"] = len(files)
+            return summary
+        with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+            for path in files:
+                trade_date, board = infer_quotation_date_and_board(path)
+                if board not in boards:
+                    continue
+                if start_date and trade_date < start_date:
+                    continue
+                if end_date and trade_date > end_date:
+                    continue
+                html = path.read_text(encoding="utf-8", errors="replace")
+                parsed = parse_daily_quotation_html(
+                    html, trade_date, board, raw_file_path=str(path)
+                )
+                if code_filter is not None and not parsed.empty:
+                    parsed = parsed[parsed["stock_code"].isin(code_filter)].copy()
+                summary["files_processed"] += 1
+                if not parsed.empty:
+                    saved = store.save_hkex_official_quotes(parsed)
+                    _mirror_hkex_quotes_to_provider_bars(store, parsed)
+                    summary["rows_saved"] += saved
+                    summary["suspended_rows"] += int(parsed["suspended"].sum())
+                    summary["active_rows"] += int((~parsed["suspended"]).sum())
+        return summary
+
+    if start_date is None or end_date is None:
+        raise ValueError("start_date and end_date are required when not using --from-dir")
+    sessions = calendar.sessions_in_range(start_date, end_date)
+    if dry_run:
+        summary["sessions"] = len(sessions)
+        summary["boards"] = list(boards)
+        return summary
+
+    owns_provider = provider is None
+    client = provider or HKEXDailyQuotationsProvider()
+    try:
+        with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+            if sessions:
+                store.save_trading_calendar(calendar.build_calendar_frame(start_date, end_date))
+            for session_date in sessions:
+                for board in boards:
+                    parsed = client.fetch_and_parse(
+                        session_date, board, settings.raw_dir, force=force
+                    )
+                    if parsed is None:
+                        summary["files_missing"] += 1
+                        continue
+                    summary["files_processed"] += 1
+                    if code_filter is not None and not parsed.empty:
+                        parsed = parsed[parsed["stock_code"].isin(code_filter)].copy()
+                    if not parsed.empty:
+                        saved = store.save_hkex_official_quotes(parsed)
+                        _mirror_hkex_quotes_to_provider_bars(store, parsed)
+                        summary["rows_saved"] += saved
+                        summary["suspended_rows"] += int(parsed["suspended"].sum())
+                        summary["active_rows"] += int((~parsed["suspended"]).sum())
+    finally:
+        if owns_provider:
+            client.close()
+    return summary
+
+
+def sync_sina_factors(
+    settings: Settings,
+    stock_codes: list[str],
+    *,
+    dry_run: bool = False,
+    provider: SinaHKFactorProvider | None = None,
+) -> dict:
+    codes = [normalize_stock_code(c) for c in stock_codes]
+    summary = {"securities": len(codes), "events_saved": 0, "failed": 0}
+    if dry_run:
+        return summary
+    owns_provider = provider is None
+    client = provider or SinaHKFactorProvider()
+    try:
+        with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+            for code in codes:
+                try:
+                    events = client.get_factors(code, raw_dir=settings.raw_dir)
+                    if not events.empty:
+                        summary["events_saved"] += store.save_corporate_actions(events)
+                except Exception as exc:
+                    LOG.warning("Failed to fetch Sina factors for %s: %s", code, exc)
+                    summary["failed"] += 1
+    finally:
+        if owns_provider:
+            client.close()
+    return summary
+
+
+def _safe_float(value) -> float | None:
+    if value is None or pd.isna(value):
+        return None
+    f = float(value)
+    return f if math.isfinite(f) else None
+
+
+def _rel_spread(values: list[float]) -> float | None:
+    if len(values) < 2:
+        return 0.0 if values else None
+    lo, hi = min(values), max(values)
+    denom = max(abs(lo), abs(hi), 1e-12)
+    return (hi - lo) / denom
+
+
+def _is_near_action(
+    trade_date: date,
+    action_dates: set[date],
+    calendar: HKEXCalendar,
+    window_days: int = 4,
+) -> bool:
+    for ex_date in action_dates:
+        if abs((trade_date - ex_date).days) <= window_days:
+            if abs(calendar.session_distance(ex_date, trade_date)) <= 2:
+                return True
+    return False
+
+
+def _is_valid_ohlc_row(row: dict, tolerance: float = OHLC_PRICE_TOLERANCE) -> bool:
+    o = _safe_float(row.get("open"))
+    h = _safe_float(row.get("high"))
+    lo = _safe_float(row.get("low"))
+    c = _safe_float(row.get("close"))
+    if any(v is None or v <= 0 for v in (o, h, lo, c)):
+        return False
+    return not (
+        lo > h + tolerance
+        or o < lo - tolerance
+        or o > h + tolerance
+        or c < lo - tolerance
+        or c > h + tolerance
+    )
+
+
+def _is_nominal_outside_hl(row: dict, tolerance: float = OHLC_PRICE_TOLERANCE) -> bool:
+    o = _safe_float(row.get("open"))
+    h = _safe_float(row.get("high"))
+    lo = _safe_float(row.get("low"))
+    c = _safe_float(row.get("close"))
+    if any(v is None or v <= 0 for v in (o, h, lo, c)):
+        return False
+    return (
+        lo <= h + tolerance
+        and lo - tolerance <= o <= h + tolerance
+        and (c < lo - tolerance or c > h + tolerance)
+    )
+
+
+def reconcile_bars(
+    settings: Settings,
+    *,
+    stock_codes: list[str] | None = None,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    adjustment_type: str = "raw",
+    price_rel_tol: float = 0.005,
+    amount_rel_tol: float = 0.02,
+    build_canonical: bool = False,
+    report_tag: str | None = None,
+) -> dict:
+    """Reconcile immutable provider_daily_bars against HKEX official quotes and corporate actions."""
+    norm_adj = (adjustment_type or "raw").strip().lower()
+    calendar = HKEXCalendar()
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        filters = ["adjustment_type = ?"]
+        params: list[object] = [norm_adj]
+        if stock_codes is not None:
+            norm_codes = sorted({normalize_stock_code(c) for c in stock_codes})
+            if not norm_codes:
+                raise ValueError("stock_codes must not be empty when provided")
+            placeholders = ", ".join("?" for _ in norm_codes)
+            filters.append(f"stock_code IN ({placeholders})")
+            params.extend(norm_codes)
+        if start_date is not None:
+            filters.append("trade_date >= ?")
+            params.append(start_date)
+        if end_date is not None:
+            filters.append("trade_date <= ?")
+            params.append(end_date)
+        where_sql = " AND ".join(filters)
+
+        pbars = store.query_df(
+            f"""
+            SELECT provider_name, stock_code, trade_date, currency,
+                   open, high, low, close, volume, amount, turnover_rate, suspended
+            FROM provider_daily_bars
+            WHERE {where_sql}
+            ORDER BY stock_code, trade_date, provider_name
+            """,
+            params,
+        )
+        if pbars.empty:
+            return {
+                "rows_audited": 0,
+                "securities": 0,
+                "conflict_counts": {},
+                "canonical_rows": 0,
+            }
+
+        pbars["trade_date"] = pd.to_datetime(pbars["trade_date"]).dt.date
+        codes_present = sorted(pbars["stock_code"].unique().tolist())
+        min_d, max_d = pbars["trade_date"].min(), pbars["trade_date"].max()
+        store.save_trading_calendar(calendar.build_calendar_frame(min_d, max_d))
+
+        placeholders = ", ".join("?" for _ in codes_present)
+        sm = store.query_df(
+            f"SELECT stock_code, board_lot, currency FROM security_master WHERE stock_code IN ({placeholders})",
+            codes_present,
+        )
+        board_lot_map = {
+            r.stock_code: int(r.board_lot)
+            for r in sm.itertuples(index=False)
+            if r.board_lot is not None and not pd.isna(r.board_lot) and int(r.board_lot) > 0
+        }
+        sec_currency_map = {
+            r.stock_code: (None if r.currency is None or pd.isna(r.currency) else str(r.currency).strip().upper())
+            for r in sm.itertuples(index=False)
+        }
+
+        hkex = store.query_df(
+            f"""
+            SELECT trade_date, stock_code, currency, suspended, open, high, low, close,
+                   volume, odd_lot_volume, amount
+            FROM hkex_official_quotes
+            WHERE stock_code IN ({placeholders}) AND trade_date BETWEEN ? AND ?
+            """,
+            [*codes_present, min_d, max_d],
+        )
+        hkex_map: dict[tuple[str, date], dict] = {}
+        if not hkex.empty:
+            hkex["trade_date"] = pd.to_datetime(hkex["trade_date"]).dt.date
+            for rec in hkex.to_dict("records"):
+                hkex_map[(rec["stock_code"], rec["trade_date"])] = rec
+
+        ca = store.query_df(
+            f"""
+            SELECT stock_code, ex_date, action_type, split_ratio
+            FROM corporate_action_events
+            WHERE stock_code IN ({placeholders})
+              AND action_type IN ('split', 'consolidation', 'dividend', 'bonus_or_rights', 'hfq_factor')
+            """,
+            codes_present,
+        )
+        action_dates_map: dict[str, set[date]] = {}
+        if not ca.empty:
+            ca["ex_date"] = pd.to_datetime(ca["ex_date"]).dt.date
+            for rec in ca.itertuples(index=False):
+                # Ignore factor anchor rows with no ratio change.
+                if rec.action_type == "hfq_factor" and rec.split_ratio is not None:
+                    if abs(float(rec.split_ratio) - 1.0) < 1e-6:
+                        continue
+                action_dates_map.setdefault(rec.stock_code, set()).add(rec.ex_date)
+
+        audit_records: list[dict] = []
+        canonical_records: list[dict] = []
+        skipped_non_hkd = 0
+
+        for (code, tdate), grp in pbars.groupby(["stock_code", "trade_date"], sort=True):
+            # Guard against comparing non-HKD counters (e.g. RMB/USD) as HKD.
+            sec_ccy = sec_currency_map.get(code)
+            currencies = {
+                str(c).strip().upper()
+                for c in grp["currency"].dropna().tolist()
+                if str(c).strip()
+            }
+            eff_ccy = sec_ccy or (next(iter(currencies)) if len(currencies) == 1 else "HKD")
+            if len(currencies) > 1 or not is_hkd_currency(eff_ccy):
+                skipped_non_hkd += 1
+
+            by_provider: dict[str, dict] = {
+                rec["provider_name"]: rec for rec in grp.to_dict("records")
+            }
+            providers = sorted(by_provider)
+            official = hkex_map.get((code, tdate))
+            official_suspended = bool(official["suspended"]) if official is not None else None
+            is_session = calendar.is_session(tdate)
+            board_lot = board_lot_map.get(code, 0)
+
+            closes = [
+                _safe_float(rec.get("close"))
+                for rec in by_provider.values()
+                if _safe_float(rec.get("close")) is not None and _safe_float(rec.get("close")) > 0
+            ]
+            volumes = [
+                int(round(float(rec["volume"])))
+                for rec in by_provider.values()
+                if rec.get("volume") is not None and not pd.isna(rec.get("volume"))
+            ]
+            amounts = [
+                _safe_float(rec.get("amount"))
+                for rec in by_provider.values()
+                if _safe_float(rec.get("amount")) is not None
+            ]
+            pos_amounts = [a for a in amounts if a > 0]
+            close_spread = _rel_spread(closes)
+            amount_spread = _rel_spread(pos_amounts) if len(pos_amounts) >= 2 else None
+            vol_min = min(volumes) if volumes else None
+            vol_max = max(volumes) if volumes else None
+            amt_min = min(amounts) if amounts else None
+            amt_max = max(amounts) if amounts else None
+            zero_vol_present = any(v == 0 for v in volumes)
+            pos_vol_present = any(v > 0 for v in volumes)
+
+            # Classify conflict type deterministically.
+            detail_parts: list[str] = []
+            if not is_hkd_currency(eff_ccy) or len(currencies) > 1:
+                conflict_type = "currency_mismatch_or_non_hkd"
+                detail_parts.append(f"currencies={sorted(currencies or {eff_ccy})}")
+            elif official_suspended is True:
+                conflict_type = "confirmed_suspended"
+                detail_parts.append("HKEX official TRADING SUSPENDED/HALTED")
+            elif len(providers) < 2:
+                conflict_type = "single_provider_only"
+            elif close_spread is not None and close_spread > price_rel_tol and _is_near_action(
+                tdate, action_dates_map.get(code, set()), calendar
+            ):
+                conflict_type = "corporate_action_boundary"
+                detail_parts.append(f"close_spread={close_spread:.4f} near recorded ex_date")
+            elif zero_vol_present and pos_vol_present:
+                is_odd_lot_case = (
+                    (board_lot > 0 and vol_max is not None and vol_max < board_lot)
+                    or (amt_max is not None and amt_max < 100.0)
+                    or (official is not None and int(official.get("odd_lot_volume") or 0) > 0 and official.get("high") is None)
+                )
+                if is_odd_lot_case:
+                    conflict_type = "odd_lot_or_sub50hkd_rounding"
+                    detail_parts.append(
+                        f"vol_min={vol_min}, vol_max={vol_max}, board_lot={board_lot or 'unknown'}, amt_max={amt_max}"
+                    )
+                elif (board_lot > 0 and vol_max is not None and vol_max >= board_lot) or (
+                    amt_max is not None and amt_max >= 500.0
+                ):
+                    conflict_type = "activity_conflict_zero_vs_positive"
+                    detail_parts.append(
+                        "vol_by_provider=" + ",".join(f"{p}:{by_provider[p].get('volume')}" for p in providers)
+                    )
+                else:
+                    conflict_type = "odd_lot_or_sub50hkd_rounding"
+                    detail_parts.append(f"small vol_max={vol_max}, amt_max={amt_max}")
+            elif pos_vol_present and any(
+                (v := _safe_float(rec.get("volume"))) is not None
+                and v > 0
+                and _safe_float(rec.get("amount")) == 0.0
+                for rec in by_provider.values()
+            ) and ((board_lot > 0 and vol_max is not None and vol_max < board_lot) or (amt_max is not None and amt_max < 100.0)):
+                conflict_type = "odd_lot_or_sub50hkd_rounding"
+                detail_parts.append(f"positive vol={vol_max} with amount rounded to 0")
+            elif close_spread is not None and close_spread > price_rel_tol:
+                conflict_type = "price_mismatch"
+                detail_parts.append(
+                    "close_by_provider=" + ",".join(f"{p}:{by_provider[p].get('close')}" for p in providers)
+                )
+            elif len(pos_amounts) >= 2 and max(pos_amounts) >= 500.0 and amount_spread is not None and amount_spread > amount_rel_tol:
+                conflict_type = "amount_scale_mismatch"
+                detail_parts.append(
+                    "amount_by_provider=" + ",".join(f"{p}:{by_provider[p].get('amount')}" for p in providers)
+                )
+            elif any(_is_nominal_outside_hl(rec) for rec in by_provider.values()):
+                conflict_type = "nominal_close_vs_trade_range"
+                detail_parts.append("close outside executed [low, high]")
+            elif vol_max == 0:
+                conflict_type = "consistent_zero_trade"
+            else:
+                conflict_type = "consistent_active"
+
+            audit_records.append(
+                {
+                    "stock_code": code,
+                    "trade_date": tdate,
+                    "is_hkex_session": is_session,
+                    "providers_present": ",".join(providers),
+                    "provider_count": len(providers),
+                    "official_suspended": official_suspended,
+                    "close_min": min(closes) if closes else None,
+                    "close_max": max(closes) if closes else None,
+                    "close_rel_spread": close_spread,
+                    "volume_min": vol_min,
+                    "volume_max": vol_max,
+                    "amount_min": amt_min,
+                    "amount_max": amt_max,
+                    "amount_rel_spread": amount_spread,
+                    "conflict_type": conflict_type,
+                    "conflict_detail": "; ".join(detail_parts) if detail_parts else None,
+                }
+            )
+
+            if build_canonical:
+                if official_suspended is True:
+                    canonical_records.append(
+                        {
+                            "stock_code": code,
+                            "trade_date": tdate,
+                            "adjustment_type": norm_adj,
+                            "currency": eff_ccy,
+                            "open": None,
+                            "high": None,
+                            "low": None,
+                            "close": None,
+                            "volume": 0,
+                            "amount": 0.0,
+                            "turnover_rate": None,
+                            "suspended": True,
+                            "is_zero_trade": True,
+                            "is_odd_lot_only": False,
+                            "nominal_close_outside_hl": False,
+                            "primary_provider": "hkex_daily_quotations",
+                            "amount_provider": "hkex_daily_quotations",
+                            "selection_reason": "policy_v1:confirmed_suspended",
+                        }
+                    )
+                    continue
+
+                primary_name = None
+                primary_row = None
+                selection_reason = ""
+                for candidate in _CANONICAL_PRIMARY_ORDER:
+                    rec = by_provider.get(candidate)
+                    if rec is None:
+                        continue
+                    if candidate == "hkex_daily_quotations":
+                        # Only pick HKEX as OHLC primary when true open/high/low exist
+                        if _is_valid_ohlc_row(rec) or _is_nominal_outside_hl(rec):
+                            primary_name = candidate
+                            primary_row = rec
+                            selection_reason = "policy_v1:hkex_official_complete_ohlc"
+                            break
+                        continue
+                    if _is_valid_ohlc_row(rec) or _is_nominal_outside_hl(rec):
+                        primary_name = candidate
+                        primary_row = rec
+                        selection_reason = f"policy_v1:priority_{candidate}"
+                        break
+
+                if primary_row is None:
+                    # Fallback to any remaining provider with a positive close.
+                    for candidate in providers:
+                        rec = by_provider[candidate]
+                        if (_safe_float(rec.get("close")) or 0) > 0:
+                            primary_name = candidate
+                            primary_row = rec
+                            selection_reason = f"policy_v1:fallback_{candidate}"
+                            break
+
+                if primary_row is None:
+                    continue
+
+                sel_vol = (
+                    int(round(float(primary_row["volume"])))
+                    if primary_row.get("volume") is not None and not pd.isna(primary_row.get("volume"))
+                    else None
+                )
+                sel_amt = _safe_float(primary_row.get("amount"))
+                amt_provider = primary_name if sel_amt is not None else None
+                if sel_amt is None:
+                    for candidate in _AMOUNT_PROVIDER_ORDER:
+                        rec = by_provider.get(candidate)
+                        if rec is None:
+                            continue
+                        cand_amt = _safe_float(rec.get("amount"))
+                        cand_vol = rec.get("volume")
+                        if cand_amt is not None and (
+                            sel_vol is None
+                            or (cand_vol is not None and not pd.isna(cand_vol) and int(round(float(cand_vol))) == sel_vol)
+                        ):
+                            sel_amt = cand_amt
+                            amt_provider = candidate
+                            break
+
+                sel_turnover = _safe_float(primary_row.get("turnover_rate"))
+                if sel_turnover is None and "tencent_finance" in by_provider:
+                    sel_turnover = _safe_float(by_provider["tencent_finance"].get("turnover_rate"))
+
+                is_zero_trade = bool(
+                    (sel_vol == 0) and (sel_amt is None or sel_amt == 0.0)
+                )
+                is_odd_lot_only = bool(
+                    official is not None
+                    and int(official.get("odd_lot_volume") or 0) > 0
+                    and official.get("high") is None
+                ) or bool(
+                    board_lot > 0
+                    and sel_vol is not None
+                    and 0 < sel_vol < board_lot
+                )
+                nominal_outside = _is_nominal_outside_hl(primary_row)
+
+                canonical_records.append(
+                    {
+                        "stock_code": code,
+                        "trade_date": tdate,
+                        "adjustment_type": norm_adj,
+                        "currency": eff_ccy,
+                        "open": _safe_float(primary_row.get("open")),
+                        "high": _safe_float(primary_row.get("high")),
+                        "low": _safe_float(primary_row.get("low")),
+                        "close": _safe_float(primary_row.get("close")),
+                        "volume": sel_vol,
+                        "amount": sel_amt,
+                        "turnover_rate": sel_turnover,
+                        "suspended": official_suspended,
+                        "is_zero_trade": is_zero_trade,
+                        "is_odd_lot_only": is_odd_lot_only,
+                        "nominal_close_outside_hl": nominal_outside,
+                        "primary_provider": primary_name,
+                        "amount_provider": amt_provider,
+                        "selection_reason": selection_reason,
+                    }
+                )
+
+        audit_df = pd.DataFrame(audit_records)
+        store.save_cross_source_audit(audit_df)
+        canonical_count = 0
+        if build_canonical and canonical_records:
+            canon_df = pd.DataFrame(canonical_records)
+            canonical_count = store.save_canonical_bars(canon_df, sync_to_daily_bars=True)
+
+    settings.reports_dir.mkdir(parents=True, exist_ok=True)
+    safe_tag = "".join(
+        ch if ch.isalnum() or ch in {"_", "-"} else "_"
+        for ch in (report_tag or "latest")
+    )
+    conflicts_df = audit_df[
+        ~audit_df["conflict_type"].isin(
+            {"consistent_active", "consistent_zero_trade", "single_provider_only"}
+        )
+    ].copy()
+    conflicts_csv = settings.reports_dir / f"cross_source_conflicts_{safe_tag}.csv"
+    report_md = settings.reports_dir / f"cross_source_reconciliation_{safe_tag}.md"
+    conflicts_df.to_csv(conflicts_csv, index=False)
+
+    counts = audit_df["conflict_type"].value_counts().to_dict()
+    provider_mix = (
+        pbars.groupby("provider_name")
+        .agg(rows=("trade_date", "count"), securities=("stock_code", "nunique"))
+        .to_dict("index")
+    )
+    lines = [
+        "# Cross-source HK daily bar reconciliation report",
+        "",
+        f"- Adjustment type: `{norm_adj}`",
+        f"- Date range: `{min_d}` to `{max_d}`",
+        f"- Securities audited: **{len(codes_present):,}**",
+        f"- Security-date rows audited: **{len(audit_df):,}**",
+        f"- Non-HKD / mixed-currency rows flagged: **{skipped_non_hkd:,}**",
+        f"- Canonical bars built (`policy_v1`): **{canonical_count:,}**",
+        f"- Conflict detail CSV: `{conflicts_csv.name}` ({len(conflicts_df):,} rows)",
+        "",
+        "## Provider coverage",
+        "",
+        "| Provider | Rows | Securities |",
+        "|---|---:|---:|",
+    ]
+    for pname, stats in sorted(provider_mix.items()):
+        lines.append(f"| `{pname}` | {stats['rows']:,} | {stats['securities']:,} |")
+    lines.extend([
+        "",
+        "## Reconciliation classification breakdown",
+        "",
+        "| Classification | Rows | Share |",
+        "|---|---:|---:|",
+    ])
+    total_rows = len(audit_df)
+    for ctype, cnt in sorted(counts.items(), key=lambda item: (-item[1], item[0])):
+        share = cnt / total_rows if total_rows else 0.0
+        lines.append(f"| `{ctype}` | {cnt:,} | {share:.2%} |")
+    report_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    return {
+        "rows_audited": int(len(audit_df)),
+        "securities": int(len(codes_present)),
+        "first_date": str(min_d),
+        "last_date": str(max_d),
+        "conflict_counts": {k: int(v) for k, v in counts.items()},
+        "canonical_rows": int(canonical_count),
+        "report_path": str(report_md),
+        "conflicts_path": str(conflicts_csv),
+    }

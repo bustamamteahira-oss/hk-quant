@@ -1,0 +1,97 @@
+from datetime import date
+
+import pandas as pd
+
+from hkrocket.providers.hkex_daily_quotations import (
+    HKEXDailyQuotationsProvider,
+    parse_daily_quotation_html,
+)
+
+_SAMPLE_GEM_HTML = """
+<html><body>
+<pre><font size='1'>
+                                  <a name = "quotations">QUOTATIONS</a>
+
+ CODE  NAME OF STOCK    CUR PRV.CLO./    ASK/    HIGH/      SHARES TRADED/
+                            CLOSING      BID     LOW        TURNOVER ($)
+
+  8007 GLOBALSTRAT      HKD    0.68     0.605    0.62              380,281
+                               0.585    0.52     0.525             225,718
+  8052 LUK HING ENT     HKD TRADING SUSPENDED
+  8218 ECHO INT HOLD    HKD    0.07      -        -                      -
+                               0.07     0.066     -                      -
+</font></pre>
+<pre><font size='1'>
+                            <a name = "sales_all">SALES RECORDS FOR ALL STOCKS</a>
+
+CODE  NAME OF STOCK    SALES RECORD
+
+ 8007 GLOBALSTRAT      < 20,000-0.62 >[ 10,000-0.62 10,000-0.60
+                       D281-0.60 340,000-0.585 ]
+</font></pre>
+<a name = "sales_over">SALES RECORDS OVER $500,000</a>
+</body></html>
+"""
+
+
+def test_parse_hkex_daily_quotation_distinguishes_suspended_zero_trade_and_odd_lots():
+    df = parse_daily_quotation_html(_SAMPLE_GEM_HTML, date(2026, 12, 18), "gem")
+    by_code = {row["stock_code"]: row for row in df.to_dict("records")}
+    assert set(by_code) == {"08007", "08052", "08218"}
+
+    # Active board-lot stock with auction print open=0.62 and odd-lot D281
+    active = by_code["08007"]
+    assert not active["suspended"]
+    assert active["open"] == 0.62
+    assert active["high"] == 0.62
+    assert active["low"] == 0.525
+    assert active["close"] == 0.585
+    assert active["volume"] == 380281
+    assert active["odd_lot_volume"] == 281
+    assert active["amount"] == 225718.0
+    assert active["board"] == "GEM"
+
+    # Officially suspended stock
+    susp = by_code["08052"]
+    assert susp["suspended"]
+    assert pd.isna(susp["open"])
+    assert pd.isna(susp["close"])
+    assert susp["volume"] == 0
+
+    # Active zero-trade stock with resting bid=0.066 and no fabricated open/high/low
+    zero = by_code["08218"]
+    assert not zero["suspended"]
+    assert zero["close"] == 0.07
+    assert zero["bid"] == 0.066
+    assert pd.isna(zero["open"])
+    assert pd.isna(zero["high"])
+    assert pd.isna(zero["low"])
+    assert zero["volume"] == 0
+    assert zero["amount"] == 0.0
+
+
+def test_hkex_quotations_provider_archives_html_and_metadata(tmp_path):
+    class _FakeResp:
+        status_code = 200
+        content = _SAMPLE_GEM_HTML.encode("iso-8859-1")
+
+        def raise_for_status(self):
+            pass
+
+    class _FakeSession:
+        headers = {}
+
+        def get(self, url, timeout=None):
+            return _FakeResp()
+
+        def close(self):
+            pass
+
+    provider = HKEXDailyQuotationsProvider(session=_FakeSession(), request_interval_seconds=0)
+    df = provider.fetch_and_parse(date(2026, 12, 18), "gem", tmp_path)
+    assert df is not None and len(df) == 3
+    htm_path = tmp_path / "hkex_daily_quotations" / "2026" / "e_G261218.htm"
+    meta_path = tmp_path / "hkex_daily_quotations" / "2026" / "e_G261218.htm.meta.json"
+    assert htm_path.exists()
+    assert meta_path.exists()
+    assert "sha256" in meta_path.read_text(encoding="utf-8")

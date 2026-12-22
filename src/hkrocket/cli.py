@@ -8,20 +8,32 @@ from pathlib import Path
 import pandas as pd
 
 from .config import hong_kong_today, load_settings
-from .features.price_volume import compute_features_for_security
-from .ingestion import audit_bars, backfill_bars, create_validation_batch, import_webbsite_quotes, import_webbsite_registry, read_codes_file, sync_universe, update_daily
-from .ingestion.validation import validate_candidate_codes
+from .features.price_volume import build_features
+from .ingestion import (
+    audit_bars,
+    backfill_bars,
+    create_validation_batch,
+    import_webbsite_quotes,
+    import_webbsite_registry,
+    read_codes_file,
+    reconcile_bars,
+    sync_hkex_quotations,
+    sync_sina_factors,
+    sync_universe,
+    update_daily,
+)
 from .ingestion.common import normalize_source_name, provider_storage_name
-from .labels.mfe_mae import compute_labels_for_security
+from .ingestion.validation import validate_candidate_codes
+from .labels.mfe_mae import build_labels, price_basis_label
 from .providers.base import RateLimitError
 from .research.event_study import run_event_study, write_event_study_report
 from .storage.duckdb_store import DuckDBStore
 
 
 SOURCE_CHOICES = [
-    "auto", "tencent", "tickflow", "sina", "akshare_sina",
+    "auto", "tencent", "yahoo", "yahoo_finance", "tickflow", "sina", "akshare_sina",
     "eastmoney", "akshare", "akshare_eastmoney", "stooq", "stooq_archive",
-    "369", "provider_369",
+    "369", "provider_369", "canonical",
 ]
 
 
@@ -45,6 +57,27 @@ def build_parser() -> argparse.ArgumentParser:
     universe.add_argument("--source", choices=SOURCE_CHOICES, default=None)
     universe.add_argument("--dry-run", action="store_true")
 
+    hkex_q = sub.add_parser(
+        "sync-hkex-quotations",
+        help="Download or import official HKEX Daily Quotations HTML reports (Main Board & GEM)",
+    )
+    hkex_q.add_argument("--start", type=_date, default=None)
+    hkex_q.add_argument("--end", type=_date, default=None)
+    hkex_q.add_argument("--from-dir", default=None, help="Import archived local .htm files instead of downloading")
+    hkex_q.add_argument("--boards", default="main,gem", help="Comma-separated boards: main,gem")
+    hkex_q.add_argument("--codes-file", default=None, help="Optional CSV manifest to filter saved rows")
+    hkex_q.add_argument("--force", action="store_true")
+    hkex_q.add_argument("--dry-run", action="store_true")
+
+    factors = sub.add_parser(
+        "sync-factors",
+        help="Fetch Sina HK corporate-action adjustment factor series (hfq/qfq)",
+    )
+    factors.add_argument("--codes-file", default=None)
+    factors.add_argument("--limit", type=int, default=None)
+    factors.add_argument("--allow-unlisted", action="store_true")
+    factors.add_argument("--dry-run", action="store_true")
+
     backfill = sub.add_parser("backfill-bars", help="Backfill daily bars with resume support")
     backfill.add_argument("--source", choices=SOURCE_CHOICES, default=None)
     backfill.add_argument("--start", type=_date, default=None)
@@ -54,6 +87,7 @@ def build_parser() -> argparse.ArgumentParser:
     backfill.add_argument("--force", action="store_true")
     backfill.add_argument("--retry-failed", action="store_true")
     backfill.add_argument("--codes-file", default=None, help="CSV manifest with a stock_code column")
+    backfill.add_argument("--allow-unlisted", action="store_true", help="Allow review_required or unlisted codes in --codes-file")
     backfill.add_argument("--dry-run", action="store_true")
 
     batch = sub.add_parser(
@@ -64,6 +98,7 @@ def build_parser() -> argparse.ArgumentParser:
     batch.add_argument("--seed", type=int, default=20261222)
     batch.add_argument("--output", default=None)
     batch.add_argument("--include-existing-bars", action="store_true")
+    batch.add_argument("--existing-source", default="hk_auto", help="Exclude securities already in this source (or 'any')")
     batch.add_argument("--dry-run", action="store_true")
 
     update = sub.add_parser("update-daily", help="Refresh current universe and recent bars")
@@ -75,7 +110,19 @@ def build_parser() -> argparse.ArgumentParser:
     audit.add_argument("--source", choices=SOURCE_CHOICES, default=None)
     audit.add_argument("--sample-size", type=int, default=50)
     audit.add_argument("--codes-file", default=None, help="Audit only securities in this CSV manifest")
+    audit.add_argument("--allow-unlisted", action="store_true")
     audit.add_argument("--dry-run", action="store_true")
+
+    reconcile = sub.add_parser(
+        "reconcile-bars",
+        help="Reconcile immutable provider_daily_bars across sources and optionally build canonical_daily_bars",
+    )
+    reconcile.add_argument("--codes-file", default=None)
+    reconcile.add_argument("--start", type=_date, default=None)
+    reconcile.add_argument("--end", type=_date, default=None)
+    reconcile.add_argument("--build-canonical", action="store_true")
+    reconcile.add_argument("--allow-unlisted", action="store_true")
+    reconcile.add_argument("--dry-run", action="store_true")
 
     features = sub.add_parser("build-features", help="Build price/volume features")
     features.add_argument("--source", choices=SOURCE_CHOICES, default=None)
@@ -87,11 +134,13 @@ def build_parser() -> argparse.ArgumentParser:
     labels.add_argument("--dry-run", action="store_true")
 
     study = sub.add_parser("event-study", help="Evaluate volume/price event conditions")
+    study.add_argument("--source", choices=SOURCE_CHOICES, default=None)
     study.add_argument("--horizon", type=int, default=20)
     study.add_argument("--cooldown", type=int, default=None)
     study.add_argument("--dry-run", action="store_true")
 
     scan = sub.add_parser("scan", help="Export latest rule-based volume/price candidates")
+    scan.add_argument("--source", choices=SOURCE_CHOICES, default=None)
     scan.add_argument("--min-amount-ratio", type=float, default=2.0)
     scan.add_argument("--min-return-1d", type=float, default=0.03)
     scan.add_argument("--limit", type=int, default=100)
@@ -159,6 +208,71 @@ def _run(args: argparse.Namespace) -> int:
         )
         return 0
 
+    if args.command == "sync-hkex-quotations":
+        boards = tuple(
+            part.strip().lower() for part in args.boards.split(",") if part.strip()
+        )
+        if not boards or any(b not in {"main", "gem"} for b in boards):
+            raise SystemExit("--boards must contain 'main' and/or 'gem'")
+        stock_codes = None
+        if args.codes_file:
+            manifest_codes = read_codes_file(args.codes_file)
+            stock_codes = manifest_codes
+        summary = sync_hkex_quotations(
+            settings,
+            start_date=args.start,
+            end_date=args.end,
+            boards=boards,
+            local_dir=args.from_dir,
+            stock_codes=stock_codes,
+            force=args.force,
+            dry_run=args.dry_run,
+        )
+        print(summary)
+        return 0
+
+    if args.command == "sync-factors":
+        with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+            if args.codes_file:
+                codes = validate_candidate_codes(
+                    store, read_codes_file(args.codes_file), allow_unlisted=args.allow_unlisted
+                )
+            else:
+                codes = store.get_universe(include_unknown=False)
+        if args.limit is not None:
+            if args.limit <= 0:
+                raise SystemExit("--limit must be positive")
+            codes = codes[:args.limit]
+        summary = sync_sina_factors(settings, codes, dry_run=args.dry_run)
+        print(summary)
+        return 0 if summary["failed"] == 0 else 2
+
+    if args.command == "reconcile-bars":
+        stock_codes = None
+        report_tag = None
+        if args.codes_file:
+            manifest_codes = read_codes_file(args.codes_file)
+            with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+                stock_codes = validate_candidate_codes(
+                    store, manifest_codes, allow_unlisted=args.allow_unlisted
+                )
+            report_tag = Path(args.codes_file).stem
+        if args.dry_run:
+            scope = f"{len(stock_codes)} manifest securities" if stock_codes else "all ingested securities"
+            print(f"Would reconcile provider_daily_bars for {scope} (build_canonical={args.build_canonical}).")
+            return 0
+        summary = reconcile_bars(
+            settings,
+            stock_codes=stock_codes,
+            start_date=args.start,
+            end_date=args.end,
+            adjustment_type=settings.adjustment or "raw",
+            build_canonical=args.build_canonical,
+            report_tag=report_tag,
+        )
+        print(summary)
+        return 0
+
     if args.command == "prepare-validation-batch":
         if args.size <= 0:
             raise SystemExit("--size must be positive")
@@ -169,6 +283,7 @@ def _run(args: argparse.Namespace) -> int:
             output_path=args.output,
             include_existing_bars=args.include_existing_bars,
             dry_run=args.dry_run,
+            existing_source=args.existing_source,
         )
         action = "Would create" if args.dry_run else "Created"
         distribution = ", ".join(
@@ -205,7 +320,9 @@ def _run(args: argparse.Namespace) -> int:
             if args.codes_file:
                 manifest_codes = read_codes_file(args.codes_file)
                 with DuckDBStore(settings.db_path, settings.raw_dir) as store:
-                    codes = validate_candidate_codes(store, manifest_codes)
+                    codes = validate_candidate_codes(
+                        store, manifest_codes, allow_unlisted=args.allow_unlisted
+                    )
             else:
                 with DuckDBStore(settings.db_path, settings.raw_dir) as store:
                     codes = store.get_universe(include_unknown=not args.exclude_unknown)
@@ -217,6 +334,7 @@ def _run(args: argparse.Namespace) -> int:
             limit=args.limit, include_unknown=not args.exclude_unknown,
             force=args.force, retry_failed=args.retry_failed,
             codes_file=args.codes_file,
+            allow_unlisted=args.allow_unlisted,
         )
         print(counts)
         return 0 if counts["failed"] == 0 and counts.get("rate_limited", 0) == 0 else 2
@@ -239,7 +357,9 @@ def _run(args: argparse.Namespace) -> int:
             if args.codes_file:
                 manifest_codes = read_codes_file(args.codes_file)
                 with DuckDBStore(settings.db_path, settings.raw_dir) as store:
-                    manifest_codes = validate_candidate_codes(store, manifest_codes)
+                    manifest_codes = validate_candidate_codes(
+                        store, manifest_codes, allow_unlisted=args.allow_unlisted
+                    )
                 print(
                     f"Would audit {source_name}/{adjustment_type} bars for "
                     f"{len(manifest_codes)} manifest securities."
@@ -252,7 +372,9 @@ def _run(args: argparse.Namespace) -> int:
         if args.codes_file:
             manifest_codes = read_codes_file(args.codes_file)
             with DuckDBStore(settings.db_path, settings.raw_dir) as store:
-                stock_codes = validate_candidate_codes(store, manifest_codes)
+                stock_codes = validate_candidate_codes(
+                    store, manifest_codes, allow_unlisted=args.allow_unlisted
+                )
             report_tag = Path(args.codes_file).stem
         summary = audit_bars(
             settings, sample_size=args.sample_size, source=source_name,
@@ -268,30 +390,24 @@ def _run(args: argparse.Namespace) -> int:
         source_name = _provider_name(_selected_source(args, settings))
         adjustment_type = settings.adjustment or "raw"
         with DuckDBStore(settings.db_path, settings.raw_dir) as store:
-            codes = store.query_df(
-                "SELECT DISTINCT stock_code FROM daily_bars "
-                "WHERE source = ? AND adjustment_type = ? ORDER BY stock_code",
+            bars = store.query_df(
+                "SELECT stock_code, trade_date, open, high, low, close, volume, amount, turnover_rate "
+                "FROM daily_bars WHERE source = ? AND adjustment_type = ? ORDER BY stock_code, trade_date",
                 [source_name, adjustment_type],
-            )["stock_code"].tolist()
-            total = store.query_df(
-                "SELECT COUNT(*) AS n FROM daily_bars WHERE source = ? AND adjustment_type = ?",
-                [source_name, adjustment_type],
-            ).iloc[0, 0]
+            )
+            num_codes = int(bars["stock_code"].nunique()) if not bars.empty else 0
             if args.dry_run:
-                print(f"Would compute features for {total:,} bars across {len(codes):,} securities.")
+                print(f"Would compute features for {len(bars):,} bars across {num_codes:,} securities ({source_name}/{adjustment_type}).")
                 return 0
-            store.clear_table("daily_features")
-            total_rows = 0
-            for code in codes:
-                bars = store.query_df(
-                    "SELECT stock_code, trade_date, open, high, low, close, volume, amount, turnover_rate "
-                    "FROM daily_bars WHERE source = ? AND adjustment_type = ? AND stock_code = ? ORDER BY trade_date",
-                    [source_name, adjustment_type, code],
-                )
-                frame = compute_features_for_security(bars, rolling_windows=settings.rolling_windows)
-                store.append_frame("daily_features", frame)
-                total_rows += len(frame)
-        print(f"Built {total_rows:,} feature rows across {len(codes):,} securities.")
+            if bars.empty:
+                store.replace_derived_table_scope("daily_features", pd.DataFrame(), source_name, adjustment_type)
+                print(f"Built 0 feature rows for {source_name}/{adjustment_type}.")
+                return 0
+            features_df = build_features(bars)
+            total_rows = store.replace_derived_table_scope(
+                "daily_features", features_df, source_name, adjustment_type
+            )
+        print(f"Built {total_rows:,} feature rows across {num_codes:,} securities ({source_name}/{adjustment_type}).")
         return 0
 
     if args.command == "build-labels":
@@ -305,30 +421,24 @@ def _run(args: argparse.Namespace) -> int:
         except ValueError as exc:
             raise SystemExit("--horizons must contain positive integers, e.g. 10,20,30") from exc
         with DuckDBStore(settings.db_path, settings.raw_dir) as store:
-            codes = store.query_df(
-                "SELECT DISTINCT stock_code FROM daily_bars "
-                "WHERE source = ? AND adjustment_type = ? ORDER BY stock_code",
+            bars = store.query_df(
+                "SELECT stock_code, trade_date, open, high, low, close, volume "
+                "FROM daily_bars WHERE source = ? AND adjustment_type = ? ORDER BY stock_code, trade_date",
                 [source_name, adjustment_type],
-            )["stock_code"].tolist()
-            total = store.query_df(
-                "SELECT COUNT(*) AS n FROM daily_bars WHERE source = ? AND adjustment_type = ?",
-                [source_name, adjustment_type],
-            ).iloc[0, 0]
+            )
+            num_codes = int(bars["stock_code"].nunique()) if not bars.empty else 0
             if args.dry_run:
-                print(f"Would compute horizons {horizons} for {total:,} bars across {len(codes):,} securities.")
+                print(f"Would compute horizons {horizons} for {len(bars):,} bars across {num_codes:,} securities ({source_name}/{adjustment_type}).")
                 return 0
-            store.clear_table("forward_labels")
-            total_rows = 0
-            for code in codes:
-                bars = store.query_df(
-                    "SELECT stock_code, trade_date, open, high, low, close, volume "
-                    "FROM daily_bars WHERE source = ? AND adjustment_type = ? AND stock_code = ? ORDER BY trade_date",
-                    [source_name, adjustment_type, code],
-                )
-                frame = compute_labels_for_security(bars, horizons=horizons)
-                store.append_frame("forward_labels", frame)
-                total_rows += len(frame)
-        print(f"Built {total_rows:,} label rows across {len(codes):,} securities.")
+            if bars.empty:
+                store.replace_derived_table_scope("forward_labels", pd.DataFrame(), source_name, adjustment_type)
+                print(f"Built 0 label rows for {source_name}/{adjustment_type}.")
+                return 0
+            labels_df = build_labels(bars, horizons=horizons, adjustment_type=adjustment_type)
+            total_rows = store.replace_derived_table_scope(
+                "forward_labels", labels_df, source_name, adjustment_type
+            )
+        print(f"Built {total_rows:,} label rows across {num_codes:,} securities ({source_name}/{adjustment_type}).")
         return 0
 
     if args.command == "event-study":
@@ -337,14 +447,23 @@ def _run(args: argparse.Namespace) -> int:
         cooldown = args.cooldown if args.cooldown is not None else settings.event_cooldown_sessions
         if cooldown < 1:
             raise SystemExit("--cooldown must be >= 1")
+        source_name = _provider_name(_selected_source(args, settings))
+        adjustment_type = settings.adjustment or "raw"
+        _, complete_status = price_basis_label(adjustment_type)
         with DuckDBStore(settings.db_path, settings.raw_dir) as store:
             if args.dry_run:
-                features_n = store.query_df("SELECT COUNT(*) AS n FROM daily_features").iloc[0, 0]
+                features_n = store.query_df(
+                    "SELECT COUNT(*) AS n FROM daily_features "
+                    "WHERE COALESCE(source, 'hk_auto') = ? AND COALESCE(adjustment_type, 'raw') = ?",
+                    [source_name, adjustment_type],
+                ).iloc[0, 0]
                 labels_n = store.query_df(
-                    "SELECT COUNT(*) AS n FROM forward_labels WHERE horizon = ?", [args.horizon]
+                    "SELECT COUNT(*) AS n FROM forward_labels "
+                    "WHERE horizon = ? AND COALESCE(source, 'hk_auto') = ? AND COALESCE(adjustment_type, 'raw') = ?",
+                    [args.horizon, source_name, adjustment_type],
                 ).iloc[0, 0]
                 print(
-                    f"Would run {args.horizon}-session event study over "
+                    f"Would run {args.horizon}-session event study ({source_name}/{adjustment_type}) over "
                     f"{features_n:,} features and {labels_n:,} labels."
                 )
                 return 0
@@ -355,33 +474,42 @@ def _run(args: argparse.Namespace) -> int:
                 "AVG(CASE WHEN l.mfe >= 0.50 THEN 1.0 ELSE 0.0 END) AS baseline_hit50 "
                 "FROM daily_features f JOIN forward_labels l "
                 "ON f.stock_code = l.stock_code AND f.trade_date = l.signal_date "
+                "AND COALESCE(f.source, 'hk_auto') = COALESCE(l.source, 'hk_auto') "
+                "AND COALESCE(f.adjustment_type, 'raw') = COALESCE(l.adjustment_type, 'raw') "
                 "JOIN security_master sm ON sm.stock_code = f.stock_code "
                 "AND sm.instrument_type IN ('ordinary', 'ordinary_candidate') "
-                "WHERE l.horizon = ? AND l.label_status = 'complete_raw_unadjusted' "
+                "WHERE l.horizon = ? AND l.label_status = ? "
+                "AND COALESCE(f.source, 'hk_auto') = ? AND COALESCE(f.adjustment_type, 'raw') = ? "
                 "AND f.amount_ratio_1d IS NOT NULL AND f.return_1d IS NOT NULL "
                 "AND l.mfe IS NOT NULL AND l.mae IS NOT NULL",
-                [args.horizon],
+                [args.horizon, complete_status, source_name, adjustment_type],
             ).iloc[0].to_dict()
             baseline = {key: (0 if pd.isna(value) else value) for key, value in baseline.items()}
             sessions = store.query_df(
-                "SELECT DISTINCT trade_date FROM daily_features ORDER BY trade_date"
+                "SELECT DISTINCT trade_date FROM daily_features "
+                "WHERE COALESCE(source, 'hk_auto') = ? AND COALESCE(adjustment_type, 'raw') = ? "
+                "ORDER BY trade_date",
+                [source_name, adjustment_type],
             )["trade_date"].tolist()
             candidates = store.query_df(
                 "SELECT f.stock_code, f.trade_date, f.amount_ratio_1d, f.return_1d, "
                 "l.signal_date, l.horizon, l.mfe, l.mae, l.label_status "
                 "FROM daily_features f JOIN forward_labels l "
                 "ON f.stock_code = l.stock_code AND f.trade_date = l.signal_date "
+                "AND COALESCE(f.source, 'hk_auto') = COALESCE(l.source, 'hk_auto') "
+                "AND COALESCE(f.adjustment_type, 'raw') = COALESCE(l.adjustment_type, 'raw') "
                 "JOIN security_master sm ON sm.stock_code = f.stock_code "
                 "AND sm.instrument_type IN ('ordinary', 'ordinary_candidate') "
-                "WHERE l.horizon = ? AND l.label_status = 'complete_raw_unadjusted' "
+                "WHERE l.horizon = ? AND l.label_status = ? "
+                "AND COALESCE(f.source, 'hk_auto') = ? AND COALESCE(f.adjustment_type, 'raw') = ? "
                 "AND f.amount_ratio_1d >= 2.0 AND f.return_1d >= 0.03",
-                [args.horizon],
+                [args.horizon, complete_status, source_name, adjustment_type],
             )
         result = run_event_study(
             candidates[["stock_code", "trade_date", "amount_ratio_1d", "return_1d"]],
             candidates[["stock_code", "signal_date", "horizon", "mfe", "mae", "label_status"]],
             cooldown_sessions=cooldown, baseline=baseline, session_dates=sessions,
-            horizon=args.horizon,
+            horizon=args.horizon, complete_status=complete_status,
         )
         csv_path, md_path = write_event_study_report(result, settings.reports_dir)
         print(f"Wrote {csv_path} and {md_path}; configurations={len(result)}")
@@ -390,9 +518,11 @@ def _run(args: argparse.Namespace) -> int:
     if args.command == "scan":
         if args.limit <= 0:
             raise SystemExit("--limit must be positive")
+        source_name = _provider_name(_selected_source(args, settings))
+        adjustment_type = settings.adjustment or "raw"
         if args.dry_run:
             print(
-                f"Would export latest-session candidates with amount_ratio_1d >= "
+                f"Would export latest-session candidates ({source_name}/{adjustment_type}) with amount_ratio_1d >= "
                 f"{args.min_amount_ratio:.2f} and return_1d >= {args.min_return_1d:.2%}."
             )
             return 0
@@ -405,10 +535,14 @@ def _run(args: argparse.Namespace) -> int:
                 "FROM daily_features f "
                 "JOIN security_master sm ON f.stock_code = sm.stock_code "
                 "WHERE sm.instrument_type IN ('ordinary', 'ordinary_candidate') "
-                "AND f.trade_date = (SELECT MAX(trade_date) FROM daily_features) "
+                "AND COALESCE(f.source, 'hk_auto') = ? AND COALESCE(f.adjustment_type, 'raw') = ? "
+                "AND f.trade_date = ("
+                "  SELECT MAX(trade_date) FROM daily_features "
+                "  WHERE COALESCE(source, 'hk_auto') = ? AND COALESCE(adjustment_type, 'raw') = ?"
+                ") "
                 "AND f.amount_ratio_1d >= ? AND f.return_1d >= ? "
                 "ORDER BY f.amount_ratio_1d DESC, f.return_1d DESC LIMIT ?",
-                [args.min_amount_ratio, args.min_return_1d, args.limit],
+                [source_name, adjustment_type, source_name, adjustment_type, args.min_amount_ratio, args.min_return_1d, args.limit],
             )
         path = settings.reports_dir / "daily_candidates_latest.csv"
         candidates.to_csv(path, index=False)
@@ -422,6 +556,23 @@ def _run(args: argparse.Namespace) -> int:
                 "MIN(trade_date) AS first_date, MAX(trade_date) AS last_date "
                 "FROM daily_bars GROUP BY source, adjustment_type ORDER BY source, adjustment_type"
             )
+            pcounts = store.query_df(
+                "SELECT provider_name, adjustment_type, COUNT(*) AS rows, COUNT(DISTINCT stock_code) AS securities, "
+                "MIN(trade_date) AS first_date, MAX(trade_date) AS last_date "
+                "FROM provider_daily_bars GROUP BY provider_name, adjustment_type ORDER BY provider_name, adjustment_type"
+            )
+            hkex_q_df = store.query_df(
+                "SELECT COUNT(*) AS rows, COUNT(DISTINCT stock_code) AS securities, "
+                "SUM(CASE WHEN suspended THEN 1 ELSE 0 END) AS suspended_rows, "
+                "MIN(trade_date) AS first_date, MAX(trade_date) AS last_date "
+                "FROM hkex_official_quotes"
+            )
+            ca_count = store.query_df("SELECT COUNT(*) AS n FROM corporate_action_events").iloc[0, 0]
+            audit_df = store.query_df(
+                "SELECT conflict_type, COUNT(*) AS rows FROM cross_source_audit "
+                "GROUP BY conflict_type ORDER BY rows DESC"
+            )
+            canon_count = store.query_df("SELECT COUNT(*) AS n FROM canonical_daily_bars").iloc[0, 0]
             universe = store.query_df("SELECT COUNT(*) AS securities FROM security_master")
             registry = store.query_df("""
                 SELECT COUNT(*) AS listing_rows,
@@ -454,9 +605,25 @@ def _run(args: argparse.Namespace) -> int:
                 f"{int(quotes_row['issues']):,} issues; "
                 f"{quotes_row['first_date']} to {quotes_row['last_date']}."
             )
+        print("\n[daily_bars]")
         print(counts.to_string(index=False) if not counts.empty else "No daily bars stored yet.")
+        print("\n[provider_daily_bars]")
+        print(pcounts.to_string(index=False) if not pcounts.empty else "No provider daily bars stored yet.")
+        if not hkex_q_df.empty and int(hkex_q_df.iloc[0]["rows"]) > 0:
+            hq = hkex_q_df.iloc[0]
+            print(
+                f"\nHKEX official quotes: {int(hq['rows']):,} rows; "
+                f"{int(hq['securities']):,} securities; "
+                f"suspended={int(hq['suspended_rows'] or 0):,}; "
+                f"{hq['first_date']} to {hq['last_date']}"
+            )
+        print(f"Corporate actions: {int(ca_count):,}; canonical daily bars: {int(canon_count):,}")
+        if not audit_df.empty:
+            print("\n[cross_source_audit]")
+            print(audit_df.to_string(index=False))
+        print("\n[ingestion_state]")
         print(states.to_string(index=False) if not states.empty else "No ingestion states yet.")
-        print(f"Feature rows: {feature_count:,}; label rows: {label_count:,}")
+        print(f"\nFeature rows: {feature_count:,}; label rows: {label_count:,}")
         return 0
 
     raise AssertionError(f"Unhandled command: {args.command}")

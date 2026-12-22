@@ -108,3 +108,23 @@ def test_validation_batch_and_manifest_scoped_cli_arguments():
         "--source", "auto",
     ])
     assert audit.codes_file == "reports/validation_batch_50.csv"
+
+
+def test_phase1_sources_and_cli_subcommands():
+    assert _provider_name("yahoo") == "yahoo_finance"
+    assert _provider_name("canonical") == "canonical"
+    parser = build_parser()
+    hkex_args = parser.parse_args([
+        "sync-hkex-quotations", "--start", "2026-12-14", "--end", "2026-12-18", "--boards", "main,gem"
+    ])
+    assert hkex_args.command == "sync-hkex-quotations"
+    assert hkex_args.boards == "main,gem"
+
+    reconcile_args = parser.parse_args(["reconcile-bars", "--build-canonical", "--allow-unlisted"])
+    assert reconcile_args.command == "reconcile-bars"
+    assert reconcile_args.build_canonical
+    assert reconcile_args.allow_unlisted
+
+    factor_args = parser.parse_args(["sync-factors", "--limit", "5"])
+    assert factor_args.command == "sync-factors"
+    assert factor_args.limit == 5
