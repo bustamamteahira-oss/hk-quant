@@ -68,10 +68,10 @@ hkrocket status
 | `reconcile-bars` | 对 `provider_daily_bars` 执行跨源对账，可选 `--build-canonical` 按 `policy_v1` 构建研究主线 |
 | `audit-bars` | 基于 `XHKG` 官方交易日历输出数据覆盖、质量标记、名义收盘价偏离与最大连续疑似填充时长 |
 | `build-features` | 按 `(source, adjustment_type)` 隔离生成量价特征 |
-| `build-labels` | 按 `(source, adjustment_type)` 隔离生成前瞻 MFE/MAE 标签 |
+| `build-labels` | 按 `(source, adjustment_type)` 隔离生成前瞻 MFE/MAE 标签（已接入 `XHKG` 交易日历与 `--max-entry-session-gap`） |
 | `event-study --horizon N` | 统计指定 N 日标签与数据源的放量异动条件 |
 | `scan` | 导出指定数据源最新交易日的规则型候选 CSV（不是模型概率） |
-| `status` | 查看本地库各层表（含官方报价单、公司行动、跨源对账与 canonical）覆盖状态 |
+| `status` | 查看本地库各层表（含版本账本 `provider_daily_bars`、官方报价单、公司行动、跨源对账与 canonical）覆盖状态 |
 | `import-webbsite-registry --file PATH` | 导入用户提供的 Webb-site stockListings CSV（先用 `--dry-run`） |
 | `import-webbsite-quotes --file PATH --issue-id ID` | 导入单只历史证券的 Webb-site 日线 CSV（不含开盘价） |
 
@@ -79,7 +79,7 @@ hkrocket status
 
 `sync-universe` 默认下载 HKEX 官方当前证券清单；如官方表格不可用，则退回 Sina 当前证券列表。HKEX 表格里出现的 Category、Board、Board Lot、ISIN、Currency 字段会保留。
 
-`auto` 模式的逻辑来源记为 `hk_auto`，实际 provider 记录在 `daily_bars.provider_used`，同时所有单源观测会自动镜像至不可变的 `provider_daily_bars`。遇到 403/429 或明确限流时，该 provider 在本次批处理中熔断（Yahoo 在共享云端 IP 实测会返回 HTTP 429 并立即熔断），不会继续重试。
+`auto` 模式的逻辑来源记为 `hk_auto`，实际 provider 记录在 `daily_bars.provider_used`，同时所有单源观测会自动追加到 append-only 版本账本 `provider_daily_bars`（配合 `provider_daily_bars_latest` 视图查询最新观测）。非 HKD 或币种冲突记录严禁进入 `canonical_daily_bars` 与 `daily_bars`，`canonical` 重建会事务性清理已转停牌/非 HKD 的过期研究 bar。遇到 403/429 或明确限流时，该 provider 在本次批处理中熔断（Yahoo 在共享云端 IP 实测会返回 HTTP 429 并立即熔断），不会继续重试。
 
 配置 `provider.adjustment` 可选择 provider 支持的价格口径。空字符串在库中统一记为 `raw`；`daily_features` 与 `forward_labels` 按 `(source, adjustment_type)` 严格隔离。369 adapter 仅支持 `raw`。
 
@@ -90,22 +90,21 @@ hkrocket status
 ```text
 config/                 YAML 配置
 src/hkrocket/           Python 源码
-data/raw/               原始 provider 响应及 HKEX HTML 归档（本地保存，不提交 Git）
+data/raw/               原始 provider 响应及 HKEX 原始字节 HTML 归档（本地保存，不提交 Git）
 data/research.duckdb    DuckDB 分析库（本地保存，不提交 Git）
 reports/                数据质量、跨源对账、回补进度、事件研究报告（本地保存，不提交 Git）
 docs/                   免费数据架构、08218 案例研究与数据方法文档
 tests/                  单元与集成测试
 ```
 
-核心表：`security_master`、`universe_snapshot`、`trading_calendar`、`daily_bars`、`provider_daily_bars`、`hkex_official_quotes`、`corporate_action_events`、`cross_source_audit`、`canonical_daily_bars`、`ingestion_state`、`daily_features`、`forward_labels`。
+核心表/视图：`security_master`、`universe_snapshot`、`trading_calendar`、`daily_bars`、`provider_daily_bars`（append-only）、`provider_daily_bars_latest`、`hkex_official_quotes`、`corporate_action_events`、`cross_source_audit`、`canonical_daily_bars`、`ingestion_state`、`daily_features`、`forward_labels`。
 
 ## 时间与标签定义
 
 - 信号：交易日 `t` 收盘后。
 - 入场：下一条观测日线的开盘价，且入场日有正成交量。
-- 交易日历已接入 `exchange_calendars`（`XHKG`），写入 `trading_calendar`；审计中区分官方交易日缺失与非交易日脏数据，并在完整未过滤序列上计算 `max_possible_fill_run_len`。
-- 如果入场日期比信号日超过 7 个自然日（或超出可选 `max_entry_session_gap` 交易日阈值），标为 `suspended_or_gap_entry`。
-- 如果预测窗口内部出现超过 7 个自然日的数据间隔，标为 `suspended_or_gap_window`。
+- 交易日历已接入 `exchange_calendars`（`XHKG`），写入 `trading_calendar`（含 `calendar_source`、`is_approximate`）；当前版本权威覆盖 **`2006-12-22` ~ `2027-12-22`**，范围外明确标记为 `approx_mon_fri`。审计在完整未过滤序列上计算 `max_possible_fill_run_len`。
+- `hkrocket build-labels` 默认使用 `XHKG` 交易日间隔（配置项 `features.max_entry_session_gap`，默认 `5`，支持 `--max-entry-session-gap` 覆盖），超出阈值的入场或窗口内间隔分别标为 `suspended_or_gap_entry` 与 `suspended_or_gap_window`。
 - `MFE_N = max(high[t+1:t+N]) / entry_open - 1`。
 - `MAE_N = min(low[t+1:t+N]) / entry_open - 1`。
 - 未完成的未来窗口标记为 `insufficient_future_window`，不误记为负样本。

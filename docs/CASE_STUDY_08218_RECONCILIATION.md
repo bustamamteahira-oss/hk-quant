@@ -29,15 +29,17 @@
 .venv/bin/hkrocket audit-bars --source canonical --codes-file reports/pilot_cross_source.csv
 ```
 
-> **Yahoo Finance 实测状态说明:** 在本次云端 VM 共享出口 IP 上，`query1.finance.yahoo.com` 与 `query2.finance.yahoo.com` 均返回 `HTTP 429 Too Many Requests`（无 `Retry-After`）。`YahooFinanceProvider` 按设计立即触发 `RateLimitError` 熔断（`status='rate_limited'`，未产生重试风暴）。因此本轮自动化交叉对账由 **HKEX 官方每日报价单 + Tencent Finance + AKShare/Sina** 三源完成；Yahoo 适配器已通过完整 Mock 单元测试，可在非限流网络环境直接启用。
+> **验证与复现边界说明：**  
+> 1. **Yahoo Finance 实测状态:** 在本次云端 VM 共享出口 IP 上，`query1.finance.yahoo.com` 与 `query2.finance.yahoo.com` 均返回 `HTTP 429 Too Many Requests`（无 `Retry-After`）。`YahooFinanceProvider` 按设计触发 `RateLimitError` 熔断（`status='rate_limited'`，未产生重试风暴）。因此 Yahoo 目前仅通过**适配器与 Mock 单元测试**，**并未完成 10 股实时数据交叉验证**；本轮自动化实盘对账仅由 **HKEX 官方每日报价单（6 个交易日/12 份文件，非完整历史）+ Tencent Finance + AKShare/Sina** 完成。  
+> 2. **本地产物未提交 Git:** DuckDB 数据库、原始 HTML/JSON/Parquet、试点 CSV 与报告文件均在 `.gitignore` 中排除；以下数值为本机实测记录，需在可用网络下重跑命令复现（受上游接口及 HKEX ~2 个月滚动窗口限制）。
 
 ---
 
-## 2. 整体试点对账结果（7,184 条证券-交易日）
+## 2. 整体试点对账结果（7,184 条证券-交易日，本机实测记录）
 
 | 源 / 层 | 行数 | 覆盖证券 | 日期范围 | 备注 |
 |---|---:|---:|---|---|
-| `hkex_daily_quotations` | 102,274 | 17,473 | `2026-12-14` ~ `2026-12-21` | 12 份官方 HTML（主板+GEM），含 `2,380` 条官方停牌记录 |
+| `hkex_daily_quotations` | 102,274 | 17,473 | `2026-12-14` ~ `2026-12-21` | 12 份官方 HTML（主板+GEM），含 `2,380` 条官方停牌记录；**不构成完整历史官方日 K** |
 | `tencent_finance` | 7,211 | 10 | `2020-07-15` ~ `2026-12-21` | `2024-01-02` 起 7,184 行 + `08218` 2020 合股窗口 27 行 |
 | `akshare_sina` | 4,942 | 10 | `2024-01-02` ~ `2026-12-21` | 省略零成交与纯碎股交易日 |
 | `canonical` (`policy_v1`) | 7,184 | 10 | `2024-01-02` ~ `2026-12-21` | `amount_coverage = 100%`，`non_session_rows = 0` |
@@ -52,7 +54,7 @@
 | `nominal_close_vs_trade_range` | 142 | 1.98% | `0.0` | 港交所名义收盘价位于日内成交区间外；Sina 保留真值，Tencent 将 `high`/`low` 截断包含 `close` |
 | `amount_scale_mismatch` | 111 | 1.55% | `0.0` | **111/111 全部在 `<= 50 HKD`（含 IEEE-754 浮点误差）内**，系 Tencent `0.01 万港元` 四舍五入量子所致 |
 | `consistent_zero_trade` | 24 | 0.33% | `0.0` | 双源均确认为零成交 |
-| `activity_conflict_zero_vs_positive` | **0** | **0.00%** | — | **零起真实整手成交有无冲突** |
+| `activity_conflict_zero_vs_positive` | **0** | **0.00%** | — | **Tencent 与 Sina 之间零起真实整手成交有无冲突** |
 
 按证券拆分明细：
 
@@ -71,14 +73,14 @@
 
 ---
 
-## 3. 五大悬案实证闭环
+## 3. 核查结果与未决边界
 
-### 悬案一：所谓“08218 连续 86 天疑似价格填充（2025-12-05 ~ 2026-05-06）”
+### 核查一：所谓“08218 连续 86 天疑似价格填充（2025-12-05 ~ 2026-05-06）”
 
-**结论：完全是后处理统计假象。**
+**准确结论：旧的“连续 86 天”属于统计口径错误；但 86 个疑似无成交日仍然存在，且与雪球（Xueqiu）报告的成交额冲突尚未完成独立验证。**
 
 在 `2025-12-05` 至 `2026-05-06` 的 **99 个 XHKG 官方交易日**内：
-- `possible_price_fill = True` 的行数恰为 **86 行**；
+- `possible_price_fill = True` 的行数恰为 **86 行**（Tencent 报零成交且 Sina 省略该 86 日）；
 - 但同时存在 **13 个正成交量活跃交易日**，且 Tencent 与 Sina 在全部 13 天完全一致！
 
 `2025-12-01` ~ `2026-05-15` 期间全部正成交日对照（共 16 天，其中 `2025-12-05` ~ `2026-05-06` 内占 **13 天**）：
@@ -105,11 +107,13 @@
 `PROJECT_HANDOFF.md` 旧统计之所以得出“连续 86 行”，是因为它直接在**已经 SQL 过滤掉正成交日的 `bar_quality_flags_*.csv`** 上按相邻行分组，把多段不相连的无成交期拼接在了一起。  
 在完整未过滤的 `08218` 序列（2024-01-01 ~ 2026-12-21）上，真正最长的连续 `possible_price_fill` 区间仅为 **37 个交易日**（`2024-10-24` ~ `2024-12-13`），其次为 31 日（`2025-05-12` ~ `2025-06-23` 与 `2026-01-28` ~ `2026-03-16`）。
 
+> **尚未解决的边界：** 旧交接文档记载用户曾在雪球页面观察到该区间“每天都有成交额”。由于目前**没有可机读的雪球逐日导出**，本报告**并未**完成雪球 vs Tencent/Sina 的程序化逐日对齐，因此**不能宣称雪球跨源冲突已经解决**。待获取雪球导出文件或该区间的第三方历史报价后需继续核验这 86 个日期。
+
 ---
 
-### 悬案二：Tencent 中 `amount_suspect_zero`（`volume > 0 AND amount == 0`）成因
+### 核查二：Tencent 中 `amount_suspect_zero`（`volume > 0 AND amount == 0`）成因
 
-**结论：全部系超小额碎股成交被 Tencent `0.01 万港元`（100 HKD）精度四舍五入为 `0.00` 所致。**
+**结论：在 10 股试点全部 14 条记录中，均系超小额碎股成交被 Tencent `0.01 万港元`（100 HKD）精度四舍五入为 `0.00` 所致。**
 
 整个 10 股试点 3 年间共出现 **14 条** `amount_suspect_zero`（**100% 为低于每手股数的碎股交易**，且 Sina 全部未收录这些纯碎股日）：
 
@@ -134,7 +138,7 @@
 
 ---
 
-### 悬案三：港交所名义收盘价（Nominal Close）与三源逐字对照
+### 核查三：港交所名义收盘价（Nominal Close）与三源逐字对照
 
 **结论：Sina 与 HKEX 官方报价单逐位一致；Tencent 会截断 `high`/`low` 以强制满足 `low <= close <= high`，并对 `amount` 取整。**
 
@@ -156,7 +160,7 @@
 
 ---
 
-### 悬案四：HKEX 官方 GEM 报价单对停牌与活跃零成交的权威区分
+### 核查四：HKEX 官方 GEM 报价单对停牌与活跃零成交的权威区分
 
 `2026-12-14` ~ `2026-12-21` 连续 6 个交易日的 HKEX 官方记录证明：
 
@@ -169,7 +173,7 @@
 
 ---
 
-### 悬案五：`08218` 2020-08-03「20 合 1」合股事件跨源核验
+### 核查五：`08218` 2020-08-03「20 合 1」合股事件跨源核验
 
 `corporate_action_events` 与原始未复权价格互相印证：
 
@@ -189,7 +193,7 @@ Tencent 原始未复权价格序列：`2020-07-31` 收盘 `0.027`（80,000 股�
 
 ## 4. 下游研究管线闭环验证
 
-在 `canonical/raw` 口径下，完整研究管线已跑通：
+在 `canonical/raw` 口径下，完整研究管线已跑通（且外部审计修复后 `build-labels` CLI 已正式接入 `HKEXCalendar` 与 `--max-entry-session-gap`，`daily_features` 与 `forward_labels` 仍按 `(source, adjustment_type)` 隔离）：
 - `daily_features`: **7,184** 行（10 只证券）
 - `forward_labels`: **21,552** 行（`10 / 20 / 30` 交易日窗口）
 - `event-study --source canonical --horizon 20`: 输出 `reports/event_study_latest.csv` 与 `.md`（9 组阈值配置）

@@ -75,13 +75,15 @@ Instrument type classification recognizes common simplified and traditional Chin
 
 ## Raw, normalized, and canonical prices
 
-Raw provider frames are archived as timestamped Parquet files (with large/non-JSON `raw_payload`, `raw_payloads`, and `corporate_actions` attrs stripped from Parquet metadata because they are persisted separately in JSON and `corporate_action_events`). Normalized observations are mirrored into `provider_daily_bars` retaining `provider_name`, `adjustment_type`, `currency`, `raw_file_path`, and `pulled_at`. Missing `amount` remains `NULL` — never synthesized as `close × volume`.
+Raw provider frames are archived as timestamped Parquet files (with large/non-JSON `raw_payload`, `raw_payloads`, and `corporate_actions` attrs stripped from Parquet metadata because they are persisted separately in JSON and `corporate_action_events`). HKEX Daily Quotations are archived as raw HTTP response bytes (`write_bytes`) so disk SHA-256 strictly matches `.meta.json` sidecars; revised `--force` responses are saved as versioned `<stem>__<sha12>.htm` siblings without overwriting earlier files.
 
-The `audit-bars` report syncs the `exchange_calendars` `XHKG` calendar into `trading_calendar` and reports `missing_exchange_sessions`, `non_session_rows`, `calendar_stale_close_rows`, `nominal_close_outside_hl_rows`, `zero_vol_pos_amount_rows`, `pos_vol_null_amount_rows`, and unbroken `max_possible_fill_run_len` computed over **all** rows prior to any flag filtering. HKEX nominal closes outside `[low, high]` are valid exchange microstructure observations (verified empirically on `08419` `2026-12-16`).
+Normalized observations are appended to the **append-only versioned** `provider_daily_bars` ledger (`observation_id`, `version_num`, `content_hash`, `raw_file_sha256`, `pulled_at`). Identical re-fetches are no-ops preserving the original `pulled_at`; upstream revisions (including reverts) append a new version. Reconciliation reads from the `provider_daily_bars_latest` view. Non-HKD and mixed-currency rows are excluded from `canonical_daily_bars` and `daily_bars (source='canonical')`, and `currency` is propagated into `daily_bars`. Rebuilding canonical bars atomically purges stale rows inside the reconciled scope (and any key transitioned to suspended, incomplete, or non-HKD) from `daily_bars`. Missing `amount` remains `NULL` — never synthesized as `close × volume`.
+
+The `audit-bars` report syncs the `exchange_calendars` `XHKG` calendar into `trading_calendar` (authoritative horizon in the installed package: `2006-12-22` to `2027-12-22`; dates outside are flagged `calendar_source='approx_mon_fri'`, `is_approximate=True`) and reports `calendar_is_approximate`, `missing_exchange_sessions`, `non_session_rows`, `calendar_stale_close_rows`, `nominal_close_outside_hl_rows`, `zero_vol_pos_amount_rows`, `pos_vol_null_amount_rows`, and unbroken `max_possible_fill_run_len` computed over **all** rows prior to any flag filtering. HKEX nominal closes outside `[low, high]` are valid exchange microstructure observations (verified empirically on `08419` `2026-12-16`).
 
 `daily_features` and `forward_labels` are scoped by `(source, adjustment_type)`. Corporate-action events are stored in `corporate_action_events`, while full total-return/adjusted label series remain a Phase 2 deliverable.
 
-Bar upserts are transactional and replace only exact stock/date keys returned by the provider. Repeated same-day/same-source universe snapshots are idempotently replaced.
+Bar upserts into `daily_bars` are transactional and replace only exact stock/date keys returned by the provider. Repeated same-day/same-source universe snapshots are idempotently replaced.
 
 ## No-lookahead and session-gap rules
 
@@ -89,8 +91,7 @@ Bar upserts are transactional and replace only exact stock/date keys returned by
 - Rolling amount/volume baselines exclude the current signal day.
 - Three-session turnover/volume ratios compare the current three-session block with the 20 sessions immediately preceding that block; numerator and baseline do not overlap.
 - Entry uses next observed session open and requires positive volume and positive open.
-- An entry gap greater than seven calendar days after the signal row (or exceeding optional `max_entry_session_gap` XHKG sessions) is marked `suspended_or_gap_entry`.
-- A gap greater than seven calendar days inside the forward window is marked `suspended_or_gap_window`.
+- `hkrocket build-labels` passes `HKEXCalendar()` and `max_entry_session_gap` (configured via `features.max_entry_session_gap`, default `5`, or `--max-entry-session-gap`) into `build_labels()`, marking entry or intra-window gaps exceeding that XHKG session threshold as `suspended_or_gap_entry` / `suspended_or_gap_window`. When calling `compute_labels_for_security()` directly without a calendar, a 7-calendar-day heuristic is used.
 - Official suspension status is read from `hkex_official_quotes.suspended`; zero-volume vendor rows alone are never promoted to confirmed suspensions.
 - Forward windows that have not fully elapsed are labeled `insufficient_future_window`.
 - Announcement and financial data are not part of v0.1/Phase 1. When added, join by actual publication/availability timestamp, not fiscal period end.

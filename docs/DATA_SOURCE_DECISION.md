@@ -89,25 +89,27 @@ The Webb-site CSV route additionally needs a real local download smoke test with
 
 The repository does not currently publish market data to GitHub Releases or run an automatic daily data job. Do not upload a market-data archive to Releases until the source's data redistribution terms, provenance/attribution and update integrity are clear. Once the local providers and historical listing map are validated, a scheduled workflow can run a small incremental update and publish a manifest/checksum; raw full-market files should not be committed to the source repository.
 
-## Current implementation status (Phase 0 & Phase 1 complete on `feature/phase0-phase1-data-engine`)
+## Current implementation status (Phase 0 & Phase 1 + audit remediation on `feature/phase0-phase1-data-engine`)
 
 Implemented and verified:
 - HKEX current-list reader with structured metadata capture (`Category`, `Board`, `Board Lot`, `ISIN`, `Currency`); **17,101** live securities synced (`2,815` `ordinary_candidate`).
-- `exchange_calendars` (`XHKG`) backed `trading_calendar` table with unbroken `max_possible_fill_run_len` and `calendar_stale_close` diagnostics.
-- Official HKEX Public Daily Quotations HTML archiver (`d{YYMMDD}e.htm` Main Board & `GEM/e_G{YYMMDD}.htm` GEM) with SHA-256 `.meta.json` sidecars, `--from-dir` offline replay, true `TRADING SUSPENDED` detection, resting bid/ask, board-lot `open`, and `D`-prefixed `odd_lot_volume`; **102,274** live rows archived across `2026-12-14`..`2026-12-21` (`2,380` suspended).
+- `exchange_calendars` (`XHKG`) backed `trading_calendar` table with `calendar_source` / `is_approximate` horizon provenance (installed authoritative horizon: `2006-12-22` to `2027-12-22`, strict `allow_approx=False` option), unbroken `max_possible_fill_run_len`, and `build-labels` CLI wiring for `--max-entry-session-gap` (default `5`).
+- Official HKEX Public Daily Quotations raw-byte HTML archiver (`d{YYMMDD}e.htm` Main Board & `GEM/e_G{YYMMDD}.htm` GEM) with disk-matching SHA-256 `.meta.json` sidecars, immutable versioned `--force` revisions, `--from-dir` offline replay (ISO-8859-1 raw bytes), true `TRADING SUSPENDED` detection, resting bid/ask, board-lot `open`, and `D`-prefixed `odd_lot_volume`; **102,274** live rows archived across `2026-12-14`..`2026-12-21` (`2,380` suspended, 6 sessions only — not full history).
 - Tencent Finance daily K-line (`row[8]` in `HKD 10,000` with `±50 HKD` rounding empirically verified, `row[6]` corporate-action parsing, fixed 2,000-bar paging).
 - AKShare / Sina daily K-line (exact `1 HKD` turnover and genuine HKEX nominal closes verified bit-for-bit against HKEX official quotations on `08419` `2026-12-15`..`2026-12-17`).
 - Sina `hfq.js`/`qfq.js` corporate-action factor ingestion (`corporate_action_events`, **1,937** live events on 10-stock pilot).
-- Yahoo Finance v8 chart JSON adapter (`yahoo_finance`, `4-digit <10000 / 5-digit >=10000` `.HK` rule, `amount=NULL`, `events=div,splits`, `HTTP 429` circuit-breaking verified live on shared cloud IP).
-- Immutable `provider_daily_bars`, `cross_source_audit`, and versioned `canonical_daily_bars` (`policy_v1`) + source-scoped `daily_features` / `forward_labels`.
+- Yahoo Finance v8 chart JSON adapter (`yahoo_finance`, `4-digit <10000 / 5-digit >=10000` `.HK` rule, `amount=NULL`, `events=div,splits`, `HTTP 429` circuit-breaking). Adapter & mocked tests pass; live 10-stock cross-check was blocked by HTTP 429 on this VM IP.
+- Append-only versioned `provider_daily_bars` (`observation_id`, `version_num`, `content_hash`, `raw_file_sha256`, legacy migration) + `provider_daily_bars_latest` view, `cross_source_audit`, and versioned `canonical_daily_bars` (`policy_v1`) with strict non-HKD/mixed-currency exclusion, atomic purge on suspension/exclusion, and `currency` propagated to `daily_bars`.
 - Offline Webb-site `stockListings` and per-issue daily quote CSV importers.
 - Eastmoney, optional TickFlow, and local Stooq archive adapters.
-- `ruff` clean and `pytest` passing (91 tests).
+- `ruff` clean and `pytest` passing (**96 tests**).
 
 Not yet implemented/validated (Phase 2+):
-- Obtaining/importing the full Webb-site dump at scale and joining its `issueID` history to the OHLCV research panel (survivorship bias remains).
-- Applying `corporate_action_events` to produce fully adjusted/total-return price & label series.
+- Programmatic daily alignment of a machine-readable Xueqiu export for `08218` (`2025-12-05`..`2026-05-06`).
 - Yahoo Finance live multi-stock cross-check from an unthrottled residential/local IP.
+- Obtaining/importing the full Webb-site dump at scale and joining its `issueID` history to the OHLCV research panel (survivorship bias remains).
+- Authoritative pre-2006 / post-2027 HKEX trading calendar source beyond `exchange_calendars`'s built-in horizon.
+- Applying `corporate_action_events` to produce fully adjusted/total-return price & label series.
 - CCASS shareholding concentration, HKEXnews filing catalysts, Triple-Barrier labels (`MFE-first`/`MAE-first`), and purged walk-forward validation.
 - Unattended scheduled archival workflow (recommended for keeping HKEX Daily Quotations permanently inside the ~2-month rolling window).
 
