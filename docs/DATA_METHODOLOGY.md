@@ -65,7 +65,7 @@ Instrument type classification recognizes common simplified and traditional Chin
 
 ## Raw and normalized prices
 
-Raw provider frames are archived as timestamped Parquet files. Normalized rows keep adjustment type, logical source, actual provider and pull timestamp. Missing amount remains NULL. Turnover-rate units are retained as supplied but are not used in v0.1 core features until verified.
+Raw provider frames are archived as timestamped Parquet files. Normalized rows keep adjustment type, logical source, actual provider and pull timestamp. Missing amount remains NULL. Turnover-rate units are retained as supplied but are not used in v0.1 core features until verified. The bar audit emits diagnostic flags for zero-volume/zero-amount rows, unchanged closes versus the previous observed row, their intersection (possible price-fill candidates), and positive-volume/zero-amount rows. These flags do not alter or delete raw observations; previous observed row is not guaranteed to be the prior exchange session.
 
 Corporate actions are not fully modeled in v0.1. MFE/MAE labels use the selected provider adjustment type and are provisional until corporate actions are resolved and a consistent total-return/executable price convention is chosen.
 

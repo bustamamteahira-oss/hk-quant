@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import time
 from datetime import date, timedelta
+from pathlib import Path
 
 import pandas as pd
 
@@ -17,6 +18,7 @@ from .common import (
     provider_storage_name,
     sync_universe,
 )
+from .validation import read_codes_file, validate_candidate_codes
 
 LOG = logging.getLogger(__name__)
 
@@ -29,12 +31,18 @@ def backfill_bars(
     settings: Settings, source: str = "auto", start_date: date = date(2000, 1, 1),
     end_date: date | None = None, limit: int | None = None, include_unknown: bool = True,
     force: bool = False, retry_failed: bool = False,
+    codes_file: str | Path | None = None,
 ) -> dict[str, int]:
     source = normalize_source_name(source)
     end_date = end_date or hong_kong_today()
+    if codes_file is not None and limit is not None:
+        raise ValueError("--limit cannot be combined with --codes-file")
     with DuckDBStore(settings.db_path, settings.raw_dir) as store:
-        codes = store.get_universe(include_unknown=include_unknown)
-    if not codes:
+        if codes_file is not None:
+            codes = validate_candidate_codes(store, read_codes_file(codes_file))
+        else:
+            codes = store.get_universe(include_unknown=include_unknown)
+    if not codes and codes_file is None:
         sync_universe(settings, source)
         with DuckDBStore(settings.db_path, settings.raw_dir) as store:
             codes = store.get_universe(include_unknown=include_unknown)

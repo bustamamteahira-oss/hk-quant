@@ -3,12 +3,14 @@ from __future__ import annotations
 import argparse
 import logging
 from datetime import date
+from pathlib import Path
 
 import pandas as pd
 
 from .config import hong_kong_today, load_settings
 from .features.price_volume import compute_features_for_security
-from .ingestion import audit_bars, backfill_bars, import_webbsite_quotes, import_webbsite_registry, sync_universe, update_daily
+from .ingestion import audit_bars, backfill_bars, create_validation_batch, import_webbsite_quotes, import_webbsite_registry, read_codes_file, sync_universe, update_daily
+from .ingestion.validation import validate_candidate_codes
 from .ingestion.common import normalize_source_name, provider_storage_name
 from .labels.mfe_mae import compute_labels_for_security
 from .providers.base import RateLimitError
@@ -51,7 +53,18 @@ def build_parser() -> argparse.ArgumentParser:
     backfill.add_argument("--exclude-unknown", action="store_true", help="Use only classified ordinary candidates")
     backfill.add_argument("--force", action="store_true")
     backfill.add_argument("--retry-failed", action="store_true")
+    backfill.add_argument("--codes-file", default=None, help="CSV manifest with a stock_code column")
     backfill.add_argument("--dry-run", action="store_true")
+
+    batch = sub.add_parser(
+        "prepare-validation-batch",
+        help="Create a reproducible, board-stratified ordinary-equity validation manifest",
+    )
+    batch.add_argument("--size", type=int, default=50)
+    batch.add_argument("--seed", type=int, default=20261222)
+    batch.add_argument("--output", default=None)
+    batch.add_argument("--include-existing-bars", action="store_true")
+    batch.add_argument("--dry-run", action="store_true")
 
     update = sub.add_parser("update-daily", help="Refresh current universe and recent bars")
     update.add_argument("--source", choices=SOURCE_CHOICES, default=None)
@@ -61,6 +74,7 @@ def build_parser() -> argparse.ArgumentParser:
     audit = sub.add_parser("audit-bars", help="Write bar coverage and data-quality reports")
     audit.add_argument("--source", choices=SOURCE_CHOICES, default=None)
     audit.add_argument("--sample-size", type=int, default=50)
+    audit.add_argument("--codes-file", default=None, help="Audit only securities in this CSV manifest")
     audit.add_argument("--dry-run", action="store_true")
 
     features = sub.add_parser("build-features", help="Build price/volume features")
@@ -145,6 +159,31 @@ def _run(args: argparse.Namespace) -> int:
         )
         return 0
 
+    if args.command == "prepare-validation-batch":
+        if args.size <= 0:
+            raise SystemExit("--size must be positive")
+        result = create_validation_batch(
+            settings,
+            size=args.size,
+            seed=args.seed,
+            output_path=args.output,
+            include_existing_bars=args.include_existing_bars,
+            dry_run=args.dry_run,
+        )
+        action = "Would create" if args.dry_run else "Created"
+        distribution = ", ".join(
+            f"{key}={value}" for key, value in sorted(result["board_counts"].items())
+        )
+        print(
+            f"{action} validation batch: {result['size']} securities "
+            f"({distribution}); seed={result['seed']}; "
+            f"excluded existing={result['excluded_existing_bars']}; "
+            f"selection={result['selection_basis']}."
+        )
+        if not args.dry_run:
+            print(f"Wrote {result['output_path']}")
+        return 0
+
     if args.command == "sync-universe":
         source = _selected_source(args, settings)
         if args.dry_run:
@@ -160,9 +199,16 @@ def _run(args: argparse.Namespace) -> int:
         end_date = args.end or hong_kong_today()
         if args.limit is not None and args.limit <= 0:
             raise SystemExit("--limit must be positive")
+        if args.codes_file and args.limit is not None:
+            raise SystemExit("--limit cannot be combined with --codes-file")
         if args.dry_run:
-            with DuckDBStore(settings.db_path, settings.raw_dir) as store:
-                codes = store.get_universe(include_unknown=not args.exclude_unknown)
+            if args.codes_file:
+                manifest_codes = read_codes_file(args.codes_file)
+                with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+                    codes = validate_candidate_codes(store, manifest_codes)
+            else:
+                with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+                    codes = store.get_universe(include_unknown=not args.exclude_unknown)
             count = min(len(codes), args.limit) if args.limit else len(codes)
             print(f"Would backfill {count:,} securities from {start_date} to {end_date} using {source}.")
             return 0
@@ -170,6 +216,7 @@ def _run(args: argparse.Namespace) -> int:
             settings, source=source, start_date=start_date, end_date=end_date,
             limit=args.limit, include_unknown=not args.exclude_unknown,
             force=args.force, retry_failed=args.retry_failed,
+            codes_file=args.codes_file,
         )
         print(counts)
         return 0 if counts["failed"] == 0 and counts.get("rate_limited", 0) == 0 else 2
@@ -189,14 +236,32 @@ def _run(args: argparse.Namespace) -> int:
         source_name = _provider_name(_selected_source(args, settings))
         adjustment_type = settings.adjustment or "raw"
         if args.dry_run:
-            print(f"Would audit {source_name}/{adjustment_type} bars and sample {args.sample_size} securities.")
+            if args.codes_file:
+                manifest_codes = read_codes_file(args.codes_file)
+                with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+                    manifest_codes = validate_candidate_codes(store, manifest_codes)
+                print(
+                    f"Would audit {source_name}/{adjustment_type} bars for "
+                    f"{len(manifest_codes)} manifest securities."
+                )
+            else:
+                print(f"Would audit {source_name}/{adjustment_type} bars and sample {args.sample_size} securities.")
             return 0
+        stock_codes = None
+        report_tag = None
+        if args.codes_file:
+            manifest_codes = read_codes_file(args.codes_file)
+            with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+                stock_codes = validate_candidate_codes(store, manifest_codes)
+            report_tag = Path(args.codes_file).stem
         summary = audit_bars(
             settings, sample_size=args.sample_size, source=source_name,
-            adjustment_type=adjustment_type,
+            adjustment_type=adjustment_type, stock_codes=stock_codes,
+            report_tag=report_tag,
         )
         print(summary)
-        print(f"Wrote {settings.reports_dir / 'data_quality_latest.md'}")
+        report_name = f"data_quality_{report_tag}.md" if report_tag else "data_quality_latest.md"
+        print(f"Wrote {settings.reports_dir / report_name}")
         return 0
 
     if args.command == "build-features":

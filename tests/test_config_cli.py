@@ -85,3 +85,26 @@ def test_data_dir_environment_override_relocates_database_and_raw_dir(tmp_path, 
     assert settings.db_path == root / "research.duckdb"
     assert settings.raw_dir == root / "raw"
     assert settings.reports_dir == root / "reports"
+
+
+
+def test_validation_batch_and_manifest_scoped_cli_arguments():
+    parser = build_parser()
+    batch = parser.parse_args([
+        "prepare-validation-batch", "--size", "50", "--seed", "20261222"
+    ])
+    assert batch.command == "prepare-validation-batch"
+    assert batch.size == 50
+    assert batch.seed == 20261222
+
+    backfill = parser.parse_args([
+        "backfill-bars", "--codes-file", "reports/validation_batch_50.csv",
+        "--source", "auto",
+    ])
+    assert backfill.codes_file == "reports/validation_batch_50.csv"
+
+    audit = parser.parse_args([
+        "audit-bars", "--codes-file", "reports/validation_batch_50.csv",
+        "--source", "auto",
+    ])
+    assert audit.codes_file == "reports/validation_batch_50.csv"

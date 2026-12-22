@@ -71,7 +71,7 @@ hkrocket status
 | `import-webbsite-registry --file PATH` | 导入用户提供的 Webb-site stockListings CSV（先用 `--dry-run`） |
 | `import-webbsite-quotes --file PATH --issue-id ID` | 导入单只历史证券的 Webb-site 日线 CSV（不含开盘价） |
 
-所有数据命令接受 --source auto、tencent、sina、eastmoney、tickflow、stooq、369，也兼容 provider 全名。默认来源为 auto，按 Tencent → Sina → Eastmoney → TickFlow 顺序自动回退。TickFlow 是可选依赖；不安装时会自动跳过。Stooq 只读取本地归档，不访问网络。
+所有数据命令接受 --source auto、tencent、sina、eastmoney、tickflow、stooq、369，也兼容 provider 全名。默认来源为 auto，按 Sina → Eastmoney → TickFlow → Tencent 顺序自动回退；候选源均须先通过 OHLC 校验，成交额缺失时保留 NULL。TickFlow 是可选依赖；不安装时会自动跳过。Stooq 只读取本地归档，不访问网络。
 
 sync-universe 默认下载 HKEX 官方当前证券清单；如官方表格不可用，则退回 Sina 当前证券列表。HKEX 表格里出现的 Category、Board、Board Lot、ISIN、Currency 字段会保留。
 
@@ -126,4 +126,4 @@ pytest
 7. \`update-daily\` 面向当前股票池，建议收盘后运行，不是实时行情服务。
 8. 事件研究是描述性样本内统计，不是 walk-forward 模型验证。
 
-更多设计见 [开发规格](docs/DEVELOPMENT_SPEC_v0.1.md) 和 [数据方法](docs/DATA_METHODOLOGY.md)。
+50 只证券独立验证批次的生成、清单回填和批次级审计见 [验证批次操作说明](docs/VALIDATION_BATCH.md)。更多设计见 [开发规格](docs/DEVELOPMENT_SPEC_v0.1.md) 和 [数据方法](docs/DATA_METHODOLOGY.md)。
