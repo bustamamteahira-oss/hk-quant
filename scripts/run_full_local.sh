@@ -484,14 +484,38 @@ with DuckDBStore(settings.db_path, settings.raw_dir) as store:
     )
     report_check("canonical_daily_bars 仅含 HKD (无未知/外币泄漏)", bad_ccy)
 
-    bad_susp = int(
+    susp_markers = int(
         store.query_df(
             "SELECT COUNT(*) AS n FROM canonical_daily_bars "
             "WHERE adjustment_type = ? AND policy_version = ? AND COALESCE(suspended, FALSE)",
             [adj, policy_version],
         ).iloc[0, 0]
     )
-    report_check("canonical_daily_bars 无确认停牌行", bad_susp)
+    bad_susp_price = int(
+        store.query_df(
+            "SELECT COUNT(*) AS n FROM canonical_daily_bars "
+            "WHERE adjustment_type = ? AND policy_version = ? AND COALESCE(suspended, FALSE) "
+            "AND (open IS NOT NULL OR high IS NOT NULL OR low IS NOT NULL OR close IS NOT NULL)",
+            [adj, policy_version],
+        ).iloc[0, 0]
+    )
+    bad_susp_leak = int(
+        store.query_df(
+            "SELECT COUNT(*) AS n FROM daily_bars d "
+            "JOIN canonical_daily_bars c "
+            "  ON d.stock_code = c.stock_code AND d.trade_date = c.trade_date "
+            "  AND d.adjustment_type = c.adjustment_type "
+            "  AND COALESCE(d.policy_version, '') = c.policy_version "
+            "WHERE d.source = 'canonical' AND c.adjustment_type = ? AND c.policy_version = ? "
+            "  AND COALESCE(c.suspended, FALSE)",
+            [adj, policy_version],
+        ).iloc[0, 0]
+    )
+    report_check(
+        "停牌审计行无伪造 OHLC 且零泄漏进 daily_bars(canonical)",
+        bad_susp_price + bad_susp_leak,
+        f"suspended_markers={susp_markers:,}, non_null_ohlc={bad_susp_price:,}, leaked={bad_susp_leak:,}",
+    )
 
     cal = HKEXCalendar()
     canon_dates = store.query_df(
