@@ -169,7 +169,9 @@ def test_provider_daily_bars_append_only_versions_and_legacy_migration(tmp_path)
             "open": 100.0, "high": 102.0, "low": 99.0, "close": 101.0,
             "volume": 1000, "amount": 101000.0, "turnover_rate": 0.1, "suspended": False,
         }])
-        assert store.save_provider_bars(same, "tencent_finance", "raw", raw_file_path=str(raw_file)) == 0
+        assert store.save_provider_bars(
+            same, "tencent_finance", "raw", currency="HKD", raw_file_path=str(raw_file)
+        ) == 0
         after_same = store.query_df("SELECT version_num, pulled_at FROM provider_daily_bars")
         assert len(after_same) == 1
         assert after_same.iloc[0]["pulled_at"] == orig_pulled
@@ -178,10 +180,14 @@ def test_provider_daily_bars_append_only_versions_and_legacy_migration(tmp_path)
         time.sleep(0.01)
         rev = same.copy()
         rev["close"] = 101.5
-        assert store.save_provider_bars(rev, "tencent_finance", "raw", raw_file_path=str(raw_file)) == 1
+        assert store.save_provider_bars(
+            rev, "tencent_finance", "raw", currency="HKD", raw_file_path=str(raw_file)
+        ) == 1
 
         # Reverting back to 101.0 appends version 3 (history preserved).
-        assert store.save_provider_bars(same, "tencent_finance", "raw", raw_file_path=str(raw_file)) == 1
+        assert store.save_provider_bars(
+            same, "tencent_finance", "raw", currency="HKD", raw_file_path=str(raw_file)
+        ) == 1
 
         hist = store.query_df(
             "SELECT version_num, close FROM provider_daily_bars ORDER BY version_num"
@@ -289,3 +295,201 @@ def test_save_canonical_bars_direct_transition_to_suspended_clears_daily_bar(tmp
         assert store.query_df("SELECT * FROM daily_bars WHERE source = 'canonical'").empty
         canon = store.query_df("SELECT suspended FROM canonical_daily_bars")
         assert len(canon) == 1 and bool(canon.iloc[0]["suspended"]) is True
+
+
+def test_cross_source_audit_isolated_by_adjustment_type(tmp_path):
+    settings = _settings(tmp_path)
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        store.save_universe(
+            pd.DataFrame({
+                "stock_code": ["00700"], "name": ["TENCENT"], "board": ["Main Board"],
+                "instrument_type": ["ordinary_candidate"], "board_lot": pd.Series([100], dtype="Int64"),
+                "currency": ["HKD"],
+            }),
+            date(2026, 12, 21), "hkex_securities_list", "current_survivors_backfill",
+        )
+        raw_bar = pd.DataFrame([{
+            "stock_code": "00700", "trade_date": date(2026, 12, 18),
+            "open": 400.0, "high": 405.0, "low": 398.0, "close": 402.0,
+            "volume": 10000, "amount": 4020000.0, "turnover_rate": 0.1,
+        }])
+        qfq_bar = raw_bar.copy()
+        qfq_bar["close"] = 380.0
+        store.save_bars(raw_bar, "tencent_finance", "raw", provider_used="tencent_finance", currency="HKD")
+        store.save_bars(qfq_bar, "tencent_finance", "qfq", provider_used="tencent_finance", currency="HKD")
+
+    reconcile_bars(settings, stock_codes=["00700"], adjustment_type="raw", build_canonical=True, report_tag="r")
+    reconcile_bars(settings, stock_codes=["00700"], adjustment_type="qfq", build_canonical=True, report_tag="q")
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        aud = store.query_df(
+            "SELECT adjustment_type, close_min FROM cross_source_audit ORDER BY adjustment_type"
+        )
+        assert aud["adjustment_type"].tolist() == ["qfq", "raw"]
+        assert aud["close_min"].tolist() == [380.0, 402.0]
+
+
+def test_zero_amount_vs_positive_amount_conflict_and_upgrade(tmp_path):
+    settings = _settings(tmp_path)
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        store.save_universe(
+            pd.DataFrame({
+                "stock_code": ["08218"], "name": ["ECHO"], "board": ["GEM"],
+                "instrument_type": ["ordinary_candidate"], "board_lot": pd.Series([12000], dtype="Int64"),
+                "currency": ["HKD"],
+            }),
+            date(2026, 12, 21), "hkex_securities_list", "current_survivors_backfill",
+        )
+        # Sina (primary priority) reports suspicious amount=0 on positive board-lot volume;
+        # Tencent reports matching volume with positive amount=2000.
+        sina_bad = pd.DataFrame([{
+            "stock_code": "08218", "trade_date": date(2026, 12, 18),
+            "open": 0.10, "high": 0.10, "low": 0.10, "close": 0.10,
+            "volume": 20000, "amount": 0.0, "turnover_rate": 0.01,
+        }])
+        tc_good = pd.DataFrame([{
+            "stock_code": "08218", "trade_date": date(2026, 12, 18),
+            "open": 0.10, "high": 0.10, "low": 0.10, "close": 0.10,
+            "volume": 20000, "amount": 2000.0, "turnover_rate": 0.01,
+        }])
+        store.save_bars(sina_bad, "akshare_sina", "raw", provider_used="akshare_sina", currency="HKD")
+        store.save_bars(tc_good, "tencent_finance", "raw", provider_used="tencent_finance", currency="HKD")
+
+    summary = reconcile_bars(settings, stock_codes=["08218"], build_canonical=True, report_tag="amt")
+    assert summary["conflict_counts"].get("amount_conflict_zero_vs_positive") == 1
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        canon = store.query_df(
+            "SELECT primary_provider, amount_provider, amount, primary_observation_id, amount_observation_id, selection_reason "
+            "FROM canonical_daily_bars"
+        )
+        row = canon.iloc[0]
+        assert row["primary_provider"] == "akshare_sina"
+        assert row["amount_provider"] == "tencent_finance"
+        assert float(row["amount"]) == 2000.0
+        assert row["primary_observation_id"] != row["amount_observation_id"]
+        assert "amount_upgrade_from_tencent_finance" in row["selection_reason"]
+
+
+def test_canonical_preserves_multiple_policy_versions_and_observation_ids(tmp_path):
+    settings = _settings(tmp_path)
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        store.save_universe(
+            pd.DataFrame({
+                "stock_code": ["00700"], "name": ["TENCENT"], "board": ["Main Board"],
+                "instrument_type": ["ordinary_candidate"], "board_lot": pd.Series([100], dtype="Int64"),
+                "currency": ["HKD"],
+            }),
+            date(2026, 12, 21), "hkex_securities_list", "current_survivors_backfill",
+        )
+        bar = pd.DataFrame([{
+            "stock_code": "00700", "trade_date": date(2026, 12, 18),
+            "open": 400.0, "high": 405.0, "low": 398.0, "close": 402.0,
+            "volume": 10000, "amount": 4020000.0, "turnover_rate": 0.1,
+        }])
+        store.save_bars(bar, "tencent_finance", "raw", provider_used="tencent_finance", currency="HKD")
+        obs_id = store.query_df("SELECT observation_id FROM provider_daily_bars_latest").iloc[0, 0]
+
+    reconcile_bars(settings, stock_codes=["00700"], policy_version="policy_v1", build_canonical=True, report_tag="v1")
+    reconcile_bars(settings, stock_codes=["00700"], policy_version="policy_v2", build_canonical=True, report_tag="v2")
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        canon = store.query_df(
+            "SELECT policy_version, primary_observation_id, primary_version_num "
+            "FROM canonical_daily_bars ORDER BY policy_version"
+        )
+        assert canon["policy_version"].tolist() == ["policy_v1", "policy_v2"]
+        assert canon["primary_observation_id"].tolist() == [obs_id, obs_id]
+        assert canon["primary_version_num"].tolist() == [1, 1]
+
+
+def test_raw_file_sha_change_appends_version_and_migration_handles_nan(tmp_path):
+    import duckdb
+
+    db_path = tmp_path / "nan_legacy.duckdb"
+    raw_dir = tmp_path / "raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    conn = duckdb.connect(str(db_path))
+    conn.execute("""
+        CREATE TABLE provider_daily_bars (
+            provider_name VARCHAR NOT NULL,
+            stock_code VARCHAR NOT NULL,
+            trade_date DATE NOT NULL,
+            adjustment_type VARCHAR NOT NULL DEFAULT 'raw',
+            currency VARCHAR,
+            open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, adj_close DOUBLE,
+            volume BIGINT, amount DOUBLE, turnover_rate DOUBLE, suspended BOOLEAN,
+            raw_file_path VARCHAR, logical_source VARCHAR, pulled_at TIMESTAMP NOT NULL,
+            PRIMARY KEY (provider_name, stock_code, trade_date, adjustment_type)
+        )
+    """)
+    conn.execute("""
+        INSERT INTO provider_daily_bars VALUES (
+            'tencent_finance', '00700', DATE '2026-12-18', 'raw', NULL,
+            400.0, 405.0, 398.0, 402.0, NULL, 1000, 402000.0, 0.1, FALSE,
+            NULL, 'tencent_finance', TIMESTAMP '2026-12-18 09:00:00'
+        )
+    """)
+    conn.close()
+
+    file_v1 = raw_dir / "v1.json"
+    file_v2 = raw_dir / "v2.json"
+    file_v1.write_bytes(b'{"payload":"v1"}')
+    file_v2.write_bytes(b'{"payload":"v2"}')
+
+    with DuckDBStore(db_path, raw_dir) as store:
+        mig = store.query_df("SELECT currency, raw_file_path, raw_file_sha256 FROM provider_daily_bars")
+        assert len(mig) == 1
+        assert pd.isna(mig.iloc[0]["currency"])
+        assert pd.isna(mig.iloc[0]["raw_file_sha256"])
+
+        same_bar = pd.DataFrame([{
+            "stock_code": "00700", "trade_date": date(2026, 12, 18),
+            "open": 400.0, "high": 405.0, "low": 398.0, "close": 402.0,
+            "volume": 1000, "amount": 402000.0, "turnover_rate": 0.1, "suspended": False,
+        }])
+        # Same normalized OHLCV with v1 raw file SHA appends version 2 (raw SHA changed NULL -> v1).
+        assert store.save_provider_bars(same_bar, "tencent_finance", "raw", raw_file_path=str(file_v1)) == 1
+        # Exact same normalized OHLCV and exact same raw file SHA is a no-op.
+        assert store.save_provider_bars(same_bar, "tencent_finance", "raw", raw_file_path=str(file_v1)) == 0
+        # Same normalized OHLCV with DIFFERENT raw file SHA appends version 3.
+        assert store.save_provider_bars(same_bar, "tencent_finance", "raw", raw_file_path=str(file_v2)) == 1
+        hist = store.query_df("SELECT version_num, raw_file_path FROM provider_daily_bars ORDER BY version_num")
+        assert hist["version_num"].tolist() == [1, 2, 3]
+        assert hist.iloc[2]["raw_file_path"] == str(file_v2)
+
+
+def test_reconcile_purges_missing_or_empty_codes_and_blocks_unknown_currency(tmp_path):
+    settings = _settings(tmp_path)
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        # Unknown currency security (no security_master entry, currency=None everywhere).
+        unk_bar = pd.DataFrame([{
+            "stock_code": "09998", "trade_date": date(2026, 12, 18),
+            "open": 1.0, "high": 1.1, "low": 0.9, "close": 1.0,
+            "volume": 1000, "amount": 1000.0, "turnover_rate": 0.01,
+        }])
+        store.save_bars(unk_bar, "tencent_finance", "raw", provider_used="tencent_finance", currency=None)
+
+        # Seed a stale canonical bar for 09999 (which has NO provider observations).
+        stale_canon = pd.DataFrame([{
+            "stock_code": "09999", "trade_date": date(2026, 12, 18), "adjustment_type": "raw",
+            "policy_version": "policy_v1", "currency": "HKD", "open": 2.0, "high": 2.1, "low": 1.9,
+            "close": 2.0, "volume": 5000, "amount": 10000.0, "turnover_rate": 0.01,
+            "suspended": False, "is_zero_trade": False, "is_odd_lot_only": False,
+            "nominal_close_outside_hl": False, "primary_provider": "tencent_finance",
+            "amount_provider": "tencent_finance", "selection_reason": "seed",
+        }])
+        store.save_canonical_bars(stale_canon, policy_version="policy_v1")
+
+    # Partial missing code (09999 absent from provider_daily_bars) + unknown currency (09998).
+    res = reconcile_bars(settings, stock_codes=["09998", "09999"], build_canonical=True, report_tag="unk")
+    assert res["skipped_non_hkd"] == 1
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        assert store.query_df("SELECT * FROM canonical_daily_bars").empty
+        assert store.query_df("SELECT * FROM daily_bars WHERE source = 'canonical'").empty
+
+        # Re-seed 09999 and reconcile when pbars is completely empty.
+        store.save_canonical_bars(stale_canon, policy_version="policy_v1")
+        assert len(store.query_df("SELECT * FROM canonical_daily_bars")) == 1
+    res_empty = reconcile_bars(settings, stock_codes=["09999"], build_canonical=True, report_tag="emp")
+    assert res_empty["rows_audited"] == 0
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        assert store.query_df("SELECT * FROM canonical_daily_bars").empty
+        assert store.query_df("SELECT * FROM daily_bars WHERE source = 'canonical'").empty

@@ -256,11 +256,8 @@ def fetch_and_store_one(
                 "adj_close": pd.to_numeric(raw["adj_close"], errors="coerce"),
             }).dropna(subset=["trade_date"]).drop_duplicates("trade_date", keep="last")
             bars = bars.merge(adj_map, on="trade_date", how="left")
-        currency = str(
-            raw.attrs.get("currency")
-            or store.get_security_currency(code)
-            or "HKD"
-        ).strip().upper()
+        raw_ccy = raw.attrs.get("currency") or store.get_security_currency(code)
+        currency = None if raw_ccy is None or pd.isna(raw_ccy) else (str(raw_ccy).strip().upper() or None)
         inserted = store.save_bars(
             bars,
             provider.name,

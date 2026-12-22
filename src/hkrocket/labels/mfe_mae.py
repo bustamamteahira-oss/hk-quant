@@ -9,6 +9,7 @@ from ..calendar import HKEXCalendar
 LABEL_COLUMNS = [
     "stock_code", "signal_date", "horizon", "entry_date", "entry_price", "mfe", "mae",
     "days_to_20pct", "days_to_30pct", "days_to_50pct", "label_status", "price_basis",
+    "window_end_date", "window_obs_count", "window_span_sessions", "window_mode",
 ]
 
 
@@ -32,6 +33,160 @@ def price_basis_label(adjustment_type: str | None) -> tuple[str, str]:
     return norm, f"complete_{norm}"
 
 
+def _compute_labels_xhkg_sessions(
+    *,
+    codes: np.ndarray,
+    date_values: np.ndarray,
+    opens: np.ndarray,
+    highs: np.ndarray,
+    lows: np.ndarray,
+    volumes: np.ndarray,
+    horizons: tuple[int, ...],
+    price_basis: str,
+    complete_status: str,
+    calendar: HKEXCalendar,
+    max_entry_session_gap: int | None,
+) -> pd.DataFrame:
+    n_rows = len(codes)
+    valid_dates = [d for d in date_values if d is not None and not pd.isna(d)]
+    if not valid_dates:
+        return pd.DataFrame(columns=LABEL_COLUMNS)
+
+    min_d, max_d = min(valid_dates), max(valid_dates)
+    cal_frame = calendar.build_calendar_frame(min_d, max_d)
+    date_to_sidx = dict(zip(cal_frame["trade_date"], cal_frame["session_index"]))
+    sidx_to_date = dict(zip(cal_frame["session_index"], cal_frame["trade_date"]))
+
+    # Map dates onto monotonic global XHKG session indices.
+    cal_dates_sorted = cal_frame["trade_date"].tolist()
+    sidx_arr = np.full(n_rows, -10**9, dtype="int64")
+    date_valid_mask = np.zeros(n_rows, dtype=bool)
+    from bisect import bisect_right
+
+    for i, d in enumerate(date_values):
+        if d is None or pd.isna(d):
+            continue
+        date_valid_mask[i] = True
+        if d in date_to_sidx:
+            sidx_arr[i] = int(date_to_sidx[d])
+        elif cal_dates_sorted:
+            pos = bisect_right(cal_dates_sorted, d) - 1
+            if pos >= 0:
+                sidx_arr[i] = int(date_to_sidx[cal_dates_sorted[pos]])
+            else:
+                sidx_arr[i] = int(date_to_sidx[cal_dates_sorted[0]]) - 1
+
+    max_sidx = int(sidx_arr[date_valid_mask].max()) if date_valid_mask.any() else -10**9
+    outputs: list[pd.DataFrame] = []
+
+    for horizon in sorted({int(value) for value in horizons}):
+        if horizon <= 0:
+            raise ValueError("horizons must be positive integers")
+        entry_dates: list[object] = [None] * n_rows
+        entry_prices = np.full(n_rows, np.nan, dtype="float64")
+        mfe_arr = np.full(n_rows, np.nan, dtype="float64")
+        mae_arr = np.full(n_rows, np.nan, dtype="float64")
+        d20 = np.full(n_rows, np.nan, dtype="float64")
+        d30 = np.full(n_rows, np.nan, dtype="float64")
+        d50 = np.full(n_rows, np.nan, dtype="float64")
+        statuses = ["insufficient_future_window"] * n_rows
+        win_end_dates: list[object] = [None] * n_rows
+        win_obs_counts = np.full(n_rows, np.nan, dtype="float64")
+        win_span_sessions = np.full(n_rows, np.nan, dtype="float64")
+
+        for i in range(n_rows - 1):
+            if not date_valid_mask[i] or not date_valid_mask[i + 1]:
+                continue
+            entry_pos = i + 1
+            e_date = date_values[entry_pos]
+            e_price = opens[entry_pos]
+            e_vol = volumes[entry_pos]
+            e_sidx = int(sidx_arr[entry_pos])
+            s_sidx = int(sidx_arr[i])
+            target_end_sidx = e_sidx + horizon - 1
+
+            # Require the dataset span to have elapsed through the full fixed XHKG horizon.
+            if max_sidx < target_end_sidx:
+                continue
+
+            entry_dates[i] = e_date
+            entry_prices[i] = e_price
+            win_end_dates[i] = sidx_to_date.get(target_end_sidx)
+            win_span_sessions[i] = float(horizon)
+
+            if max_entry_session_gap is not None and (e_sidx - s_sidx) > max_entry_session_gap:
+                statuses[i] = "suspended_or_gap_entry"
+                continue
+
+            if not (np.isfinite(e_price) and e_price > 0 and np.isfinite(e_vol) and e_vol > 0):
+                statuses[i] = "entry_not_tradable_or_invalid"
+                continue
+
+            # Slice strictly by XHKG session index [e_sidx, e_sidx + horizon - 1].
+            start_p = int(np.searchsorted(sidx_arr, e_sidx, side="left"))
+            end_p = int(np.searchsorted(sidx_arr, target_end_sidx, side="right"))
+            start_p = max(start_p, entry_pos)
+            win_obs_counts[i] = float(max(0, end_p - start_p))
+            if end_p <= start_p:
+                statuses[i] = "suspended_or_gap_window"
+                continue
+
+            win_sidx = sidx_arr[start_p:end_p]
+            win_highs = highs[start_p:end_p]
+            win_lows = lows[start_p:end_p]
+
+            if max_entry_session_gap is not None:
+                internal_gap = (
+                    (len(win_sidx) > 1 and bool((np.diff(win_sidx) > max_entry_session_gap).any()))
+                    or ((int(win_sidx[0]) - e_sidx) > max_entry_session_gap)
+                    or ((target_end_sidx - int(win_sidx[-1])) > max_entry_session_gap)
+                )
+                if internal_gap:
+                    statuses[i] = "suspended_or_gap_window"
+                    continue
+
+            prices_valid = (
+                np.isfinite(win_highs).all()
+                and np.isfinite(win_lows).all()
+                and (win_highs > 0).all()
+                and (win_lows > 0).all()
+                and (win_highs >= win_lows).all()
+            )
+            if not prices_valid:
+                statuses[i] = "invalid_future_prices"
+                continue
+
+            mfe_arr[i] = float(win_highs.max() / e_price - 1.0)
+            mae_arr[i] = float(win_lows.min() / e_price - 1.0)
+            for target, arr in ((0.20, d20), (0.30, d30), (0.50, d50)):
+                hits = np.flatnonzero(win_highs >= e_price * (1.0 + target))
+                if hits.size > 0:
+                    arr[i] = float(int(win_sidx[hits[0]]) - e_sidx + 1)
+            statuses[i] = complete_status
+
+        records = pd.DataFrame({
+            "stock_code": codes,
+            "signal_date": date_values,
+            "horizon": horizon,
+            "entry_date": entry_dates,
+            "entry_price": entry_prices,
+            "mfe": mfe_arr,
+            "mae": mae_arr,
+            "days_to_20pct": pd.array(d20, dtype="Int64"),
+            "days_to_30pct": pd.array(d30, dtype="Int64"),
+            "days_to_50pct": pd.array(d50, dtype="Int64"),
+            "label_status": statuses,
+            "price_basis": price_basis,
+            "window_end_date": win_end_dates,
+            "window_obs_count": pd.array(win_obs_counts, dtype="Int64"),
+            "window_span_sessions": pd.array(win_span_sessions, dtype="Int64"),
+            "window_mode": "xhkg_sessions",
+        })
+        outputs.append(records[LABEL_COLUMNS])
+
+    return pd.concat(outputs, ignore_index=True) if outputs else pd.DataFrame(columns=LABEL_COLUMNS)
+
+
 def compute_labels_for_security(
     bars: pd.DataFrame,
     horizons: tuple[int, ...] = (10, 20, 30),
@@ -40,19 +195,19 @@ def compute_labels_for_security(
     calendar: HKEXCalendar | None = None,
     max_entry_session_gap: int | None = None,
 ) -> pd.DataFrame:
-    """Vectorized MFE/MAE labels with next-observation and suspension-gap guards.
+    """Compute MFE/MAE labels with strict XHKG session windows or observation fallback.
 
-    When ``calendar`` and ``max_entry_session_gap`` are provided, gap checks use
-    exact ``XHKG`` trading-session distances. Otherwise, a conservative
-    ``max_entry_gap_days`` calendar-day heuristic is applied.
+    When ``calendar`` is provided, each forward window spans strictly ``horizon``
+    ``XHKG`` trading sessions ``[entry_session, entry_session + horizon - 1]``
+    (``window_mode='xhkg_sessions'``), guaranteeing observations beyond the fixed
+    session horizon never leak into MFE/MAE. When ``calendar`` is ``None``, the
+    legacy vectorized next-observation window (``window_mode='observations'``) is
+    used with ``max_entry_gap_days`` calendar-day gap checks.
     """
     if bars.empty:
         return pd.DataFrame(columns=LABEL_COLUMNS)
 
     price_basis, complete_status = price_basis_label(adjustment_type)
-    use_session_gap = calendar is not None and max_entry_session_gap is not None
-    gap_threshold = int(max_entry_session_gap) if use_session_gap else int(max_entry_gap_days)
-
     df = bars.sort_values("trade_date").reset_index(drop=True)
     n_rows = len(df)
     codes = df["stock_code"].astype(str).to_numpy()
@@ -63,19 +218,27 @@ def compute_labels_for_security(
     lows = _numeric_array(df["low"])
     volumes = _numeric_array(df["volume"])
 
-    if use_session_gap:
-        date_gaps = np.array([
-            calendar.session_distance(d1, d2)
-            if d1 is not None and d2 is not None and not pd.isna(d1) and not pd.isna(d2)
-            else np.nan
-            for d1, d2 in zip(date_values[:-1], date_values[1:])
-        ], dtype="float64")
-    else:
-        ordinals = np.array([
-            value.toordinal() if value is not None and not pd.isna(value) else np.nan
-            for value in date_values
-        ], dtype="float64")
-        date_gaps = np.diff(ordinals)
+    if calendar is not None:
+        return _compute_labels_xhkg_sessions(
+            codes=codes,
+            date_values=date_values,
+            opens=opens,
+            highs=highs,
+            lows=lows,
+            volumes=volumes,
+            horizons=horizons,
+            price_basis=price_basis,
+            complete_status=complete_status,
+            calendar=calendar,
+            max_entry_session_gap=max_entry_session_gap,
+        )
+
+    gap_threshold = int(max_entry_gap_days)
+    ordinals = np.array([
+        value.toordinal() if value is not None and not pd.isna(value) else np.nan
+        for value in date_values
+    ], dtype="float64")
+    date_gaps = np.diff(ordinals)
 
     outputs: list[pd.DataFrame] = []
     for horizon in sorted(set(int(value) for value in horizons)):
@@ -94,36 +257,36 @@ def compute_labels_for_security(
             "days_to_50pct": np.nan,
             "label_status": "insufficient_future_window",
             "price_basis": price_basis,
+            "window_end_date": [None] * n_rows,
+            "window_obs_count": np.nan,
+            "window_span_sessions": np.nan,
+            "window_mode": "observations",
         })
 
         complete_count = max(0, n_rows - horizon)
         if complete_count == 0:
-            for column in ("days_to_20pct", "days_to_30pct", "days_to_50pct"):
+            for column in ("days_to_20pct", "days_to_30pct", "days_to_50pct", "window_obs_count", "window_span_sessions"):
                 records[column] = pd.array(records[column], dtype="Int64")
             outputs.append(records[LABEL_COLUMNS])
             continue
 
         entry_dates = date_values[1:complete_count + 1]
         signal_dates = date_values[:complete_count]
+        end_dates = date_values[horizon:complete_count + horizon]
         entry_prices = opens[1:complete_count + 1]
         entry_volumes = volumes[1:complete_count + 1]
         window_highs = sliding_window_view(highs[1:], horizon)
         window_lows = sliding_window_view(lows[1:], horizon)
         records.loc[:complete_count - 1, "entry_date"] = entry_dates
         records.loc[:complete_count - 1, "entry_price"] = entry_prices
+        records.loc[:complete_count - 1, "window_end_date"] = end_dates
+        records.loc[:complete_count - 1, "window_obs_count"] = float(horizon)
 
-        if use_session_gap:
-            gap_values = np.array([
-                calendar.session_distance(s, e)
-                if not pd.isna(e) and not pd.isna(s) else np.inf
-                for s, e in zip(signal_dates, entry_dates)
-            ], dtype="float64")
-        else:
-            gap_values = np.array([
-                (entry_date - signal_date).days
-                if not pd.isna(entry_date) and not pd.isna(signal_date) else np.inf
-                for signal_date, entry_date in zip(signal_dates, entry_dates)
-            ], dtype="float64")
+        gap_values = np.array([
+            (entry_date - signal_date).days
+            if not pd.isna(entry_date) and not pd.isna(signal_date) else np.inf
+            for signal_date, entry_date in zip(signal_dates, entry_dates)
+        ], dtype="float64")
         entry_gap_mask = gap_values > gap_threshold
         records.loc[np.flatnonzero(entry_gap_mask), "label_status"] = "suspended_or_gap_entry"
 
@@ -165,7 +328,7 @@ def compute_labels_for_security(
             records.loc[positions, "days_to_50pct"] = _days_to_targets(selected_highs, selected_entries, 0.50)
             records.loc[positions, "label_status"] = complete_status
 
-        for column in ("days_to_20pct", "days_to_30pct", "days_to_50pct"):
+        for column in ("days_to_20pct", "days_to_30pct", "days_to_50pct", "window_obs_count", "window_span_sessions"):
             records[column] = pd.array(records[column], dtype="Int64")
         outputs.append(records[LABEL_COLUMNS])
 

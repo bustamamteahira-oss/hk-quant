@@ -16,6 +16,7 @@ from ..normalization import (
 )
 from ..providers.hkex_daily_quotations import (
     HKEXDailyQuotationsProvider,
+    archive_version_sort_key,
     infer_quotation_date_and_board,
     parse_daily_quotation_html,
 )
@@ -97,15 +98,19 @@ def sync_hkex_quotations(
         if dry_run:
             summary["files_found"] = len(files)
             return summary
+        dated_files: list[tuple[date, str, tuple[str, str], Path]] = []
+        for path in files:
+            trade_date, board = infer_quotation_date_and_board(path)
+            if board not in boards:
+                continue
+            if start_date and trade_date < start_date:
+                continue
+            if end_date and trade_date > end_date:
+                continue
+            dated_files.append((trade_date, board, archive_version_sort_key(path), path))
+        dated_files.sort(key=lambda item: (item[0], item[1], item[2]))
         with DuckDBStore(settings.db_path, settings.raw_dir) as store:
-            for path in files:
-                trade_date, board = infer_quotation_date_and_board(path)
-                if board not in boards:
-                    continue
-                if start_date and trade_date < start_date:
-                    continue
-                if end_date and trade_date > end_date:
-                    continue
+            for trade_date, board, _, path in dated_files:
                 html = path.read_bytes().decode("iso-8859-1", errors="replace")
                 parsed = parse_daily_quotation_html(
                     html, trade_date, board, raw_file_path=str(path)
@@ -252,24 +257,29 @@ def reconcile_bars(
     start_date: date | None = None,
     end_date: date | None = None,
     adjustment_type: str = "raw",
+    policy_version: str = "policy_v1",
     price_rel_tol: float = 0.005,
     amount_rel_tol: float = 0.02,
     build_canonical: bool = False,
     report_tag: str | None = None,
 ) -> dict:
-    """Reconcile immutable provider_daily_bars against HKEX official quotes and corporate actions."""
+    """Reconcile append-only provider_daily_bars against HKEX official quotes and corporate actions."""
     norm_adj = (adjustment_type or "raw").strip().lower()
+    norm_policy = (policy_version or "policy_v1").strip() or "policy_v1"
+    requested_codes: list[str] | None = None
+    if stock_codes is not None:
+        requested_codes = sorted({normalize_stock_code(c) for c in stock_codes})
+        if not requested_codes:
+            raise ValueError("stock_codes must not be empty when provided")
+
     calendar = HKEXCalendar()
     with DuckDBStore(settings.db_path, settings.raw_dir) as store:
         filters = ["adjustment_type = ?"]
         params: list[object] = [norm_adj]
-        if stock_codes is not None:
-            norm_codes = sorted({normalize_stock_code(c) for c in stock_codes})
-            if not norm_codes:
-                raise ValueError("stock_codes must not be empty when provided")
-            placeholders = ", ".join("?" for _ in norm_codes)
+        if requested_codes is not None:
+            placeholders = ", ".join("?" for _ in requested_codes)
             filters.append(f"stock_code IN ({placeholders})")
-            params.extend(norm_codes)
+            params.extend(requested_codes)
         if start_date is not None:
             filters.append("trade_date >= ?")
             params.append(start_date)
@@ -280,7 +290,7 @@ def reconcile_bars(
 
         pbars = store.query_df(
             f"""
-            SELECT provider_name, stock_code, trade_date, currency,
+            SELECT observation_id, version_num, provider_name, stock_code, trade_date, currency,
                    open, high, low, close, volume, amount, turnover_rate, suspended
             FROM provider_daily_bars_latest
             WHERE {where_sql}
@@ -289,9 +299,19 @@ def reconcile_bars(
             params,
         )
         if pbars.empty:
+            if build_canonical and requested_codes is not None:
+                store.save_canonical_bars(
+                    pd.DataFrame(),
+                    sync_to_daily_bars=True,
+                    policy_version=norm_policy,
+                    purge_scope=(requested_codes, start_date, end_date, norm_adj),
+                )
             return {
                 "rows_audited": 0,
                 "securities": 0,
+                "skipped_non_hkd": 0,
+                "policy_version": norm_policy,
+                "adjustment_type": norm_adj,
                 "conflict_counts": {},
                 "canonical_rows": 0,
             }
@@ -312,7 +332,7 @@ def reconcile_bars(
             if r.board_lot is not None and not pd.isna(r.board_lot) and int(r.board_lot) > 0
         }
         sec_currency_map = {
-            r.stock_code: (None if r.currency is None or pd.isna(r.currency) else str(r.currency).strip().upper())
+            r.stock_code: (None if r.currency is None or pd.isna(r.currency) else (str(r.currency).strip().upper() or None))
             for r in sm.itertuples(index=False)
         }
 
@@ -361,7 +381,8 @@ def reconcile_bars(
             providers = sorted(by_provider)
             official = hkex_map.get((code, tdate))
             official_suspended = bool(official["suspended"]) if official is not None else None
-            # Guard against comparing non-HKD counters (e.g. RMB/USD) as HKD.
+            # Fail-closed currency guard: unknown, non-HKD, or conflicting currencies
+            # are flagged and barred from HKD canonical bars.
             sec_ccy = sec_currency_map.get(code)
             currencies = {
                 str(c).strip().upper()
@@ -374,10 +395,13 @@ def reconcile_bars(
                     currencies.add(off_ccy)
             if sec_ccy:
                 currencies.add(sec_ccy)
-            eff_ccy = sec_ccy or (next(iter(currencies)) if len(currencies) == 1 else "HKD")
-            currency_conflict = len(currencies) > 1 or any(
-                not is_hkd_currency(c) for c in currencies
-            ) or not is_hkd_currency(eff_ccy)
+            eff_ccy = sec_ccy or (next(iter(currencies)) if len(currencies) == 1 else None)
+            currency_conflict = (
+                eff_ccy is None
+                or len(currencies) > 1
+                or any(not is_hkd_currency(c) for c in currencies)
+                or not is_hkd_currency(eff_ccy)
+            )
             if currency_conflict:
                 skipped_non_hkd += 1
             is_session = calendar.is_session(tdate)
@@ -407,12 +431,25 @@ def reconcile_bars(
             amt_max = max(amounts) if amounts else None
             zero_vol_present = any(v == 0 for v in volumes)
             pos_vol_present = any(v > 0 for v in volumes)
+            has_pos_vol_zero_amt = any(
+                (v := _safe_float(rec.get("volume"))) is not None
+                and v > 0
+                and _safe_float(rec.get("amount")) == 0.0
+                for rec in by_provider.values()
+            )
+            has_pos_vol_pos_amt = any(
+                (v := _safe_float(rec.get("volume"))) is not None
+                and v > 0
+                and ((a := _safe_float(rec.get("amount"))) is not None and a > 0.0)
+                for rec in by_provider.values()
+            )
 
             # Classify conflict type deterministically.
             detail_parts: list[str] = []
             if currency_conflict:
                 conflict_type = "currency_mismatch_or_non_hkd"
-                detail_parts.append(f"currencies={sorted(currencies or {eff_ccy})}, sec_ccy={sec_ccy}")
+                label = sorted(currencies) if currencies else ["UNKNOWN"]
+                detail_parts.append(f"currencies={label}, sec_ccy={sec_ccy}")
             elif official_suspended is True:
                 conflict_type = "confirmed_suspended"
                 detail_parts.append("HKEX official TRADING SUSPENDED/HALTED")
@@ -444,12 +481,20 @@ def reconcile_bars(
                 else:
                     conflict_type = "odd_lot_or_sub50hkd_rounding"
                     detail_parts.append(f"small vol_max={vol_max}, amt_max={amt_max}")
-            elif pos_vol_present and any(
-                (v := _safe_float(rec.get("volume"))) is not None
-                and v > 0
-                and _safe_float(rec.get("amount")) == 0.0
-                for rec in by_provider.values()
-            ) and ((board_lot > 0 and vol_max is not None and vol_max < board_lot) or (amt_max is not None and amt_max < 100.0)):
+            elif has_pos_vol_zero_amt and has_pos_vol_pos_amt:
+                max_pos_amt = max(pos_amounts) if pos_amounts else 0.0
+                if max_pos_amt < 100.0:
+                    conflict_type = "odd_lot_or_sub50hkd_rounding"
+                    detail_parts.append(f"zero vs small positive amount={max_pos_amt}")
+                else:
+                    conflict_type = "amount_conflict_zero_vs_positive"
+                    detail_parts.append(
+                        "amount_by_provider=" + ",".join(f"{p}:{by_provider[p].get('amount')}" for p in providers)
+                    )
+            elif has_pos_vol_zero_amt and (
+                (board_lot > 0 and vol_max is not None and vol_max < board_lot)
+                or (amt_max is not None and amt_max < 100.0)
+            ):
                 conflict_type = "odd_lot_or_sub50hkd_rounding"
                 detail_parts.append(f"positive vol={vol_max} with amount rounded to 0")
             elif close_spread is not None and close_spread > price_rel_tol:
@@ -474,6 +519,7 @@ def reconcile_bars(
                 {
                     "stock_code": code,
                     "trade_date": tdate,
+                    "adjustment_type": norm_adj,
                     "is_hkex_session": is_session,
                     "providers_present": ",".join(providers),
                     "provider_count": len(providers),
@@ -492,16 +538,19 @@ def reconcile_bars(
             )
 
             if build_canonical:
-                # Non-HKD or mixed-currency records must never enter HKD canonical bars
-                # without an explicit FX conversion pipeline.
+                # Non-HKD, unknown, or mixed-currency records must never enter HKD canonical bars.
                 if currency_conflict:
                     continue
                 if official_suspended is True:
+                    hk_obs = by_provider.get("hkex_daily_quotations") or {}
+                    hk_obs_id = hk_obs.get("observation_id")
+                    hk_ver_num = hk_obs.get("version_num")
                     canonical_records.append(
                         {
                             "stock_code": code,
                             "trade_date": tdate,
                             "adjustment_type": norm_adj,
+                            "policy_version": norm_policy,
                             "currency": eff_ccy,
                             "open": None,
                             "high": None,
@@ -515,8 +564,12 @@ def reconcile_bars(
                             "is_odd_lot_only": False,
                             "nominal_close_outside_hl": False,
                             "primary_provider": "hkex_daily_quotations",
+                            "primary_observation_id": hk_obs_id,
+                            "primary_version_num": None if hk_ver_num is None or pd.isna(hk_ver_num) else int(hk_ver_num),
                             "amount_provider": "hkex_daily_quotations",
-                            "selection_reason": "policy_v1:confirmed_suspended",
+                            "amount_observation_id": hk_obs_id,
+                            "amount_version_num": None if hk_ver_num is None or pd.isna(hk_ver_num) else int(hk_ver_num),
+                            "selection_reason": f"{norm_policy}:confirmed_suspended",
                         }
                     )
                     continue
@@ -533,13 +586,13 @@ def reconcile_bars(
                         if _is_valid_ohlc_row(rec) or _is_nominal_outside_hl(rec):
                             primary_name = candidate
                             primary_row = rec
-                            selection_reason = "policy_v1:hkex_official_complete_ohlc"
+                            selection_reason = f"{norm_policy}:hkex_official_complete_ohlc"
                             break
                         continue
                     if _is_valid_ohlc_row(rec) or _is_nominal_outside_hl(rec):
                         primary_name = candidate
                         primary_row = rec
-                        selection_reason = f"policy_v1:priority_{candidate}"
+                        selection_reason = f"{norm_policy}:priority_{candidate}"
                         break
 
                 if primary_row is None:
@@ -549,11 +602,17 @@ def reconcile_bars(
                         if (_safe_float(rec.get("close")) or 0) > 0:
                             primary_name = candidate
                             primary_row = rec
-                            selection_reason = f"policy_v1:fallback_{candidate}"
+                            selection_reason = f"{norm_policy}:fallback_{candidate}"
                             break
 
                 if primary_row is None:
                     continue
+
+                primary_obs_id = primary_row.get("observation_id")
+                primary_ver_raw = primary_row.get("version_num")
+                primary_ver_num = (
+                    None if primary_ver_raw is None or pd.isna(primary_ver_raw) else int(primary_ver_raw)
+                )
 
                 sel_vol = (
                     int(round(float(primary_row["volume"])))
@@ -562,20 +621,35 @@ def reconcile_bars(
                 )
                 sel_amt = _safe_float(primary_row.get("amount"))
                 amt_provider = primary_name if sel_amt is not None else None
-                if sel_amt is None:
+                amt_obs_id = primary_obs_id if sel_amt is not None else None
+                amt_ver_num = primary_ver_num if sel_amt is not None else None
+                needs_positive_upgrade = sel_vol is not None and sel_vol > 0 and sel_amt == 0.0
+                if sel_amt is None or needs_positive_upgrade:
                     for candidate in _AMOUNT_PROVIDER_ORDER:
                         rec = by_provider.get(candidate)
-                        if rec is None:
+                        if rec is None or candidate == primary_name:
                             continue
                         cand_amt = _safe_float(rec.get("amount"))
                         cand_vol = rec.get("volume")
-                        if cand_amt is not None and (
-                            sel_vol is None
-                            or (cand_vol is not None and not pd.isna(cand_vol) and int(round(float(cand_vol))) == sel_vol)
-                        ):
-                            sel_amt = cand_amt
-                            amt_provider = candidate
-                            break
+                        vol_matches = sel_vol is None or (
+                            cand_vol is not None
+                            and not pd.isna(cand_vol)
+                            and int(round(float(cand_vol))) == sel_vol
+                        )
+                        if cand_amt is None or not vol_matches:
+                            continue
+                        if needs_positive_upgrade and cand_amt <= 0.0:
+                            continue
+                        sel_amt = cand_amt
+                        amt_provider = candidate
+                        amt_obs_id = rec.get("observation_id")
+                        cand_ver_raw = rec.get("version_num")
+                        amt_ver_num = (
+                            None if cand_ver_raw is None or pd.isna(cand_ver_raw) else int(cand_ver_raw)
+                        )
+                        suffix = "+amount_upgrade_from_" if needs_positive_upgrade else "+amount_from_"
+                        selection_reason = f"{selection_reason}{suffix}{candidate}"
+                        break
 
                 sel_turnover = _safe_float(primary_row.get("turnover_rate"))
                 if sel_turnover is None and "tencent_finance" in by_provider:
@@ -600,6 +674,7 @@ def reconcile_bars(
                         "stock_code": code,
                         "trade_date": tdate,
                         "adjustment_type": norm_adj,
+                        "policy_version": norm_policy,
                         "currency": eff_ccy,
                         "open": _safe_float(primary_row.get("open")),
                         "high": _safe_float(primary_row.get("high")),
@@ -613,7 +688,11 @@ def reconcile_bars(
                         "is_odd_lot_only": is_odd_lot_only,
                         "nominal_close_outside_hl": nominal_outside,
                         "primary_provider": primary_name,
+                        "primary_observation_id": primary_obs_id,
+                        "primary_version_num": primary_ver_num,
                         "amount_provider": amt_provider,
+                        "amount_observation_id": amt_obs_id,
+                        "amount_version_num": amt_ver_num,
                         "selection_reason": selection_reason,
                     }
                 )
@@ -628,8 +707,18 @@ def reconcile_bars(
             canonical_count = store.save_canonical_bars(
                 canon_df,
                 sync_to_daily_bars=True,
+                policy_version=norm_policy,
                 purge_scope=(codes_present, scope_start, scope_end, norm_adj),
             )
+            if requested_codes is not None:
+                missing_codes = sorted(set(requested_codes) - set(codes_present))
+                if missing_codes:
+                    store.save_canonical_bars(
+                        pd.DataFrame(),
+                        sync_to_daily_bars=True,
+                        policy_version=norm_policy,
+                        purge_scope=(missing_codes, start_date, end_date, norm_adj),
+                    )
 
     calendar_is_approx = not calendar.is_authoritative_range(min_d, max_d)
     settings.reports_dir.mkdir(parents=True, exist_ok=True)
@@ -656,12 +745,13 @@ def reconcile_bars(
         "# Cross-source HK daily bar reconciliation report",
         "",
         f"- Adjustment type: `{norm_adj}`",
+        f"- Policy version: `{norm_policy}`",
         f"- Date range: `{min_d}` to `{max_d}`",
         f"- Calendar authoritative (`exchange_calendars:XHKG`): **{'no (approx Mon-Fri used outside horizon)' if calendar_is_approx else 'yes'}**",
         f"- Securities audited: **{len(codes_present):,}**",
         f"- Security-date rows audited: **{len(audit_df):,}**",
-        f"- Non-HKD / mixed-currency rows excluded from canonical: **{skipped_non_hkd:,}**",
-        f"- Canonical bars built (`policy_v1`): **{canonical_count:,}**",
+        f"- Non-HKD / unknown / mixed-currency rows excluded from canonical: **{skipped_non_hkd:,}**",
+        f"- Canonical bars built (`{norm_policy}`): **{canonical_count:,}**",
         f"- Conflict detail CSV: `{conflicts_csv.name}` ({len(conflicts_df):,} rows)",
         "",
         "## Provider coverage",
@@ -689,6 +779,8 @@ def reconcile_bars(
         "securities": int(len(codes_present)),
         "first_date": str(min_d),
         "last_date": str(max_d),
+        "adjustment_type": norm_adj,
+        "policy_version": norm_policy,
         "skipped_non_hkd": int(skipped_non_hkd),
         "calendar_is_approximate": bool(calendar_is_approx),
         "conflict_counts": {k: int(v) for k, v in counts.items()},

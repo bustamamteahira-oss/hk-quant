@@ -37,6 +37,9 @@ class HKEXCalendar:
         self._last_session: date = self._cal.last_session.date()
         self._all_sessions: list[date] = [ts.date() for ts in self._cal.sessions]
         self._session_set: set[date] = set(self._all_sessions)
+        self._session_to_index: dict[date, int] = {
+            d: i for i, d in enumerate(self._all_sessions)
+        }
         self._warned_approx_ranges: set[tuple[date, date]] = set()
 
     @property
@@ -75,6 +78,53 @@ class HKEXCalendar:
         if key not in self._warned_approx_ranges:
             self._warned_approx_ranges.add(key)
             LOG.warning("%s; using approximate Mon-Fri fallback (is_approximate=True).", msg)
+
+    def _global_session_index(self, day: date) -> int:
+        if day in self._session_to_index:
+            return self._session_to_index[day]
+        if day < self._first_session:
+            return -len(pd.bdate_range(day, self._first_session - timedelta(days=1)))
+        return len(self._all_sessions) - 1 + len(
+            pd.bdate_range(self._last_session + timedelta(days=1), day)
+        )
+
+    def global_session_index(self, day: date, *, allow_approx: bool = True) -> int:
+        """Return a stable, monotonic session index independent of query range."""
+        if not self.is_authoritative_date(day):
+            self._check_horizon(day, day, allow_approx=allow_approx)
+        return self._global_session_index(day)
+
+    def _neighbor_prev(self, first_day: date, *, allow_approx: bool) -> date | None:
+        if first_day in self._session_to_index:
+            idx = self._session_to_index[first_day]
+            if idx > 0:
+                return self._all_sessions[idx - 1]
+            if not allow_approx:
+                return None
+        if not allow_approx:
+            return None
+        prev_day = first_day - timedelta(days=1)
+        while prev_day.weekday() >= 5:
+            prev_day -= timedelta(days=1)
+        if prev_day in self._session_to_index:
+            return prev_day
+        return prev_day if not self.is_authoritative_date(prev_day) else None
+
+    def _neighbor_next(self, last_day: date, *, allow_approx: bool) -> date | None:
+        if last_day in self._session_to_index:
+            idx = self._session_to_index[last_day]
+            if idx + 1 < len(self._all_sessions):
+                return self._all_sessions[idx + 1]
+            if not allow_approx:
+                return None
+        if not allow_approx:
+            return None
+        next_day = last_day + timedelta(days=1)
+        while next_day.weekday() >= 5:
+            next_day += timedelta(days=1)
+        if next_day in self._session_to_index:
+            return next_day
+        return next_day if not self.is_authoritative_date(next_day) else None
 
     def sessions_in_range(
         self, start_date: date, end_date: date, *, allow_approx: bool = True
@@ -149,15 +199,18 @@ class HKEXCalendar:
                 ]
             )
         n = len(sessions)
+        indices = [self._global_session_index(d) for d in sessions]
+        prev_first = self._neighbor_prev(sessions[0], allow_approx=allow_approx)
+        next_last = self._neighbor_next(sessions[-1], allow_approx=allow_approx)
         sources = [self.calendar_source_for_date(d) for d in sessions]
         approx_flags = [not self.is_authoritative_date(d) for d in sessions]
         return pd.DataFrame(
             {
                 "exchange": [EXCHANGE_CODE] * n,
                 "trade_date": sessions,
-                "session_index": list(range(n)),
-                "prev_trade_date": [None, *sessions[:-1]],
-                "next_trade_date": [*sessions[1:], None],
+                "session_index": indices,
+                "prev_trade_date": [prev_first, *sessions[:-1]],
+                "next_trade_date": [*sessions[1:], next_last],
                 "calendar_source": sources,
                 "is_approximate": approx_flags,
             }

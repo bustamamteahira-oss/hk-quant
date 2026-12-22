@@ -69,3 +69,35 @@ def test_gap_inside_forward_window_is_rejected():
     ]
     result = compute_labels_for_security(bars, horizons=(2,))
     assert result.iloc[0].label_status == "suspended_or_gap_window"
+
+
+def test_xhkg_session_window_does_not_stretch_past_fixed_horizon():
+    from hkrocket.calendar import HKEXCalendar
+
+    cal = HKEXCalendar()
+    all_sessions = cal.sessions_in_range(
+        pd.Timestamp("2026-06-01").date(), pd.Timestamp("2026-08-15").date()
+    )
+    # Pick every 4th XHKG session so adjacent gaps are all 4 <= 5.
+    sparse_dates = all_sessions[::4][:8]
+    bars = pd.DataFrame({
+        "stock_code": "08218",
+        "trade_date": sparse_dates,
+        "open": [1.0] * 8,
+        "high": [1.05, 1.10, 1.15, 1.20, 1.12, 1.10, 9.99, 9.99],
+        "low": [0.98, 0.95, 0.96, 0.97, 0.98, 0.99, 0.90, 0.90],
+        "close": [1.02] * 8,
+        "volume": [10000] * 8,
+    })
+    labels = compute_labels_for_security(
+        bars, horizons=(20,), calendar=cal, max_entry_session_gap=5
+    )
+    row = labels.iloc[0]
+    # Entry is sparse_dates[1] (session idx 4); 20 XHKG sessions cover [4, 23].
+    # sparse_dates[6] (idx 24, high=9.99) is OUTSIDE the 20-session window!
+    assert row.window_mode == "xhkg_sessions"
+    assert row.label_status == "complete_raw_unadjusted"
+    assert int(row.window_span_sessions) == 20
+    assert int(row.window_obs_count) == 5
+    assert abs(row.mfe - 0.20) < 1e-9
+    assert int(row.days_to_20pct) == 9  # session idx 12 - entry idx 4 + 1 = 9

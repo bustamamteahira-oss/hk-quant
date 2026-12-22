@@ -122,6 +122,7 @@ def build_parser() -> argparse.ArgumentParser:
     reconcile.add_argument("--start", type=_date, default=None)
     reconcile.add_argument("--end", type=_date, default=None)
     reconcile.add_argument("--build-canonical", action="store_true")
+    reconcile.add_argument("--policy-version", default="policy_v1", help="Canonical policy version tag")
     reconcile.add_argument("--allow-unlisted", action="store_true")
     reconcile.add_argument("--dry-run", action="store_true")
 
@@ -274,6 +275,7 @@ def _run(args: argparse.Namespace) -> int:
             start_date=args.start,
             end_date=args.end,
             adjustment_type=settings.adjustment or "raw",
+            policy_version=args.policy_version,
             build_canonical=args.build_canonical,
             report_tag=report_tag,
         )
@@ -606,8 +608,8 @@ def _run(args: argparse.Namespace) -> int:
             )
             ca_count = store.query_df("SELECT COUNT(*) AS n FROM corporate_action_events").iloc[0, 0]
             audit_df = store.query_df(
-                "SELECT conflict_type, COUNT(*) AS rows FROM cross_source_audit "
-                "GROUP BY conflict_type ORDER BY rows DESC"
+                "SELECT adjustment_type, conflict_type, COUNT(*) AS rows FROM cross_source_audit "
+                "GROUP BY adjustment_type, conflict_type ORDER BY adjustment_type, rows DESC"
             )
             canon_count = store.query_df("SELECT COUNT(*) AS n FROM canonical_daily_bars").iloc[0, 0]
             universe = store.query_df("SELECT COUNT(*) AS securities FROM security_master")

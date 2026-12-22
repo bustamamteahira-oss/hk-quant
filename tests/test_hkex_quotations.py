@@ -140,7 +140,7 @@ def test_hkex_quotations_preserves_raw_bytes_sha256_and_versions_force_revision(
     provider.fetch_and_parse(date(2026, 12, 18), "gem", tmp_path, force=True)
     assert len(list((tmp_path / "hkex_daily_quotations" / "2026").glob("*.htm"))) == 1
 
-    # Revised bytes with force=True keep original file untouched and write a versioned sibling.
+    # Revised bytes with force=True keep original file untouched and write a timestamped versioned sibling.
     df_v2 = provider.fetch_and_parse(date(2026, 12, 18), "gem", tmp_path, force=True)
     assert df_v2 is not None
     files = sorted((tmp_path / "hkex_daily_quotations" / "2026").glob("*.htm"))
@@ -148,10 +148,37 @@ def test_hkex_quotations_preserves_raw_bytes_sha256_and_versions_force_revision(
     assert htm_v1.read_bytes() == non_ascii_v1
 
     sha_v2 = hashlib.sha256(non_ascii_v2).hexdigest()
-    htm_v2 = tmp_path / "hkex_daily_quotations" / "2026" / f"e_G261218__{sha_v2[:12]}.htm"
-    assert htm_v2.exists()
+    v2_matches = [p for p in files if p.name.endswith(f"__{sha_v2[:12]}.htm")]
+    assert len(v2_matches) == 1
+    htm_v2 = v2_matches[0]
     assert hashlib.sha256(htm_v2.read_bytes()).hexdigest() == sha_v2
     meta_v2 = json.loads((htm_v2.parent / f"{htm_v2.name}.meta.json").read_text())
     assert meta_v2["supersedes"] == "e_G261218.htm"
     assert meta_v2["sha256"] == sha_v2
     assert infer_quotation_date_and_board(htm_v2) == (date(2026, 12, 18), "gem")
+
+    # force=False cache read must serve the LATEST revision (v2), not original v1.
+    cached_df = provider.fetch_and_parse(date(2026, 12, 18), "gem", tmp_path, force=False)
+    assert cached_df is not None
+    cached_name = cached_df.loc[cached_df["stock_code"] == "08007", "stock_name"].iloc[0]
+    assert "REV2" in cached_name
+
+    # Write a 3rd revision whose name is forced to an earlier ASCII suffix if timestamps were ignored,
+    # verifying sync_hkex_quotations --from-dir sorts by sidecar retrieved_at (not ASCII hash).
+    from hkrocket.ingestion.reconcile import sync_hkex_quotations
+    from hkrocket.storage.duckdb_store import DuckDBStore
+
+    non_ascii_v3 = _SAMPLE_GEM_HTML.replace("GLOBALSTRAT", "CAF\xe9\xa0REV3").encode("iso-8859-1")
+    v3_path = htm_v2.parent / "e_G261218__000000000001.htm"
+    v3_path.write_bytes(non_ascii_v3)
+    (v3_path.parent / f"{v3_path.name}.meta.json").write_text(
+        json.dumps({"retrieved_at": "2099-01-01T00:00:00+00:00", "sha256": hashlib.sha256(non_ascii_v3).hexdigest()}),
+        encoding="utf-8",
+    )
+    settings = type("S", (), {"db_path": tmp_path / "r.duckdb", "raw_dir": tmp_path, "reports_dir": tmp_path / "rep"})()
+    sync_hkex_quotations(settings, local_dir=tmp_path / "hkex_daily_quotations", boards=("gem",))
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        latest_q = store.query_df(
+            "SELECT stock_name FROM hkex_official_quotes WHERE stock_code = '08007'"
+        )
+        assert "REV3" in latest_q.iloc[0]["stock_name"]

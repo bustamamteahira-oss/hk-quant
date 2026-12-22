@@ -13,21 +13,24 @@ import pandas as pd
 from ..normalization import is_hkd_currency
 
 
-def _sha256_file(path_str: str | None, cache: dict[str, str | None]) -> str | None:
-    if not path_str:
+def _sha256_file(path_str: Any, cache: dict[str, str | None]) -> str | None:
+    if path_str is None or pd.isna(path_str):
         return None
-    if path_str in cache:
-        return cache[path_str]
-    path = Path(path_str)
+    key = str(path_str).strip()
+    if not key:
+        return None
+    if key in cache:
+        return cache[key]
+    path = Path(key)
     if not path.is_file():
-        cache[path_str] = None
+        cache[key] = None
         return None
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     result = digest.hexdigest()
-    cache[path_str] = result
+    cache[key] = result
     return result
 
 
@@ -141,7 +144,7 @@ class DuckDBStore:
                 adjustment_type VARCHAR NOT NULL DEFAULT 'raw',
                 version_num INTEGER NOT NULL DEFAULT 1,
                 content_hash VARCHAR NOT NULL,
-                currency VARCHAR DEFAULT 'HKD',
+                currency VARCHAR,
                 open DOUBLE,
                 high DOUBLE,
                 low DOUBLE,
@@ -176,6 +179,18 @@ class DuckDBStore:
             adj = str(rec.get("adjustment_type") or "raw")
             obs_key = f"{prov}|{code}|{tdate}|{adj}|1|{chash}"
             obs_id = hashlib.sha256(obs_key.encode("utf-8")).hexdigest()
+            raw_ccy = rec.get("currency")
+            clean_ccy = (
+                None
+                if raw_ccy is None or pd.isna(raw_ccy)
+                else (str(raw_ccy).strip().upper() or None)
+            )
+            raw_path_val = rec.get("raw_file_path")
+            clean_raw_path = (
+                None
+                if raw_path_val is None or pd.isna(raw_path_val)
+                else (str(raw_path_val).strip() or None)
+            )
             migrated_rows.append(
                 {
                     "observation_id": obs_id,
@@ -185,7 +200,7 @@ class DuckDBStore:
                     "adjustment_type": adj,
                     "version_num": 1,
                     "content_hash": chash,
-                    "currency": rec.get("currency") or "HKD",
+                    "currency": clean_ccy,
                     "open": rec.get("open"),
                     "high": rec.get("high"),
                     "low": rec.get("low"),
@@ -195,8 +210,8 @@ class DuckDBStore:
                     "amount": rec.get("amount"),
                     "turnover_rate": rec.get("turnover_rate"),
                     "suspended": rec.get("suspended"),
-                    "raw_file_path": rec.get("raw_file_path"),
-                    "raw_file_sha256": _sha256_file(rec.get("raw_file_path"), hash_cache),
+                    "raw_file_path": clean_raw_path,
+                    "raw_file_sha256": _sha256_file(clean_raw_path, hash_cache),
                     "logical_source": rec.get("logical_source") or prov,
                     "pulled_at": rec.get("pulled_at"),
                 }
@@ -216,6 +231,134 @@ class DuckDBStore:
                     )
                 finally:
                     self.conn.unregister("_mig_provider_bars_df")
+            self.conn.execute("COMMIT")
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise
+
+    def _create_cross_source_audit_table(self) -> None:
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS cross_source_audit (
+                stock_code VARCHAR NOT NULL,
+                trade_date DATE NOT NULL,
+                adjustment_type VARCHAR NOT NULL DEFAULT 'raw',
+                is_hkex_session BOOLEAN NOT NULL,
+                providers_present VARCHAR NOT NULL,
+                provider_count INTEGER NOT NULL,
+                official_suspended BOOLEAN,
+                close_min DOUBLE,
+                close_max DOUBLE,
+                close_rel_spread DOUBLE,
+                volume_min BIGINT,
+                volume_max BIGINT,
+                amount_min DOUBLE,
+                amount_max DOUBLE,
+                amount_rel_spread DOUBLE,
+                conflict_type VARCHAR NOT NULL,
+                conflict_detail VARCHAR,
+                audited_at TIMESTAMP NOT NULL,
+                PRIMARY KEY (stock_code, trade_date, adjustment_type)
+            )
+        """)
+
+    def _migrate_cross_source_audit(self) -> None:
+        columns = {
+            row[1]
+            for row in self.conn.execute("PRAGMA table_info('cross_source_audit')").fetchall()
+        }
+        if "adjustment_type" in columns:
+            return
+        self.conn.execute("BEGIN TRANSACTION")
+        try:
+            self.conn.execute("ALTER TABLE cross_source_audit RENAME TO cross_source_audit_legacy")
+            self._create_cross_source_audit_table()
+            self.conn.execute("""
+                INSERT INTO cross_source_audit (
+                    stock_code, trade_date, adjustment_type, is_hkex_session,
+                    providers_present, provider_count, official_suspended,
+                    close_min, close_max, close_rel_spread, volume_min, volume_max,
+                    amount_min, amount_max, amount_rel_spread, conflict_type,
+                    conflict_detail, audited_at
+                )
+                SELECT
+                    stock_code, trade_date, 'raw', is_hkex_session,
+                    providers_present, provider_count, official_suspended,
+                    close_min, close_max, close_rel_spread, volume_min, volume_max,
+                    amount_min, amount_max, amount_rel_spread, conflict_type,
+                    conflict_detail, audited_at
+                FROM cross_source_audit_legacy
+            """)
+            self.conn.execute("DROP TABLE cross_source_audit_legacy")
+            self.conn.execute("COMMIT")
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise
+
+    def _create_canonical_daily_bars_table(self) -> None:
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS canonical_daily_bars (
+                stock_code VARCHAR NOT NULL,
+                trade_date DATE NOT NULL,
+                adjustment_type VARCHAR NOT NULL DEFAULT 'raw',
+                policy_version VARCHAR NOT NULL DEFAULT 'policy_v1',
+                currency VARCHAR,
+                open DOUBLE,
+                high DOUBLE,
+                low DOUBLE,
+                close DOUBLE,
+                volume BIGINT,
+                amount DOUBLE,
+                turnover_rate DOUBLE,
+                suspended BOOLEAN,
+                is_zero_trade BOOLEAN NOT NULL,
+                is_odd_lot_only BOOLEAN NOT NULL,
+                nominal_close_outside_hl BOOLEAN NOT NULL,
+                primary_provider VARCHAR NOT NULL,
+                primary_observation_id VARCHAR,
+                primary_version_num INTEGER,
+                amount_provider VARCHAR,
+                amount_observation_id VARCHAR,
+                amount_version_num INTEGER,
+                selection_reason VARCHAR NOT NULL,
+                built_at TIMESTAMP NOT NULL,
+                PRIMARY KEY (stock_code, trade_date, adjustment_type, policy_version)
+            )
+        """)
+
+    def _migrate_canonical_daily_bars(self) -> None:
+        columns = {
+            row[1]
+            for row in self.conn.execute("PRAGMA table_info('canonical_daily_bars')").fetchall()
+        }
+        if "policy_version" in columns:
+            self._ensure_column("canonical_daily_bars", "primary_observation_id", "VARCHAR")
+            self._ensure_column("canonical_daily_bars", "primary_version_num", "INTEGER")
+            self._ensure_column("canonical_daily_bars", "amount_observation_id", "VARCHAR")
+            self._ensure_column("canonical_daily_bars", "amount_version_num", "INTEGER")
+            return
+        self.conn.execute("BEGIN TRANSACTION")
+        try:
+            self.conn.execute("ALTER TABLE canonical_daily_bars RENAME TO canonical_daily_bars_legacy")
+            self._create_canonical_daily_bars_table()
+            self.conn.execute("""
+                INSERT INTO canonical_daily_bars (
+                    stock_code, trade_date, adjustment_type, policy_version, currency,
+                    open, high, low, close, volume, amount, turnover_rate,
+                    suspended, is_zero_trade, is_odd_lot_only, nominal_close_outside_hl,
+                    primary_provider, primary_observation_id, primary_version_num,
+                    amount_provider, amount_observation_id, amount_version_num,
+                    selection_reason, built_at
+                )
+                SELECT
+                    stock_code, trade_date, adjustment_type, 'policy_v1', currency,
+                    open, high, low, close, volume, amount, turnover_rate,
+                    suspended, is_zero_trade, is_odd_lot_only, nominal_close_outside_hl,
+                    primary_provider, NULL, NULL,
+                    amount_provider, NULL, NULL,
+                    selection_reason, built_at
+                FROM canonical_daily_bars_legacy
+            """)
+            self.conn.execute("DROP TABLE canonical_daily_bars_legacy")
             self.conn.execute("COMMIT")
         except Exception:
             self.conn.execute("ROLLBACK")
@@ -326,13 +469,18 @@ class DuckDBStore:
             CREATE TABLE IF NOT EXISTS forward_labels (
                 stock_code VARCHAR, signal_date DATE, horizon INTEGER, entry_date DATE, entry_price DOUBLE,
                 mfe DOUBLE, mae DOUBLE, days_to_20pct INTEGER, days_to_30pct INTEGER, days_to_50pct INTEGER,
-                label_status VARCHAR, price_basis VARCHAR, source VARCHAR, adjustment_type VARCHAR
+                label_status VARCHAR, price_basis VARCHAR, source VARCHAR, adjustment_type VARCHAR,
+                window_end_date DATE, window_obs_count INTEGER, window_span_sessions INTEGER, window_mode VARCHAR
             )
         """)
         self._ensure_column("daily_features", "source", "VARCHAR")
         self._ensure_column("daily_features", "adjustment_type", "VARCHAR")
         self._ensure_column("forward_labels", "source", "VARCHAR")
         self._ensure_column("forward_labels", "adjustment_type", "VARCHAR")
+        self._ensure_column("forward_labels", "window_end_date", "DATE")
+        self._ensure_column("forward_labels", "window_obs_count", "INTEGER")
+        self._ensure_column("forward_labels", "window_span_sessions", "INTEGER")
+        self._ensure_column("forward_labels", "window_mode", "VARCHAR")
         self.conn.execute("""
             CREATE TABLE IF NOT EXISTS trading_calendar (
                 exchange VARCHAR NOT NULL,
@@ -397,52 +545,10 @@ class DuckDBStore:
                 PRIMARY KEY (trade_date, stock_code)
             )
         """)
-        self.conn.execute("""
-            CREATE TABLE IF NOT EXISTS cross_source_audit (
-                stock_code VARCHAR NOT NULL,
-                trade_date DATE NOT NULL,
-                is_hkex_session BOOLEAN NOT NULL,
-                providers_present VARCHAR NOT NULL,
-                provider_count INTEGER NOT NULL,
-                official_suspended BOOLEAN,
-                close_min DOUBLE,
-                close_max DOUBLE,
-                close_rel_spread DOUBLE,
-                volume_min BIGINT,
-                volume_max BIGINT,
-                amount_min DOUBLE,
-                amount_max DOUBLE,
-                amount_rel_spread DOUBLE,
-                conflict_type VARCHAR NOT NULL,
-                conflict_detail VARCHAR,
-                audited_at TIMESTAMP NOT NULL,
-                PRIMARY KEY (stock_code, trade_date)
-            )
-        """)
-        self.conn.execute("""
-            CREATE TABLE IF NOT EXISTS canonical_daily_bars (
-                stock_code VARCHAR NOT NULL,
-                trade_date DATE NOT NULL,
-                adjustment_type VARCHAR NOT NULL DEFAULT 'raw',
-                currency VARCHAR NOT NULL DEFAULT 'HKD',
-                open DOUBLE,
-                high DOUBLE,
-                low DOUBLE,
-                close DOUBLE,
-                volume BIGINT,
-                amount DOUBLE,
-                turnover_rate DOUBLE,
-                suspended BOOLEAN,
-                is_zero_trade BOOLEAN NOT NULL,
-                is_odd_lot_only BOOLEAN NOT NULL,
-                nominal_close_outside_hl BOOLEAN NOT NULL,
-                primary_provider VARCHAR NOT NULL,
-                amount_provider VARCHAR,
-                selection_reason VARCHAR NOT NULL,
-                built_at TIMESTAMP NOT NULL,
-                PRIMARY KEY (stock_code, trade_date, adjustment_type)
-            )
-        """)
+        self._create_cross_source_audit_table()
+        self._migrate_cross_source_audit()
+        self._create_canonical_daily_bars_table()
+        self._migrate_canonical_daily_bars()
 
     def save_raw_frame(self, frame: pd.DataFrame, relative_path: str) -> str:
         path = self.raw_dir / relative_path
@@ -744,7 +850,7 @@ class DuckDBStore:
                 frame,
                 provider_name=actual_provider,
                 adjustment_type=normalized_adjustment,
-                currency=currency or "HKD",
+                currency=currency,
                 raw_file_path=raw_file_path,
                 logical_source=source,
             )
@@ -799,30 +905,36 @@ class DuckDBStore:
         frame: pd.DataFrame,
         provider_name: str,
         adjustment_type: str = "raw",
-        currency: str = "HKD",
+        currency: str | None = None,
         raw_file_path: str | None = None,
         logical_source: str | None = None,
     ) -> int:
         """Append immutable, versioned provider observations without deleting or overwriting.
 
-        Identical re-fetches matching the latest observation's ``content_hash`` are
-        no-ops so original ``pulled_at`` timestamps and ``raw_file_path`` stay intact.
-        Any revision (including reverting to an earlier value) appends a new row with
-        incremented ``version_num``, ``content_hash``, and ``raw_file_sha256``.
+        Identical re-fetches matching both the latest observation's ``content_hash``
+        and ``raw_file_sha256`` are no-ops so original ``pulled_at`` timestamps and
+        ``raw_file_path`` stay intact. Any revision to normalized values OR underlying
+        raw file bytes (including reverting to an earlier value) appends a new row
+        with incremented ``version_num``, ``content_hash``, and ``raw_file_sha256``.
         Returns the number of newly appended observation versions.
         """
         if frame.empty:
             return 0
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         norm_adj = adjustment_type or "raw"
+        norm_ccy = (
+            None
+            if currency is None or pd.isna(currency)
+            else (str(currency).strip().upper() or None)
+        )
         data = frame.copy()
         data["provider_name"] = provider_name
         data["adjustment_type"] = norm_adj
         data["trade_date"] = pd.to_datetime(data["trade_date"]).dt.date
-        if "currency" not in data.columns or data["currency"].isna().all():
-            data["currency"] = currency or "HKD"
-        else:
-            data["currency"] = data["currency"].fillna(currency or "HKD")
+        if "currency" not in data.columns:
+            data["currency"] = norm_ccy
+        elif norm_ccy is not None:
+            data["currency"] = data["currency"].fillna(norm_ccy)
         if "raw_file_path" not in data.columns:
             data["raw_file_path"] = raw_file_path
         elif raw_file_path is not None:
@@ -841,7 +953,7 @@ class DuckDBStore:
         placeholders = ", ".join("?" for _ in codes)
         existing_rows = self.conn.execute(
             f"""
-            SELECT stock_code, trade_date, version_num, content_hash
+            SELECT stock_code, trade_date, version_num, content_hash, raw_file_sha256
             FROM provider_daily_bars_latest
             WHERE provider_name = ?
               AND adjustment_type = ?
@@ -850,8 +962,9 @@ class DuckDBStore:
             """,
             [provider_name, norm_adj, *codes, min_d, max_d],
         ).fetchall()
-        latest_map: dict[tuple[str, Any], tuple[int, str]] = {
-            (str(r[0]), r[1]): (int(r[2]), str(r[3])) for r in existing_rows
+        latest_map: dict[tuple[str, Any], tuple[int, str, str | None]] = {
+            (str(r[0]), r[1]): (int(r[2]), str(r[3]), None if r[4] is None else str(r[4]))
+            for r in existing_rows
         }
 
         hash_cache: dict[str, str | None] = {}
@@ -859,14 +972,26 @@ class DuckDBStore:
         for rec in data.to_dict("records"):
             code = str(rec["stock_code"])
             tdate = rec["trade_date"]
+            raw_path_val = rec.get("raw_file_path")
+            raw_path = (
+                None
+                if raw_path_val is None or pd.isna(raw_path_val)
+                else (str(raw_path_val).strip() or None)
+            )
+            raw_sha = _sha256_file(raw_path, hash_cache)
             chash = _observation_content_hash(rec)
             prev = latest_map.get((code, tdate))
-            if prev is not None and prev[1] == chash:
+            if prev is not None and prev[1] == chash and prev[2] == raw_sha:
                 continue
             next_version = (prev[0] + 1) if prev is not None else 1
-            obs_key = f"{provider_name}|{code}|{tdate}|{norm_adj}|{next_version}|{chash}"
+            obs_key = f"{provider_name}|{code}|{tdate}|{norm_adj}|{next_version}|{chash}|{raw_sha or ''}"
             obs_id = hashlib.sha256(obs_key.encode("utf-8")).hexdigest()
-            raw_path = None if rec.get("raw_file_path") is None or pd.isna(rec.get("raw_file_path")) else str(rec.get("raw_file_path"))
+            ccy_val = rec.get("currency")
+            clean_ccy = (
+                None
+                if ccy_val is None or pd.isna(ccy_val)
+                else (str(ccy_val).strip().upper() or None)
+            )
             to_insert.append(
                 {
                     "observation_id": obs_id,
@@ -876,7 +1001,7 @@ class DuckDBStore:
                     "adjustment_type": norm_adj,
                     "version_num": next_version,
                     "content_hash": chash,
-                    "currency": None if rec.get("currency") is None or pd.isna(rec.get("currency")) else str(rec.get("currency")).strip().upper(),
+                    "currency": clean_ccy,
                     "open": rec.get("open"),
                     "high": rec.get("high"),
                     "low": rec.get("low"),
@@ -887,12 +1012,12 @@ class DuckDBStore:
                     "turnover_rate": rec.get("turnover_rate"),
                     "suspended": rec.get("suspended"),
                     "raw_file_path": raw_path,
-                    "raw_file_sha256": _sha256_file(raw_path, hash_cache),
+                    "raw_file_sha256": raw_sha,
                     "logical_source": str(rec.get("logical_source") or provider_name),
                     "pulled_at": now,
                 }
             )
-            latest_map[(code, tdate)] = (next_version, chash)
+            latest_map[(code, tdate)] = (next_version, chash, raw_sha)
 
         if not to_insert:
             return 0
@@ -967,12 +1092,18 @@ class DuckDBStore:
             return 0
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         data = frame.copy()
+        if "adjustment_type" not in data.columns:
+            data["adjustment_type"] = "raw"
+        else:
+            data["adjustment_type"] = data["adjustment_type"].fillna("raw").map(
+                lambda v: (str(v).strip().lower() or "raw")
+            )
         if "audited_at" not in data.columns:
             data["audited_at"] = now
         else:
             data["audited_at"] = data["audited_at"].fillna(now)
         columns = [
-            "stock_code", "trade_date", "is_hkex_session", "providers_present",
+            "stock_code", "trade_date", "adjustment_type", "is_hkex_session", "providers_present",
             "provider_count", "official_suspended", "close_min", "close_max",
             "close_rel_spread", "volume_min", "volume_max", "amount_min", "amount_max",
             "amount_rel_spread", "conflict_type", "conflict_detail", "audited_at",
@@ -981,7 +1112,7 @@ class DuckDBStore:
             "cross_source_audit",
             data,
             columns,
-            ["stock_code", "trade_date"],
+            ["stock_code", "trade_date", "adjustment_type"],
             "_xsource_audit_df",
         )
 
@@ -990,26 +1121,30 @@ class DuckDBStore:
         frame: pd.DataFrame,
         *,
         sync_to_daily_bars: bool = True,
+        policy_version: str = "policy_v1",
         purge_scope: tuple[list[str], Any, Any, str] | None = None,
     ) -> int:
-        """Persist canonical bars and atomically synchronize eligible HKD rows to ``daily_bars``.
+        """Persist versioned canonical bars and atomically sync eligible HKD rows to ``daily_bars``.
 
-        When ``purge_scope=(stock_codes, start_date, end_date, adjustment_type)`` is
-        supplied, prior rows inside that exact scope are removed from both
-        ``canonical_daily_bars`` and ``daily_bars (source='canonical')`` before inserting
-        new rows, ensuring transitions to suspended, incomplete, or non-HKD states never
-        leave stale research bars behind. Even without ``purge_scope``, all keys present
-        in ``frame`` are deleted from ``daily_bars (source='canonical')`` prior to
-        inserting eligible (non-suspended, complete OHLCV, HKD) rows.
+        ``canonical_daily_bars`` is keyed by ``(stock_code, trade_date, adjustment_type,
+        policy_version)`` so multiple policies (e.g. ``policy_v1`` and ``policy_v2``)
+        coexist cleanly. When ``purge_scope=(stock_codes, start_date, end_date,
+        adjustment_type)`` is supplied, prior rows for that ``policy_version`` inside
+        that exact scope (all dates when ``start_date``/``end_date`` are ``None``) are
+        removed before inserting new rows. Only non-suspended, complete-OHLCV, explicitly
+        HKD rows sync to ``daily_bars (source='canonical')``.
         """
         if frame.empty and purge_scope is None:
             return 0
+        norm_policy = (policy_version or "policy_v1").strip() or "policy_v1"
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         columns = [
-            "stock_code", "trade_date", "adjustment_type", "currency",
+            "stock_code", "trade_date", "adjustment_type", "policy_version", "currency",
             "open", "high", "low", "close", "volume", "amount", "turnover_rate",
             "suspended", "is_zero_trade", "is_odd_lot_only", "nominal_close_outside_hl",
-            "primary_provider", "amount_provider", "selection_reason", "built_at",
+            "primary_provider", "primary_observation_id", "primary_version_num",
+            "amount_provider", "amount_observation_id", "amount_version_num",
+            "selection_reason", "built_at",
         ]
         data = pd.DataFrame(columns=columns)
         if not frame.empty:
@@ -1020,17 +1155,23 @@ class DuckDBStore:
                 data["built_at"] = data["built_at"].fillna(now)
             if "adjustment_type" not in data.columns:
                 data["adjustment_type"] = "raw"
-            if "currency" not in data.columns:
-                data["currency"] = "HKD"
+            if "policy_version" not in data.columns:
+                data["policy_version"] = norm_policy
             else:
-                data["currency"] = data["currency"].fillna("HKD").map(
-                    lambda v: str(v).strip().upper()
+                data["policy_version"] = data["policy_version"].fillna(norm_policy).map(
+                    lambda v: (str(v).strip() or norm_policy)
+                )
+            if "currency" not in data.columns:
+                data["currency"] = None
+            else:
+                data["currency"] = data["currency"].map(
+                    lambda v: None if v is None or pd.isna(v) else (str(v).strip().upper() or None)
                 )
             for column in columns:
                 if column not in data.columns:
                     data[column] = None
             data = data[columns].drop_duplicates(
-                ["stock_code", "trade_date", "adjustment_type"], keep="last"
+                ["stock_code", "trade_date", "adjustment_type", "policy_version"], keep="last"
             ).reset_index(drop=True)
 
         self.conn.execute("BEGIN TRANSACTION")
@@ -1040,16 +1181,25 @@ class DuckDBStore:
                 norm_adj = (scope_adj or "raw").strip().lower()
                 if scope_codes:
                     placeholders = ", ".join("?" for _ in scope_codes)
+                    date_clauses: list[str] = []
+                    date_params: list[Any] = []
+                    if scope_start is not None:
+                        date_clauses.append("trade_date >= ?")
+                        date_params.append(scope_start)
+                    if scope_end is not None:
+                        date_clauses.append("trade_date <= ?")
+                        date_params.append(scope_end)
+                    date_sql = (" AND " + " AND ".join(date_clauses)) if date_clauses else ""
                     self.conn.execute(
                         f"DELETE FROM canonical_daily_bars WHERE adjustment_type = ? "
-                        f"AND stock_code IN ({placeholders}) AND trade_date BETWEEN ? AND ?",
-                        [norm_adj, *scope_codes, scope_start, scope_end],
+                        f"AND policy_version = ? AND stock_code IN ({placeholders}){date_sql}",
+                        [norm_adj, norm_policy, *scope_codes, *date_params],
                     )
                     if sync_to_daily_bars:
                         self.conn.execute(
                             f"DELETE FROM daily_bars WHERE source = 'canonical' AND adjustment_type = ? "
-                            f"AND stock_code IN ({placeholders}) AND trade_date BETWEEN ? AND ?",
-                            [norm_adj, *scope_codes, scope_start, scope_end],
+                            f"AND stock_code IN ({placeholders}){date_sql}",
+                            [norm_adj, *scope_codes, *date_params],
                         )
 
             if not data.empty:
@@ -1063,6 +1213,7 @@ class DuckDBStore:
                             WHERE canonical_daily_bars.stock_code = c.stock_code
                               AND canonical_daily_bars.trade_date = c.trade_date
                               AND canonical_daily_bars.adjustment_type = c.adjustment_type
+                              AND canonical_daily_bars.policy_version = c.policy_version
                         )
                     """)
                     self.conn.execute(
@@ -1072,7 +1223,7 @@ class DuckDBStore:
                     self.conn.unregister("_canonical_bars_df")
 
                 if sync_to_daily_bars:
-                    keys_df = data[["stock_code", "trade_date", "adjustment_type"]].copy()
+                    keys_df = data[["stock_code", "trade_date", "adjustment_type"]].drop_duplicates().copy()
                     self.conn.register("_canon_keys_df", keys_df)
                     try:
                         self.conn.execute("""

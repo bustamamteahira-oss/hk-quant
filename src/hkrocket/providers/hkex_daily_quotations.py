@@ -45,8 +45,41 @@ _QUOTE_LINE2_RE = re.compile(
 _SALES_START_RE = re.compile(r"^\s*(\d{1,5})\s+(.*)$")
 _TRADE_TOKEN_RE = re.compile(r"([A-Z]?)([0-9][0-9,]*)-([0-9]+(?:\.[0-9]+)?)")
 _FILENAME_DATE_RE = re.compile(
-    r"(?:d|e_G)(\d{2})(\d{2})(\d{2})(?:e)?(?:__[0-9a-f]+)?\.htm$", re.IGNORECASE
+    r"(?:d|e_G)(\d{2})(\d{2})(\d{2})(?:e)?(?:__\d{8}T\d{6}(?:\d{6})?Z)?(?:__[0-9a-f]+)?\.htm$",
+    re.IGNORECASE,
 )
+
+
+def archive_version_sort_key(path: Path) -> tuple[str, str]:
+    """Return a chronological sort key using sidecar ``retrieved_at`` when available."""
+    meta_path = path.parent / f"{path.name}.meta.json"
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            retrieved = meta.get("retrieved_at")
+            if retrieved:
+                return (str(retrieved), path.name)
+        except (OSError, json.JSONDecodeError):
+            pass
+    # Original un-suffixed file predates timestamped revisions.
+    has_suffix = "__" in path.stem
+    return ("0000-00-00T00:00:00" if not has_suffix else "9999-99-99T99:99:99", path.name)
+
+
+def list_archived_versions(archive_dir: Path, base_filename: str) -> list[Path]:
+    """List original and revised archive files for one date/board in chronological order."""
+    base_path = Path(base_filename)
+    stem, suffix = base_path.stem, base_path.suffix
+    if not archive_dir.is_dir():
+        return []
+    matches = [
+        p
+        for p in archive_dir.iterdir()
+        if p.is_file()
+        and p.suffix.lower() == suffix.lower()
+        and (p.name == base_filename or p.stem.startswith(f"{stem}__"))
+    ]
+    return sorted(matches, key=archive_version_sort_key)
 
 
 def _clean_html_text(raw_html: str) -> str:
@@ -323,10 +356,12 @@ class HKEXDailyQuotationsProvider:
         archive_path = archive_dir / filename
         meta_path = archive_dir / f"{filename}.meta.json"
 
-        if archive_path.exists() and not force:
-            raw_html = archive_path.read_bytes().decode("iso-8859-1", errors="replace")
+        versions = list_archived_versions(archive_dir, filename)
+        latest_path = versions[-1] if versions else None
+        if latest_path is not None and not force:
+            raw_html = latest_path.read_bytes().decode("iso-8859-1", errors="replace")
             return parse_daily_quotation_html(
-                raw_html, trade_date, board, raw_file_path=str(archive_path)
+                raw_html, trade_date, board, raw_file_path=str(latest_path)
             )
 
         wait = self.request_interval_seconds - (
@@ -358,22 +393,21 @@ class HKEXDailyQuotationsProvider:
         supersedes: str | None = None
         target_path = archive_path
         target_meta_path = meta_path
-        if archive_path.exists():
-            existing_sha = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+        retrieved_dt = datetime.now(timezone.utc)
+        if latest_path is not None:
+            existing_sha = hashlib.sha256(latest_path.read_bytes()).hexdigest()
             if existing_sha == new_sha:
-                # Identical bytes: leave original file and metadata untouched.
+                # Identical bytes to latest version: leave archive untouched.
                 return parse_daily_quotation_html(
-                    raw_html, trade_date, board, raw_file_path=str(archive_path)
+                    raw_html, trade_date, board, raw_file_path=str(latest_path)
                 )
-            # Revised upstream response: keep original immutable archive and save a versioned copy.
-            versioned_name = f"{archive_path.stem}__{new_sha[:12]}{archive_path.suffix}"
+            # Revised upstream response: keep all prior versions immutable and append
+            # a UTC-timestamped sibling so lexicographic order matches chronology.
+            stamp = retrieved_dt.strftime("%Y%m%dT%H%M%S%fZ")
+            versioned_name = f"{archive_path.stem}__{stamp}__{new_sha[:12]}{archive_path.suffix}"
             target_path = archive_dir / versioned_name
             target_meta_path = archive_dir / f"{versioned_name}.meta.json"
-            supersedes = filename
-            if target_path.exists():
-                return parse_daily_quotation_html(
-                    raw_html, trade_date, board, raw_file_path=str(target_path)
-                )
+            supersedes = latest_path.name
 
         target_path.write_bytes(raw_bytes)
         meta: dict[str, object] = {
@@ -383,7 +417,7 @@ class HKEXDailyQuotationsProvider:
             "filename": target_path.name,
             "sha256": new_sha,
             "encoding_assumed": "iso-8859-1",
-            "retrieved_at": datetime.now(timezone.utc).isoformat(),
+            "retrieved_at": retrieved_dt.isoformat(),
             "bytes": len(raw_bytes),
         }
         if supersedes is not None:

@@ -270,8 +270,8 @@ def nominal_close_outside_hl_mask(
 
 
 def is_hkd_currency(value: Any) -> bool:
-    """Return True when currency is missing/blank or explicitly HKD."""
+    """Return True only when currency is explicitly HKD (fail-closed on unknown/missing)."""
     if value is None or pd.isna(value):
-        return True
+        return False
     token = str(value).strip().upper()
-    return token == "" or token == "HKD"
+    return token == "HKD"

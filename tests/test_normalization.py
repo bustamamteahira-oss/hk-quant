@@ -126,6 +126,8 @@ def test_invalid_ohlc_mask_flags_non_positive_prices_and_nominal_close_outside_h
     assert invalid_ohlc_mask(frame).tolist() == [True, True, False]
     assert nominal_close_outside_hl_mask(frame).tolist() == [False, True, False]
     assert is_hkd_currency("HKD")
-    assert is_hkd_currency(None)
+    assert not is_hkd_currency(None)
+    assert not is_hkd_currency("")
+    assert not is_hkd_currency("UNKNOWN")
     assert not is_hkd_currency("RMB")
     assert not is_hkd_currency("USD")

@@ -52,15 +52,30 @@ def test_xhkg_calendar_extends_safely_beyond_library_horizon():
 
 def test_trading_calendar_persists_in_duckdb(tmp_path):
     cal = HKEXCalendar()
-    frame = cal.build_calendar_frame(date(2026, 12, 14), date(2026, 12, 21))
+    full_frame = cal.build_calendar_frame(date(2026, 12, 14), date(2026, 12, 21))
+    sub_frame = cal.build_calendar_frame(date(2026, 12, 18), date(2026, 12, 21))
     with DuckDBStore(tmp_path / "cal.duckdb", tmp_path / "raw") as store:
-        saved = store.save_trading_calendar(frame)
-        assert saved == len(frame)
-        reloaded = store.query_df(
-            "SELECT trade_date, session_index FROM trading_calendar WHERE exchange = 'XHKG' ORDER BY trade_date"
+        assert store.save_trading_calendar(full_frame) == len(full_frame)
+        before = store.query_df(
+            "SELECT trade_date, session_index, prev_trade_date, next_trade_date "
+            "FROM trading_calendar WHERE exchange = 'XHKG' ORDER BY trade_date"
         )
-        assert len(reloaded) == saved
-        assert reloaded.iloc[0]["session_index"] == 0
+        assert len(before) == len(full_frame)
+        assert before["session_index"].diff().dropna().eq(1).all()
+        # Overwrite overlapping subrange; global indices and boundary neighbors must stay intact.
+        assert store.save_trading_calendar(sub_frame) == len(sub_frame)
+        after = store.query_df(
+            "SELECT trade_date, session_index, prev_trade_date, next_trade_date "
+            "FROM trading_calendar WHERE exchange = 'XHKG' ORDER BY trade_date"
+        )
+        after["trade_date"] = pd.to_datetime(after["trade_date"]).dt.date
+        row_18 = after[after["trade_date"] == date(2026, 12, 18)].iloc[0]
+        row_21 = after[after["trade_date"] == date(2026, 12, 21)].iloc[0]
+        before["trade_date"] = pd.to_datetime(before["trade_date"]).dt.date
+        orig_18 = before[before["trade_date"] == date(2026, 12, 18)].iloc[0]
+        assert int(row_18["session_index"]) == int(orig_18["session_index"])
+        assert pd.Timestamp(row_18["prev_trade_date"]).date() == date(2026, 12, 17)
+        assert pd.Timestamp(row_21["next_trade_date"]).date() == date(2026, 12, 22)
 
 
 def test_labels_support_xhkg_session_gap_and_adjustment_status():
