@@ -13,6 +13,8 @@ from .validation import evaluate_surge_folds, generate_purged_walk_forward_split
 
 LOG = logging.getLogger(__name__)
 
+STUDY_SCHEMA_VERSION = "2.0.0"
+
 # Integer outcome codes matching src/hkrocket/labels/triple_barrier.py semantics.
 OUTCOME_NOT_EVALUATED = 0
 OUTCOME_UPPER_HIT = 1
@@ -45,13 +47,22 @@ _REAL_TC_ACTIONS = (
     "bonus_issue",
 )
 
-# Default interpretable Surge Score weights (research hypothesis, to be verified OOS).
+# Default interpretable Surge Score v1 weights (baseline hypothesis from Phase 2A-3).
 DEFAULT_SCORE_WEIGHTS = {
     "amount": 0.30,
     "volume": 0.20,
     "price": 0.25,
     "breakout": 0.15,
     "persistence": 0.10,
+}
+
+# Phase 2A-4 volatility- & overextension-aware Surge Score v2 weights (fixed pre-specified hypothesis).
+DEFAULT_SCORE_V2_WEIGHTS = {
+    "breakout_40": 0.25,
+    "volume_40": 0.20,
+    "persistence": 0.20,
+    "amount": 0.15,
+    "calm_fresh": 0.20,
 }
 
 
@@ -88,19 +99,30 @@ def build_unified_surge_features(
     bundle_dir: Path,
     *,
     ca_proximity_sessions: int = 5,
+    ca_forward_attr_sessions: int = 20,
     persist_multiplier: float = 1.5,
     save_features_path: Path | None = None,
 ) -> pd.DataFrame:
-    """Compute strictly causal (<= signal_date) surge features from a v1.0.0 Parquet bundle.
+    """Compute strictly XHKG-session-indexed causal (<= signal_date) features from a v1.0.0 bundle.
 
-    Price-base discipline:
-    - ``raw`` bars feed volume ratios (VR5/10/20/40 mean & median), amount ratios (AR5/10/20/40
-      median), exact HKD ``amount``, ``active_days_20``, ``board_lot_notional``, and liquidity
-      tiers. Missing ``amount`` is never synthesized from ``close * volume``.
-    - ``tr_verified`` bars feed returns (1/5/10/20d), ``close_pos``, breakouts (10/20/40d),
-      and lagged consolidation range (``range_20_prev``).
-    - Windows require full prior observation count so warm-up bars return NULL instead of
-      noisy partial-window ratios.
+    Phase 2A-4 window contract (fixes bar-count stretching across suspensions):
+    - Every rolling lookback (``VR5/10/20/40``, ``AR5/10/20/40``, ``active_days_20``,
+      ``high_max_10/20/40_prev``, ``range_20_prev``, ``rv_20_prev``, ``persist_amt_5d``) uses
+      DuckDB ``RANGE BETWEEN ...`` on integer XHKG ``session_index`` — NEVER ``ROWS BETWEEN``.
+    - Returns (``ret_1d/5d/10d/20d``) look up the exact prior XHKG session ``session_index - k``
+      via ``RANGE BETWEEN k PRECEDING AND k PRECEDING``.
+    - A feature is populated ONLY when all ``k`` prior XHKG sessions exist (``cnt == k``);
+      partial/empty windows return ``NULL`` and are reported via ``cnt_v*`` and
+      ``win_cov_20_status``.
+    - Corporate-action proximity flags explicitly separate causal vs post-hoc diagnostics:
+      - ``ca_prev_5s``: real CA in ``[session_index - N, session_index]`` (strictly causal).
+      - ``near_ca_5s_posthoc``: real CA in ``[session_index - N, session_index + N]``
+        (**post-hoc robustness diagnostic only; NEVER a live filter**).
+      - ``ca_fwd_20s_posthoc``: real CA in ``[session_index - N, session_index + M]``
+        (covers the forward evaluation window for ``raw`` vs ``tr_verified`` attribution).
+    - Price-base discipline: ``raw`` feeds volume/amount/board_lot/liquidity; ``tr_verified``
+      feeds returns/close_pos/breakouts/range_20_prev/rv_20_prev. Missing ``amount`` is never
+      synthesized from ``close * volume``.
     """
     raw_p = _sql_quote(str(bundle_dir / "daily_bars_raw.parquet"))
     tr_p = _sql_quote(str(bundle_dir / "daily_bars_tr_verified.parquet"))
@@ -109,13 +131,14 @@ def build_unified_surge_features(
     ca_p = _sql_quote(str(bundle_dir / "corporate_actions.parquet"))
     tc_actions_sql = ", ".join(_sql_quote(a) for a in _REAL_TC_ACTIONS)
     ca_prox = int(ca_proximity_sessions)
+    ca_fwd = int(ca_forward_attr_sessions)
     p_mult = float(persist_multiplier)
 
     con = duckdb.connect()
     try:
         query = f"""
         WITH cal AS (
-            SELECT trade_date, session_index
+            SELECT trade_date, CAST(session_index AS BIGINT) AS session_index
             FROM read_parquet({cal_p})
             WHERE exchange = 'XHKG'
         ),
@@ -143,6 +166,9 @@ def build_unified_surge_features(
                 cal.session_index,
                 sec.board,
                 sec.board_lot,
+                CAST(r.open AS DOUBLE) AS raw_open,
+                CAST(r.high AS DOUBLE) AS raw_high,
+                CAST(r.low AS DOUBLE) AS raw_low,
                 CAST(r.close AS DOUBLE) AS raw_close,
                 CAST(r.volume AS DOUBLE) AS volume,
                 CAST(r.amount AS DOUBLE) AS amount,
@@ -158,45 +184,60 @@ def build_unified_surge_features(
             WHERE UPPER(COALESCE(r.currency, '')) = 'HKD'
               AND UPPER(COALESCE(a.currency, '')) = 'HKD'
         ),
-        base_win AS (
+        with_lags AS (
             SELECT
                 *,
                 session_index - LAG(session_index, 1) OVER w AS prev_gap_sessions,
-                session_index - LAG(session_index, 20) OVER w AS prev_20_span_sessions,
-                COUNT(volume) OVER (w ROWS BETWEEN 5 PRECEDING AND 1 PRECEDING) AS cnt_v5,
-                AVG(volume) OVER (w ROWS BETWEEN 5 PRECEDING AND 1 PRECEDING) AS vol_mean_5,
-                MEDIAN(volume) OVER (w ROWS BETWEEN 5 PRECEDING AND 1 PRECEDING) AS vol_med_5,
-                COUNT(volume) OVER (w ROWS BETWEEN 10 PRECEDING AND 1 PRECEDING) AS cnt_v10,
-                AVG(volume) OVER (w ROWS BETWEEN 10 PRECEDING AND 1 PRECEDING) AS vol_mean_10,
-                MEDIAN(volume) OVER (w ROWS BETWEEN 10 PRECEDING AND 1 PRECEDING) AS vol_med_10,
-                COUNT(volume) OVER (w ROWS BETWEEN 20 PRECEDING AND 1 PRECEDING) AS cnt_v20,
-                AVG(volume) OVER (w ROWS BETWEEN 20 PRECEDING AND 1 PRECEDING) AS vol_mean_20,
-                MEDIAN(volume) OVER (w ROWS BETWEEN 20 PRECEDING AND 1 PRECEDING) AS vol_med_20,
-                COUNT(volume) OVER (w ROWS BETWEEN 40 PRECEDING AND 1 PRECEDING) AS cnt_v40,
-                AVG(volume) OVER (w ROWS BETWEEN 40 PRECEDING AND 1 PRECEDING) AS vol_mean_40,
-                MEDIAN(volume) OVER (w ROWS BETWEEN 40 PRECEDING AND 1 PRECEDING) AS vol_med_40,
-                COUNT(amount) OVER (w ROWS BETWEEN 5 PRECEDING AND 1 PRECEDING) AS cnt_a5,
-                MEDIAN(amount) OVER (w ROWS BETWEEN 5 PRECEDING AND 1 PRECEDING) AS amt_med_5,
-                COUNT(amount) OVER (w ROWS BETWEEN 10 PRECEDING AND 1 PRECEDING) AS cnt_a10,
-                MEDIAN(amount) OVER (w ROWS BETWEEN 10 PRECEDING AND 1 PRECEDING) AS amt_med_10,
-                COUNT(amount) OVER (w ROWS BETWEEN 20 PRECEDING AND 1 PRECEDING) AS cnt_a20,
-                MEDIAN(amount) OVER (w ROWS BETWEEN 20 PRECEDING AND 1 PRECEDING) AS amt_med_20,
-                COUNT(amount) OVER (w ROWS BETWEEN 40 PRECEDING AND 1 PRECEDING) AS cnt_a40,
-                MEDIAN(amount) OVER (w ROWS BETWEEN 40 PRECEDING AND 1 PRECEDING) AS amt_med_40,
-                SUM(CASE WHEN volume > 0 THEN 1 ELSE 0 END) OVER (w ROWS BETWEEN 20 PRECEDING AND 1 PRECEDING) AS active_days_20_raw,
-                COUNT(tr_high) OVER (w ROWS BETWEEN 10 PRECEDING AND 1 PRECEDING) AS cnt_h10,
-                MAX(tr_high) OVER (w ROWS BETWEEN 10 PRECEDING AND 1 PRECEDING) AS high_max_10_prev,
-                COUNT(tr_high) OVER (w ROWS BETWEEN 20 PRECEDING AND 1 PRECEDING) AS cnt_h20,
-                MAX(tr_high) OVER (w ROWS BETWEEN 20 PRECEDING AND 1 PRECEDING) AS high_max_20_prev,
-                MIN(tr_low) OVER (w ROWS BETWEEN 20 PRECEDING AND 1 PRECEDING) AS low_min_20_prev,
-                MEDIAN(tr_close) OVER (w ROWS BETWEEN 20 PRECEDING AND 1 PRECEDING) AS close_med_20_prev,
-                COUNT(tr_high) OVER (w ROWS BETWEEN 40 PRECEDING AND 1 PRECEDING) AS cnt_h40,
-                MAX(tr_high) OVER (w ROWS BETWEEN 40 PRECEDING AND 1 PRECEDING) AS high_max_40_prev,
-                LAG(tr_close, 1) OVER w AS tr_close_l1,
-                LAG(tr_close, 5) OVER w AS tr_close_l5,
-                LAG(tr_close, 10) OVER w AS tr_close_l10,
-                LAG(tr_close, 20) OVER w AS tr_close_l20
+                session_index - LAG(session_index, 20) OVER w AS prev_20_obs_span_sessions,
+                MAX(tr_close) OVER (w RANGE BETWEEN 1 PRECEDING AND 1 PRECEDING) AS tr_close_l1,
+                MAX(tr_close) OVER (w RANGE BETWEEN 5 PRECEDING AND 5 PRECEDING) AS tr_close_l5,
+                MAX(tr_close) OVER (w RANGE BETWEEN 10 PRECEDING AND 10 PRECEDING) AS tr_close_l10,
+                MAX(tr_close) OVER (w RANGE BETWEEN 20 PRECEDING AND 20 PRECEDING) AS tr_close_l20
             FROM joined
+            WINDOW w AS (PARTITION BY stock_code ORDER BY session_index)
+        ),
+        with_ret1 AS (
+            SELECT
+                *,
+                CASE WHEN tr_close_l1 > 0 THEN tr_close / tr_close_l1 - 1.0 ELSE NULL END AS ret_1d
+            FROM with_lags
+        ),
+        base_win AS (
+            SELECT
+                *,
+                -- Strict XHKG session-index RANGE windows (never ROWS BETWEEN).
+                COUNT(volume) OVER (w RANGE BETWEEN 5 PRECEDING AND 1 PRECEDING) AS cnt_v5,
+                AVG(volume) OVER (w RANGE BETWEEN 5 PRECEDING AND 1 PRECEDING) AS vol_mean_5,
+                MEDIAN(volume) OVER (w RANGE BETWEEN 5 PRECEDING AND 1 PRECEDING) AS vol_med_5,
+                COUNT(volume) OVER (w RANGE BETWEEN 10 PRECEDING AND 1 PRECEDING) AS cnt_v10,
+                AVG(volume) OVER (w RANGE BETWEEN 10 PRECEDING AND 1 PRECEDING) AS vol_mean_10,
+                MEDIAN(volume) OVER (w RANGE BETWEEN 10 PRECEDING AND 1 PRECEDING) AS vol_med_10,
+                COUNT(volume) OVER (w RANGE BETWEEN 20 PRECEDING AND 1 PRECEDING) AS cnt_v20,
+                AVG(volume) OVER (w RANGE BETWEEN 20 PRECEDING AND 1 PRECEDING) AS vol_mean_20,
+                MEDIAN(volume) OVER (w RANGE BETWEEN 20 PRECEDING AND 1 PRECEDING) AS vol_med_20,
+                COUNT(volume) OVER (w RANGE BETWEEN 40 PRECEDING AND 1 PRECEDING) AS cnt_v40,
+                AVG(volume) OVER (w RANGE BETWEEN 40 PRECEDING AND 1 PRECEDING) AS vol_mean_40,
+                MEDIAN(volume) OVER (w RANGE BETWEEN 40 PRECEDING AND 1 PRECEDING) AS vol_med_40,
+                COUNT(amount) OVER (w RANGE BETWEEN 5 PRECEDING AND 1 PRECEDING) AS cnt_a5,
+                MEDIAN(amount) OVER (w RANGE BETWEEN 5 PRECEDING AND 1 PRECEDING) AS amt_med_5,
+                COUNT(amount) OVER (w RANGE BETWEEN 10 PRECEDING AND 1 PRECEDING) AS cnt_a10,
+                MEDIAN(amount) OVER (w RANGE BETWEEN 10 PRECEDING AND 1 PRECEDING) AS amt_med_10,
+                COUNT(amount) OVER (w RANGE BETWEEN 20 PRECEDING AND 1 PRECEDING) AS cnt_a20,
+                MEDIAN(amount) OVER (w RANGE BETWEEN 20 PRECEDING AND 1 PRECEDING) AS amt_med_20,
+                COUNT(amount) OVER (w RANGE BETWEEN 40 PRECEDING AND 1 PRECEDING) AS cnt_a40,
+                MEDIAN(amount) OVER (w RANGE BETWEEN 40 PRECEDING AND 1 PRECEDING) AS amt_med_40,
+                SUM(CASE WHEN volume > 0 THEN 1 ELSE 0 END) OVER (w RANGE BETWEEN 20 PRECEDING AND 1 PRECEDING) AS active_days_20_raw,
+                COUNT(tr_high) OVER (w RANGE BETWEEN 10 PRECEDING AND 1 PRECEDING) AS cnt_h10,
+                MAX(tr_high) OVER (w RANGE BETWEEN 10 PRECEDING AND 1 PRECEDING) AS high_max_10_prev,
+                COUNT(tr_high) OVER (w RANGE BETWEEN 20 PRECEDING AND 1 PRECEDING) AS cnt_h20,
+                MAX(tr_high) OVER (w RANGE BETWEEN 20 PRECEDING AND 1 PRECEDING) AS high_max_20_prev,
+                MIN(tr_low) OVER (w RANGE BETWEEN 20 PRECEDING AND 1 PRECEDING) AS low_min_20_prev,
+                MEDIAN(tr_close) OVER (w RANGE BETWEEN 20 PRECEDING AND 1 PRECEDING) AS close_med_20_prev,
+                COUNT(tr_high) OVER (w RANGE BETWEEN 40 PRECEDING AND 1 PRECEDING) AS cnt_h40,
+                MAX(tr_high) OVER (w RANGE BETWEEN 40 PRECEDING AND 1 PRECEDING) AS high_max_40_prev,
+                COUNT(ret_1d) OVER (w RANGE BETWEEN 20 PRECEDING AND 1 PRECEDING) AS cnt_ret20,
+                STDDEV_SAMP(ret_1d) OVER (w RANGE BETWEEN 20 PRECEDING AND 1 PRECEDING) AS rv_20_raw
+            FROM with_ret1
             WINDOW w AS (PARTITION BY stock_code ORDER BY session_index)
         ),
         with_flags AS (
@@ -213,7 +254,7 @@ def build_unified_surge_features(
                 f.*,
                 SUM(is_high_amt_day) OVER (
                     PARTITION BY stock_code ORDER BY session_index
-                    ROWS BETWEEN 4 PRECEDING AND CURRENT ROW
+                    RANGE BETWEEN 4 PRECEDING AND CURRENT ROW
                 ) AS persist_amt_5d
             FROM with_flags f
         ),
@@ -221,11 +262,13 @@ def build_unified_surge_features(
             SELECT
                 p.stock_code,
                 p.trade_date,
-                COALESCE(BOOL_OR(ABS(p.session_index - c.ca_sidx) <= {ca_prox}), FALSE) AS near_ca_5s
+                COALESCE(BOOL_OR(c.ca_sidx BETWEEN p.session_index - {ca_prox} AND p.session_index), FALSE) AS ca_prev_5s,
+                COALESCE(BOOL_OR(c.ca_sidx BETWEEN p.session_index - {ca_prox} AND p.session_index + {ca_prox}), FALSE) AS near_ca_5s_posthoc,
+                COALESCE(BOOL_OR(c.ca_sidx BETWEEN p.session_index - {ca_prox} AND p.session_index + {ca_fwd}), FALSE) AS ca_fwd_20s_posthoc
             FROM persisted p
             LEFT JOIN ca_events c
               ON p.stock_code = c.stock_code
-             AND c.ca_sidx BETWEEN p.session_index - {ca_prox} AND p.session_index + {ca_prox}
+             AND c.ca_sidx BETWEEN p.session_index - {ca_prox} AND p.session_index + {ca_fwd}
             GROUP BY p.stock_code, p.trade_date
         )
         SELECT
@@ -234,6 +277,9 @@ def build_unified_surge_features(
             CAST(p.session_index AS INTEGER) AS session_index,
             p.board,
             CAST(p.board_lot AS DOUBLE) AS board_lot,
+            p.raw_open,
+            p.raw_high,
+            p.raw_low,
             p.raw_close,
             p.raw_close * CAST(p.board_lot AS DOUBLE) AS board_lot_notional,
             p.volume,
@@ -243,9 +289,20 @@ def build_unified_surge_features(
             p.tr_low,
             p.tr_close,
             CAST(p.prev_gap_sessions AS INTEGER) AS prev_gap_sessions,
-            CAST(p.prev_20_span_sessions AS INTEGER) AS prev_20_span_sessions,
+            CAST(p.prev_20_obs_span_sessions AS INTEGER) AS prev_20_obs_span_sessions,
             COALESCE(p.prev_gap_sessions > 1, FALSE) AS is_post_resume,
-            COALESCE(cf.near_ca_5s, FALSE) AS near_ca_5s,
+            COALESCE(cf.ca_prev_5s, FALSE) AS ca_prev_5s,
+            COALESCE(cf.near_ca_5s_posthoc, FALSE) AS near_ca_5s_posthoc,
+            COALESCE(cf.ca_fwd_20s_posthoc, FALSE) AS ca_fwd_20s_posthoc,
+            CAST(p.cnt_v5 AS INTEGER) AS cnt_v5,
+            CAST(p.cnt_v10 AS INTEGER) AS cnt_v10,
+            CAST(p.cnt_v20 AS INTEGER) AS cnt_v20,
+            CAST(p.cnt_v40 AS INTEGER) AS cnt_v40,
+            CASE
+                WHEN p.cnt_v20 = 20 THEN 'full'
+                WHEN p.cnt_v20 > 0 THEN 'partial'
+                ELSE 'empty'
+            END AS win_cov_20_status,
             CASE WHEN p.cnt_v20 = 20 THEN CAST(p.active_days_20_raw AS INTEGER) ELSE NULL END AS active_days_20,
             CASE WHEN p.cnt_a20 = 20 THEN p.amt_med_20 ELSE NULL END AS amount_median_20,
             CASE WHEN p.cnt_v5 = 5 THEN p.volume / NULLIF(p.vol_mean_5, 0) ELSE NULL END AS vr5_mean,
@@ -260,10 +317,11 @@ def build_unified_surge_features(
             CASE WHEN p.cnt_a10 = 10 THEN p.amount / NULLIF(p.amt_med_10, 0) ELSE NULL END AS ar10_med,
             CASE WHEN p.cnt_a20 = 20 THEN p.amount / NULLIF(p.amt_med_20, 0) ELSE NULL END AS ar20_med,
             CASE WHEN p.cnt_a40 = 40 THEN p.amount / NULLIF(p.amt_med_40, 0) ELSE NULL END AS ar40_med,
-            CASE WHEN p.tr_close_l1 > 0 THEN p.tr_close / p.tr_close_l1 - 1.0 ELSE NULL END AS ret_1d,
+            p.ret_1d,
             CASE WHEN p.tr_close_l5 > 0 THEN p.tr_close / p.tr_close_l5 - 1.0 ELSE NULL END AS ret_5d,
             CASE WHEN p.tr_close_l10 > 0 THEN p.tr_close / p.tr_close_l10 - 1.0 ELSE NULL END AS ret_10d,
             CASE WHEN p.tr_close_l20 > 0 THEN p.tr_close / p.tr_close_l20 - 1.0 ELSE NULL END AS ret_20d,
+            CASE WHEN p.cnt_ret20 = 20 THEN p.rv_20_raw ELSE NULL END AS rv_20_prev,
             CASE WHEN p.tr_high > p.tr_low THEN (p.tr_close - p.tr_low) / (p.tr_high - p.tr_low) ELSE NULL END AS close_pos,
             CASE WHEN p.cnt_h10 = 10 THEN p.high_max_10_prev ELSE NULL END AS high_max_10_prev,
             CASE WHEN p.cnt_h20 = 20 THEN p.high_max_20_prev ELSE NULL END AS high_max_20_prev,
@@ -305,6 +363,8 @@ def compute_vectorized_triple_barrier_and_speed(
     profit_take: float = 0.30,
     stop_loss: float = -0.15,
     max_entry_session_gap: int = 5,
+    price_prefix: str = "tr_",
+    complete_status: str = STATUS_COMPLETE,
 ) -> dict[int, dict[str, np.ndarray]]:
     """Vectorized gross (pre-cost) Triple-Barrier & speed labels matching ``triple_barrier.py``.
 
@@ -326,13 +386,12 @@ def compute_vectorized_triple_barrier_and_speed(
     codes = panel["stock_code"].astype(str).to_numpy()
     code_id = pd.factorize(codes, sort=False)[0].astype("int32")
     sidx = panel["session_index"].to_numpy(dtype="int64")
-    opens = pd.to_numeric(panel["tr_open"], errors="coerce").to_numpy(dtype="float64")
-    highs = pd.to_numeric(panel["tr_high"], errors="coerce").to_numpy(dtype="float64")
-    lows = pd.to_numeric(panel["tr_low"], errors="coerce").to_numpy(dtype="float64")
-    closes = pd.to_numeric(panel["tr_close"], errors="coerce").to_numpy(dtype="float64")
+    opens = pd.to_numeric(panel[f"{price_prefix}open"], errors="coerce").to_numpy(dtype="float64")
+    highs = pd.to_numeric(panel[f"{price_prefix}high"], errors="coerce").to_numpy(dtype="float64")
+    lows = pd.to_numeric(panel[f"{price_prefix}low"], errors="coerce").to_numpy(dtype="float64")
+    closes = pd.to_numeric(panel[f"{price_prefix}close"], errors="coerce").to_numpy(dtype="float64")
     vols = pd.to_numeric(panel["volume"], errors="coerce").to_numpy(dtype="float64")
 
-    # Compute per-security max session_index via vectorized group bounds.
     starts = np.r_[0, np.flatnonzero(code_id[1:] != code_id[:-1]) + 1]
     ends = np.r_[starts[1:], n]
     stock_max_sidx = np.empty(n, dtype="int64")
@@ -371,8 +430,6 @@ def compute_vectorized_triple_barrier_and_speed(
         bad_entry = (~immature) & (~gap_entry_fail) & (~entry_ok)
         statuses[bad_entry] = STATUS_BAD_ENTRY
 
-        # Full coverage (min_window_coverage == 1.0) on strictly increasing integer sidx
-        # means offset +horizon belongs to the same security and equals next_sidx + horizon - 1.
         full_cov = np.zeros(n, dtype=bool)
         if n > horizon:
             full_cov[:-horizon] = (
@@ -381,7 +438,6 @@ def compute_vectorized_triple_barrier_and_speed(
             )
         gap_win = (~immature) & (~gap_entry_fail) & (~bad_entry) & (~full_cov)
         if gap_win.any():
-            # Classify sparse incomplete windows identically to triple_barrier.py.
             stock_ends = ends
             for idx in np.flatnonzero(gap_win):
                 cid = int(code_id[idx])
@@ -523,7 +579,7 @@ def compute_vectorized_triple_barrier_and_speed(
                     c_end = closes[v_idx[still_open] + horizon]
                     gret[still_open] = c_end / e_px[still_open] - 1.0
 
-                statuses[v_idx] = STATUS_COMPLETE
+                statuses[v_idx] = complete_status
                 outcome_code[v_idx] = outc
                 barrier_label[v_idx] = lbl
                 upper_hit_any[v_idx] = u_any
@@ -591,17 +647,21 @@ def compute_surge_scores(
     *,
     weights: dict[str, float] | None = None,
 ) -> pd.DataFrame:
-    """Compute strictly cross-sectional (same-date) percentile-ranked Surge Score (Algorithm D)."""
+    """Compute Surge Score v1 (same-date percentile ranks) WITHOUT silent zero-filling.
+
+    Any row missing any of the 5 component groups receives ``surge_score = NaN`` and
+    ``score_is_complete = False`` so incomplete rows are never misread as low-scoring stocks.
+    """
     w = weights if weights is not None else DEFAULT_SCORE_WEIGHTS
     dates = panel["trade_date"]
 
-    def _pct(series: pd.Series) -> pd.Series:
+    def _pct_raw(series: pd.Series) -> pd.Series:
         num = pd.to_numeric(series, errors="coerce")
-        return num.groupby(dates).rank(pct=True, method="average").fillna(0.0)
+        return num.groupby(dates).rank(pct=True, method="average")
 
-    ar_s = 0.5 * _pct(panel["ar20_med"]) + 0.5 * _pct(panel["amount"])
-    vol_s = 0.5 * _pct(panel["vr20_mean"]) + 0.5 * _pct(panel["vr20_med"])
-    px_s = 0.5 * _pct(panel["ret_5d"]) + 0.5 * _pct(panel["ret_20d"])
+    ar_s = 0.5 * _pct_raw(panel["ar20_med"]) + 0.5 * _pct_raw(panel["amount"])
+    vol_s = 0.5 * _pct_raw(panel["vr20_mean"]) + 0.5 * _pct_raw(panel["vr20_med"])
+    px_s = 0.5 * _pct_raw(panel["ret_5d"]) + 0.5 * _pct_raw(panel["ret_20d"])
 
     b10_ratio = pd.to_numeric(panel["tr_close"], errors="coerce") / pd.to_numeric(
         panel["high_max_10_prev"], errors="coerce"
@@ -609,29 +669,161 @@ def compute_surge_scores(
     b20_ratio = pd.to_numeric(panel["tr_close"], errors="coerce") / pd.to_numeric(
         panel["high_max_20_prev"], errors="coerce"
     ).replace(0, np.nan)
-    brk_s = 0.5 * _pct(b10_ratio) + 0.5 * _pct(b20_ratio)
-    per_s = _pct(panel["persist_amt_5d"])
+    brk_s = 0.5 * _pct_raw(b10_ratio) + 0.5 * _pct_raw(b20_ratio)
+    per_s = _pct_raw(panel["persist_amt_5d"])
 
-    score = (
-        w["amount"] * ar_s
-        + w["volume"] * vol_s
-        + w["price"] * px_s
-        + w["breakout"] * brk_s
-        + w["persistence"] * per_s
-    )
-    out = pd.DataFrame({
+    comps = pd.DataFrame({
         "s_amount": ar_s.to_numpy(dtype="float64"),
         "s_volume": vol_s.to_numpy(dtype="float64"),
         "s_price": px_s.to_numpy(dtype="float64"),
         "s_breakout": brk_s.to_numpy(dtype="float64"),
         "s_persistence": per_s.to_numpy(dtype="float64"),
-        "surge_score": score.to_numpy(dtype="float64"),
     }, index=panel.index)
-    # Daily rank within date (1 = highest score) on rows with full 20-day baseline.
-    eligible = panel["active_days_20"].notna() & panel["amount"].notna() & (panel["amount"] > 0)
-    rank_vals = out["surge_score"].where(eligible, np.nan).groupby(dates).rank(ascending=False, method="first")
-    out["surge_rank"] = rank_vals.to_numpy(dtype="float64")
+    valid_cnt = comps.notna().sum(axis=1).to_numpy(dtype="int8")
+    is_complete = valid_cnt == 5
+    score = (
+        w["amount"] * comps["s_amount"]
+        + w["volume"] * comps["s_volume"]
+        + w["price"] * comps["s_price"]
+        + w["breakout"] * comps["s_breakout"]
+        + w["persistence"] * comps["s_persistence"]
+    ).where(is_complete, np.nan)
+
+    out = comps.copy()
+    out["score_valid_components"] = valid_cnt
+    out["score_is_complete"] = is_complete
+    out["surge_score"] = score.to_numpy(dtype="float64")
+    eligible = is_complete & panel["active_days_20"].notna().to_numpy() & (
+        pd.to_numeric(panel["amount"], errors="coerce").to_numpy(dtype="float64") > 0
+    )
+    out["surge_rank"] = (
+        out["surge_score"].where(eligible, np.nan).groupby(dates).rank(ascending=False, method="first").to_numpy(dtype="float64")
+    )
     return out
+
+
+def compute_surge_scores_v2(
+    panel: pd.DataFrame,
+    *,
+    weights: dict[str, float] | None = None,
+) -> pd.DataFrame:
+    """Compute Phase 2A-4 anti-chasing, volatility-aware Surge Score v2 (strictly same-date)."""
+    w = weights if weights is not None else DEFAULT_SCORE_V2_WEIGHTS
+    dates = panel["trade_date"]
+
+    def _pct_raw(series: pd.Series) -> pd.Series:
+        num = pd.to_numeric(series, errors="coerce")
+        return num.groupby(dates).rank(pct=True, method="average")
+
+    b40_ratio = pd.to_numeric(panel["tr_close"], errors="coerce") / pd.to_numeric(
+        panel["high_max_40_prev"], errors="coerce"
+    ).replace(0, np.nan)
+    s_brk40 = _pct_raw(b40_ratio)
+    s_vr40 = _pct_raw(panel["vr40_mean"])
+    s_per = _pct_raw(panel["persist_amt_5d"])
+    s_amt = _pct_raw(panel["amount"])
+    # Penalize extreme 5d overextension and extreme prior 20-session realized volatility.
+    s_calm_fresh = 0.5 * (1.0 - _pct_raw(panel["ret_5d"])) + 0.5 * (1.0 - _pct_raw(panel["rv_20_prev"]))
+
+    comps = pd.DataFrame({
+        "s2_breakout_40": s_brk40.to_numpy(dtype="float64"),
+        "s2_volume_40": s_vr40.to_numpy(dtype="float64"),
+        "s2_persistence": s_per.to_numpy(dtype="float64"),
+        "s2_amount": s_amt.to_numpy(dtype="float64"),
+        "s2_calm_fresh": s_calm_fresh.to_numpy(dtype="float64"),
+    }, index=panel.index)
+    valid_cnt = comps.notna().sum(axis=1).to_numpy(dtype="int8")
+    is_complete = valid_cnt == 5
+    score_v2 = (
+        w["breakout_40"] * comps["s2_breakout_40"]
+        + w["volume_40"] * comps["s2_volume_40"]
+        + w["persistence"] * comps["s2_persistence"]
+        + w["amount"] * comps["s2_amount"]
+        + w["calm_fresh"] * comps["s2_calm_fresh"]
+    ).where(is_complete, np.nan)
+
+    out = comps.copy()
+    out["score_v2_valid_components"] = valid_cnt
+    out["score_v2_is_complete"] = is_complete
+    out["surge_score_v2"] = score_v2.to_numpy(dtype="float64")
+    return out
+
+
+def compute_raw_vs_tr_attribution(
+    panel: pd.DataFrame,
+    tr_ld: dict[str, np.ndarray],
+    sidx_to_date: dict[int, date],
+    *,
+    horizon: int,
+    profit_take: float,
+    stop_loss: float,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Compare exact Triple-Barrier outcomes on ``raw`` vs ``tr_verified`` OHLC."""
+    raw_res = compute_vectorized_triple_barrier_and_speed(
+        panel,
+        sidx_to_date,
+        horizons=(horizon,),
+        profit_take=profit_take,
+        stop_loss=stop_loss,
+        price_prefix="raw_",
+        complete_status="complete_raw_unadjusted",
+    )[horizon]
+
+    tr_ok = tr_ld["label_status"] == STATUS_COMPLETE
+    raw_ok = raw_res["label_status"] == "complete_raw_unadjusted"
+    common = tr_ok & raw_ok
+    near_ca_fwd = panel["ca_fwd_20s_posthoc"].to_numpy(dtype=bool)
+    codes = panel["stock_code"].astype(str).to_numpy()
+
+    def _slice_row(label: str, mask: np.ndarray) -> dict:
+        n_rows = int(mask.sum())
+        if n_rows == 0:
+            return {
+                "slice": label, "common_complete_rows": 0,
+                "raw_only_complete_rows": int((raw_ok & (~tr_ok)).sum()),
+                "tr_only_complete_rows": int((tr_ok & (~raw_ok)).sum()),
+                "raw_upper_hit_rate": np.nan, "tr_upper_hit_rate": np.nan,
+                "raw_lower_hit_rate": np.nan, "tr_lower_hit_rate": np.nan,
+                "raw_gross_return_mean": np.nan, "tr_gross_return_mean": np.nan,
+                "outcome_flip_count": 0, "outcome_flip_rate": np.nan,
+                "label_flip_count": 0, "label_flip_rate": np.nan,
+            }
+        flips = raw_res["outcome_code"][mask] != tr_ld["outcome_code"][mask]
+        lbl_flips = raw_res["barrier_label"][mask] != tr_ld["barrier_label"][mask]
+        return {
+            "slice": label,
+            "common_complete_rows": n_rows,
+            "raw_only_complete_rows": int((raw_ok & (~tr_ok)).sum()),
+            "tr_only_complete_rows": int((tr_ok & (~raw_ok)).sum()),
+            "raw_upper_hit_rate": float(np.mean(raw_res["barrier_label"][mask])),
+            "tr_upper_hit_rate": float(np.mean(tr_ld["barrier_label"][mask])),
+            "raw_lower_hit_rate": float(np.mean(raw_res["outcome_code"][mask] == OUTCOME_LOWER_HIT)),
+            "tr_lower_hit_rate": float(np.mean(tr_ld["outcome_code"][mask] == OUTCOME_LOWER_HIT)),
+            "raw_gross_return_mean": float(np.nanmean(raw_res["gross_return"][mask])),
+            "tr_gross_return_mean": float(np.nanmean(tr_ld["gross_return"][mask])),
+            "outcome_flip_count": int(flips.sum()),
+            "outcome_flip_rate": float(np.mean(flips)),
+            "label_flip_count": int(lbl_flips.sum()),
+            "label_flip_rate": float(np.mean(lbl_flips)),
+        }
+
+    attr_df = pd.DataFrame([
+        _slice_row("all_common_complete", common),
+        _slice_row("ca_window_20s_posthoc", common & near_ca_fwd),
+        _slice_row("far_from_ca_posthoc", common & (~near_ca_fwd)),
+    ])
+    all_flips = common & (raw_res["outcome_code"] != tr_ld["outcome_code"])
+    if all_flips.any():
+        flip_df = (
+            pd.DataFrame({"stock_code": codes[all_flips], "in_ca_window": near_ca_fwd[all_flips]})
+            .groupby("stock_code", as_index=False)
+            .agg(outcome_flip_rows=("in_ca_window", "count"), ca_window_flip_rows=("in_ca_window", "sum"))
+            .sort_values("outcome_flip_rows", ascending=False)
+            .head(30)
+        )
+    else:
+        flip_df = pd.DataFrame(columns=["stock_code", "outcome_flip_rows", "ca_window_flip_rows"])
+    return attr_df, flip_df
 
 
 def _summarize_mask(
@@ -644,6 +836,8 @@ def _summarize_mask(
     cooldown_sessions: int,
     base_upper_rate: float,
     months_span: float,
+    profit_take: float,
+    stop_loss: float,
     extra: dict | None = None,
 ) -> dict:
     dedup = deduplicate_causal_mask(code_id, sidx, mask_raw, cooldown_sessions)
@@ -665,14 +859,22 @@ def _summarize_mask(
     if valid_n > 0:
         lbl = lbl_dict["barrier_label"][valid_mask]
         outc = lbl_dict["outcome_code"][valid_mask]
+        gret = lbl_dict["gross_return"][valid_mask]
         u_rate = float(np.mean(lbl))
-        u_any = float(np.mean(lbl_dict["upper_hit_any"][valid_mask]))
+        l_rate = float(np.mean(outc == OUTCOME_LOWER_HIT))
+        t_mask = outc == OUTCOME_TIMEOUT
+        ul_sum = u_rate + l_rate
         row.update({
             "upper_hit_rate": u_rate,
-            "upper_hit_any_rate": u_any,
-            "lower_hit_rate": float(np.mean(outc == OUTCOME_LOWER_HIT)),
+            "upper_hit_any_rate": float(np.mean(lbl_dict["upper_hit_any"][valid_mask])),
+            "lower_hit_rate": l_rate,
             "ambiguous_rate": float(np.mean(outc == OUTCOME_AMBIGUOUS)),
-            "timeout_rate": float(np.mean(outc == OUTCOME_TIMEOUT)),
+            "timeout_rate": float(np.mean(t_mask)),
+            "u_over_ul": (u_rate / ul_sum) if ul_sum > 0 else np.nan,
+            "barrier_ev_proxy": profit_take * u_rate + stop_loss * l_rate,
+            "gross_return_mean": float(np.nanmean(gret)),
+            "gross_return_median": float(np.nanmedian(gret)),
+            "timeout_return_mean": float(np.nanmean(gret[t_mask])) if t_mask.any() else np.nan,
             "lift_vs_baseline": (u_rate / base_upper_rate) if (np.isfinite(base_upper_rate) and base_upper_rate > 0) else np.nan,
             "mfe_median": float(np.nanmedian(lbl_dict["mfe"][valid_mask])),
             "mae_median": float(np.nanmedian(lbl_dict["mae"][valid_mask])),
@@ -685,6 +887,8 @@ def _summarize_mask(
         row.update({
             "upper_hit_rate": np.nan, "upper_hit_any_rate": np.nan,
             "lower_hit_rate": np.nan, "ambiguous_rate": np.nan, "timeout_rate": np.nan,
+            "u_over_ul": np.nan, "barrier_ev_proxy": np.nan,
+            "gross_return_mean": np.nan, "gross_return_median": np.nan, "timeout_return_mean": np.nan,
             "lift_vs_baseline": np.nan, "mfe_median": np.nan, "mae_median": np.nan,
             "holding_sessions_median": np.nan, "hit_10pct_3d_rate": np.nan,
             "hit_15pct_5d_rate": np.nan, "hit_20pct_10d_rate": np.nan,
@@ -697,7 +901,7 @@ def _summarize_mask(
 def run_surge_study(
     bundle_dir: str | Path,
     *,
-    output_dir: str | Path = "reports/phase2a3_surge_study",
+    output_dir: str | Path = "reports/phase2a4_surge_study",
     horizons: tuple[int, ...] = (10, 20, 30),
     primary_horizon: int = 20,
     profit_take: float = 0.30,
@@ -710,7 +914,7 @@ def run_surge_study(
     embargo_sessions: int = 20,
     save_features: bool = False,
 ) -> dict:
-    """Run the full Phase 2A-3 gross upside-surge research suite on a v1.0.0 Parquet bundle."""
+    """Run Phase 2A-4 gross upside-surge research suite on a v1.0.0 Parquet bundle."""
     bdir, manifest = validate_bundle_dir(bundle_dir)
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -718,10 +922,11 @@ def run_surge_study(
         horizons = tuple(sorted(set(horizons) | {primary_horizon}))
 
     feat_path = out_dir / "surge_features.parquet" if save_features else None
-    LOG.info("Building strictly causal surge features from %s ...", bdir)
+    LOG.info("Building strict XHKG session-window causal features from %s ...", bdir)
     panel = build_unified_surge_features(
         bdir,
         ca_proximity_sessions=ca_proximity_sessions,
+        ca_forward_attr_sessions=primary_horizon,
         save_features_path=feat_path,
     )
     if panel.empty:
@@ -733,8 +938,10 @@ def run_surge_study(
     sidx_to_date = dict(zip(cal_df["session_index"].astype(int), cal_df["trade_date"]))
     all_sessions = cal_df["trade_date"].tolist()
 
-    LOG.info("Computing vectorized Triple-Barrier (%s, +%d%% / %d%%) and speed metrics on %d rows ...",
-             horizons, round(profit_take * 100), round(stop_loss * 100), len(panel))
+    LOG.info(
+        "Computing vectorized Triple-Barrier (%s, +%d%% / %d%%) and speed metrics on %d rows ...",
+        horizons, round(profit_take * 100), round(stop_loss * 100), len(panel),
+    )
     tb_by_h = compute_vectorized_triple_barrier_and_speed(
         panel,
         sidx_to_date,
@@ -742,6 +949,30 @@ def run_surge_study(
         profit_take=profit_take,
         stop_loss=stop_loss,
     )
+    p_ld = tb_by_h[primary_horizon]
+
+    # Window-coverage diagnostics (explicitly exposes rows dropped by strict XHKG RANGE windows).
+    win_cov_rows = []
+    for k in (5, 10, 20, 40):
+        cnt_arr = panel[f"cnt_v{k}"].to_numpy(dtype="int64")
+        win_cov_rows.append({
+            "lookback_xhkg_sessions": k,
+            "total_rows": int(len(panel)),
+            "full_window_rows": int((cnt_arr == k).sum()),
+            "partial_window_rows": int(((cnt_arr > 0) & (cnt_arr < k)).sum()),
+            "empty_window_rows": int((cnt_arr == 0).sum()),
+            "full_window_rate": float((cnt_arr == k).mean()),
+        })
+    pd.DataFrame(win_cov_rows).to_csv(out_dir / "window_coverage_diagnostics.csv", index=False)
+
+    # Real raw vs tr_verified Triple-Barrier attribution (separate from coverage status counts).
+    LOG.info("Computing raw vs tr_verified outcome attribution (h=%d) ...", primary_horizon)
+    attr_df, flip_sec_df = compute_raw_vs_tr_attribution(
+        panel, p_ld, sidx_to_date,
+        horizon=primary_horizon, profit_take=profit_take, stop_loss=stop_loss,
+    )
+    attr_df.to_csv(out_dir / "raw_vs_tr_attribution.csv", index=False)
+    flip_sec_df.to_csv(out_dir / "raw_vs_tr_flip_securities.csv", index=False)
 
     codes = panel["stock_code"].astype(str).to_numpy()
     code_id = pd.factorize(codes, sort=False)[0].astype("int32")
@@ -750,31 +981,36 @@ def run_surge_study(
     unique_sessions = int(panel["session_index"].nunique())
     months_span = max(unique_sessions / 21.0, 1.0)
 
-    # Vectorized feature arrays for fast rule evaluation.
     amt = panel["amount"].to_numpy(dtype="float64")
     act20 = pd.to_numeric(panel["active_days_20"], errors="coerce").to_numpy(dtype="float64")
     amt_med20 = panel["amount_median_20"].to_numpy(dtype="float64")
     raw_c = panel["raw_close"].to_numpy(dtype="float64")
     cpos = panel["close_pos"].to_numpy(dtype="float64")
     rng20 = panel["range_20_prev"].to_numpy(dtype="float64")
+    rv20 = panel["rv_20_prev"].to_numpy(dtype="float64")
+    ret5 = panel["ret_5d"].to_numpy(dtype="float64")
     pers5 = pd.to_numeric(panel["persist_amt_5d"], errors="coerce").to_numpy(dtype="float64")
     brk10 = panel["breakout_10"].to_numpy(dtype=bool)
     brk20 = panel["breakout_20"].to_numpy(dtype=bool)
     brk40 = panel["breakout_40"].to_numpy(dtype=bool)
     high10 = panel["high_max_10_prev"].to_numpy(dtype="float64")
     tr_c = panel["tr_close"].to_numpy(dtype="float64")
-    near_ca = panel["near_ca_5s"].to_numpy(dtype=bool)
+    ca_prev = panel["ca_prev_5s"].to_numpy(dtype=bool)
+    near_ca_posthoc = panel["near_ca_5s_posthoc"].to_numpy(dtype=bool)
     post_res = panel["is_post_resume"].to_numpy(dtype=bool)
-    clean_ok = (~near_ca) & (~post_res)
+    clean_posthoc_ok = (~near_ca_posthoc) & (~post_res)
 
     vr20_m = panel["vr20_mean"].to_numpy(dtype="float64")
     ar20 = panel["ar20_med"].to_numpy(dtype="float64")
 
-    # Compute Algorithm D: cross-sectional Surge Score (strictly same-date ranks).
+    # Strict complete-component Surge Score v1 & v2 (no silent 0-fill).
     scores_df = compute_surge_scores(panel)
+    scores_v2_df = compute_surge_scores_v2(panel)
+    s1_complete = scores_df["score_is_complete"].to_numpy(dtype=bool)
+    s2_complete = scores_v2_df["score_v2_is_complete"].to_numpy(dtype=bool)
 
-    # Base liquid universe masks (raw amount + active_days_20 only, NO qfq price cutoff).
     liq_10 = np.isfinite(act20) & (act20 >= 10)
+    raw_ge_010 = np.isfinite(raw_c) & (raw_c >= 0.10)
     near_brk10 = np.isfinite(high10) & (high10 > 0) & (tr_c >= 0.95 * high10)
 
     def _core_masks(z_hkd: float = 1_000_000.0) -> dict[str, np.ndarray]:
@@ -783,53 +1019,80 @@ def run_surge_study(
         b = a & (ar20 >= 2.0)
         c20 = b & brk20 & (cpos >= 0.70)
         d_a2i = b & (rng20 <= 0.30) & (cpos >= 0.70) & near_brk10 & (pers5 >= 2)
-        liq_rank = (
+
+        s1_pool = liq_z & s1_complete
+        s1_rank = (
             scores_df["surge_score"]
-            .where(liq_z, np.nan)
+            .where(s1_pool, np.nan)
             .groupby(panel["trade_date"])
             .rank(ascending=False, method="first")
             .to_numpy(dtype="float64")
         )
-        s_top20 = liq_z & (liq_rank <= 20)
+        e_top20 = s1_pool & (s1_rank <= 20)
+
+        # Phase 2A-4 challengers (raw_close >= 0.10 excludes < 0.10 HKD noise tier).
+        f_pvb40 = liq_z & raw_ge_010 & (vr20_m >= 2.0) & brk40 & (cpos >= 0.70)
+        g_hybrid = (
+            f_pvb40
+            & (pers5 >= 3)
+            & (rng20 <= 0.40)
+            & np.isfinite(ret5) & (ret5 <= 0.35)
+        )
+        s2_pool = liq_z & raw_ge_010 & s2_complete
+        s2_rank = (
+            scores_v2_df["surge_score_v2"]
+            .where(s2_pool, np.nan)
+            .groupby(panel["trade_date"])
+            .rank(ascending=False, method="first")
+            .to_numpy(dtype="float64")
+        )
+        h_s2_top20 = s2_pool & (s2_rank <= 20)
+
         return {
             "A_VAS_VR20_AMT": a,
             "B_VAS_VR20_AR20_AMT": b,
             "C_PVB_20D": c20,
             "D_A2I_RNG30_P2": d_a2i,
-            "E_SURGE_SCORE_TOP20": s_top20,
+            "E_SURGE_SCORE_TOP20": e_top20,
+            "F_PVB_40D_CLEAN": f_pvb40,
+            "G_HYBRID_FRESH_IGNITION": g_hybrid,
+            "H_SURGE_SCORE_V2_TOP20": h_s2_top20,
         }
 
-    # 1. Progressive Ablation A/B/C/D + SurgeScore Top 20 across all horizons (all & ex_ca_resume).
-    ablation_rows: list[dict] = []
     core_masks = _core_masks(1_000_000.0)
+    common_extra = {"profit_take": profit_take, "stop_loss": stop_loss}
+
+    # 1. Progressive Ablation A..H across horizons (all vs post-hoc ex_ca_resume diagnostic).
+    ablation_rows: list[dict] = []
     for h in horizons:
         ld = tb_by_h[h]
-        for scope_name, scope_mask in (("all", np.ones(len(panel), dtype=bool)), ("ex_ca_resume", clean_ok)):
+        for scope_name, scope_mask in (
+            ("all", np.ones(len(panel), dtype=bool)),
+            ("ex_ca_resume_posthoc", clean_posthoc_ok),
+        ):
             base_valid = scope_mask & (ld["label_status"] == STATUS_COMPLETE)
             base_rate = float(np.mean(ld["barrier_label"][base_valid])) if base_valid.any() else np.nan
             for rule_name, m in core_masks.items():
                 ablation_rows.append(
                     _summarize_mask(
-                        rule_name,
-                        m & scope_mask,
-                        code_id,
-                        sidx,
-                        ld,
-                        cooldown_sessions=cooldown_sessions,
-                        base_upper_rate=base_rate,
-                        months_span=months_span,
-                        extra={"horizon": h, "scope": scope_name, "z_hkd": 1_000_000, "active_days_min": 10},
+                        rule_name, m & scope_mask, code_id, sidx, ld,
+                        cooldown_sessions=cooldown_sessions, base_upper_rate=base_rate,
+                        months_span=months_span, **common_extra,
+                        extra={
+                            "horizon": h, "scope": scope_name, "z_hkd": 1_000_000,
+                            "active_days_min": 10,
+                            "scope_note": "posthoc_diagnostic_only" if "posthoc" in scope_name else "causal_universe",
+                        },
                     )
                 )
     ablation_df = pd.DataFrame(ablation_rows)
     ablation_df.to_csv(out_dir / "ablation_abcd.csv", index=False)
 
-    # Primary horizon baseline for parameter grids.
-    p_ld = tb_by_h[primary_horizon]
     p_base_valid = p_ld["label_status"] == STATUS_COMPLETE
     p_base_rate = float(np.mean(p_ld["barrier_label"][p_base_valid])) if p_base_valid.any() else np.nan
+    grid_extra_base = {"evaluation_scope": "exploratory_in_sample_full_period"}
 
-    # 2. Parameter Grid: VAS (lookback x, mean vs median VR, y, AR, Z, active_days_20).
+    # 2. Exploratory In-Sample Parameter Grids (explicitly tagged exploratory_in_sample_full_period).
     vas_rows: list[dict] = []
     for x in (5, 10, 20, 40):
         vr_mean_arr = panel[f"vr{x}_mean"].to_numpy(dtype="float64")
@@ -843,10 +1106,10 @@ def run_surge_study(
                         vas_rows.append(_summarize_mask(
                             f"VAS_x20_mean_y{y}_ar{ar_t}_z{z//1000}k",
                             m, code_id, sidx, p_ld,
-                            cooldown_sessions=cooldown_sessions, base_upper_rate=p_base_rate, months_span=months_span,
-                            extra={"lookback": x, "vr_mode": "mean", "vr_min": y, "ar_min": ar_t, "z_hkd": z, "active_days_min": 10},
+                            cooldown_sessions=cooldown_sessions, base_upper_rate=p_base_rate,
+                            months_span=months_span, **common_extra,
+                            extra={**grid_extra_base, "lookback": x, "vr_mode": "mean", "vr_min": y, "ar_min": ar_t, "z_hkd": z, "active_days_min": 10},
                         ))
-            # Median VR vs Mean VR + active_days_20 sweep at Z=1M, AR>=2.0.
             for ad_min in (8, 10, 15):
                 for vr_mode, vr_arr in (("mean", vr_mean_arr), ("median", vr_med_arr)):
                     for y in (2.0, 3.0, 5.0):
@@ -854,8 +1117,9 @@ def run_surge_study(
                         vas_rows.append(_summarize_mask(
                             f"VAS_x20_{vr_mode}_y{y}_ar2.0_z1000k_ad{ad_min}",
                             m, code_id, sidx, p_ld,
-                            cooldown_sessions=cooldown_sessions, base_upper_rate=p_base_rate, months_span=months_span,
-                            extra={"lookback": x, "vr_mode": vr_mode, "vr_min": y, "ar_min": 2.0, "z_hkd": 1_000_000, "active_days_min": ad_min},
+                            cooldown_sessions=cooldown_sessions, base_upper_rate=p_base_rate,
+                            months_span=months_span, **common_extra,
+                            extra={**grid_extra_base, "lookback": x, "vr_mode": vr_mode, "vr_min": y, "ar_min": 2.0, "z_hkd": 1_000_000, "active_days_min": ad_min},
                         ))
         else:
             for y in (2.0, 3.0, 5.0):
@@ -864,12 +1128,12 @@ def run_surge_study(
                     vas_rows.append(_summarize_mask(
                         f"VAS_x{x}_mean_y{y}_ar2.0_z{z//1000}k",
                         m, code_id, sidx, p_ld,
-                        cooldown_sessions=cooldown_sessions, base_upper_rate=p_base_rate, months_span=months_span,
-                        extra={"lookback": x, "vr_mode": "mean", "vr_min": y, "ar_min": 2.0, "z_hkd": z, "active_days_min": 10},
+                        cooldown_sessions=cooldown_sessions, base_upper_rate=p_base_rate,
+                        months_span=months_span, **common_extra,
+                        extra={**grid_extra_base, "lookback": x, "vr_mode": "mean", "vr_min": y, "ar_min": 2.0, "z_hkd": z, "active_days_min": 10},
                     ))
     pd.DataFrame(vas_rows).to_csv(out_dir / "parameter_grid_vas.csv", index=False)
 
-    # 3. Parameter Grid: PVB (breakout 10/20/40, Z, close_pos).
     pvb_rows: list[dict] = []
     for brk_d, brk_arr in ((10, brk10), (20, brk20), (40, brk40)):
         for z in (500_000, 1_000_000, 3_000_000, 5_000_000):
@@ -878,12 +1142,12 @@ def run_surge_study(
                 pvb_rows.append(_summarize_mask(
                     f"PVB_b{brk_d}_cp{cp_min}_z{z//1000}k",
                     m, code_id, sidx, p_ld,
-                    cooldown_sessions=cooldown_sessions, base_upper_rate=p_base_rate, months_span=months_span,
-                    extra={"breakout_days": brk_d, "close_pos_min": cp_min, "z_hkd": z},
+                    cooldown_sessions=cooldown_sessions, base_upper_rate=p_base_rate,
+                    months_span=months_span, **common_extra,
+                    extra={**grid_extra_base, "breakout_days": brk_d, "close_pos_min": cp_min, "z_hkd": z},
                 ))
     pd.DataFrame(pvb_rows).to_csv(out_dir / "parameter_grid_pvb.csv", index=False)
 
-    # 4. Parameter Grid: A2I (range_20_prev max, persist_amt_5d min, Z).
     a2i_rows: list[dict] = []
     for rmax in (0.20, 0.30, 0.40):
         for pmin in (1, 2, 3):
@@ -892,37 +1156,45 @@ def run_surge_study(
                 a2i_rows.append(_summarize_mask(
                     f"A2I_r{rmax}_p{pmin}_z{z//1000}k",
                     m, code_id, sidx, p_ld,
-                    cooldown_sessions=cooldown_sessions, base_upper_rate=p_base_rate, months_span=months_span,
-                    extra={"range_20_max": rmax, "persist_5d_min": pmin, "z_hkd": z},
+                    cooldown_sessions=cooldown_sessions, base_upper_rate=p_base_rate,
+                    months_span=months_span, **common_extra,
+                    extra={**grid_extra_base, "range_20_max": rmax, "persist_5d_min": pmin, "z_hkd": z},
                 ))
     pd.DataFrame(a2i_rows).to_csv(out_dir / "parameter_grid_a2i.csv", index=False)
 
-    # 5. Algorithm D: Surge Score Top K (10 / 20 / 50), ranked within the target filter pool.
+    # 3. Surge Score v1 & v2 Top K (only complete-component rows enter ranking).
     score_rows: list[dict] = []
-    for scope_name, scope_mask in (("all", np.ones(len(panel), dtype=bool)), ("ex_ca_resume", clean_ok)):
-        s_base_valid = scope_mask & p_base_valid
-        s_base_rate = float(np.mean(p_ld["barrier_label"][s_base_valid])) if s_base_valid.any() else np.nan
-        for z_label, z_mask in (("unfiltered_liq10", liq_10), ("amt_ge_1m_liq10", liq_10 & (amt >= 1_000_000))):
-            pool_mask = z_mask & scope_mask
-            pool_rank = (
-                scores_df["surge_score"]
-                .where(pool_mask, np.nan)
-                .groupby(panel["trade_date"])
-                .rank(ascending=False, method="first")
-                .to_numpy(dtype="float64")
+    for score_ver, sc_series, sc_ok in (
+        ("v1", scores_df["surge_score"], s1_complete),
+        ("v2", scores_v2_df["surge_score_v2"], s2_complete),
+    ):
+        for scope_name, scope_mask in (("all", np.ones(len(panel), dtype=bool)), ("ex_ca_resume_posthoc", clean_posthoc_ok)):
+            s_base_valid = scope_mask & p_base_valid
+            s_base_rate = float(np.mean(p_ld["barrier_label"][s_base_valid])) if s_base_valid.any() else np.nan
+            pools = (
+                [("unfiltered_liq10", liq_10), ("amt_ge_1m_liq10", liq_10 & (amt >= 1_000_000))]
+                if score_ver == "v1"
+                else [("amt_ge_1m_liq10_raw010", liq_10 & (amt >= 1_000_000) & raw_ge_010)]
             )
-            for top_k in (10, 20, 50):
-                m = pool_mask & (pool_rank <= top_k)
-                score_rows.append(_summarize_mask(
-                    f"SurgeScore_Top{top_k}_{z_label}",
-                    m, code_id, sidx, p_ld,
-                    cooldown_sessions=cooldown_sessions, base_upper_rate=s_base_rate, months_span=months_span,
-                    extra={"top_k": top_k, "filter": z_label, "scope": scope_name},
-                ))
-    score_df = pd.DataFrame(score_rows)
-    score_df.to_csv(out_dir / "surge_score_topk.csv", index=False)
+            for z_label, z_mask in pools:
+                pool_mask = z_mask & scope_mask & sc_ok
+                pool_rank = (
+                    sc_series.where(pool_mask, np.nan)
+                    .groupby(panel["trade_date"])
+                    .rank(ascending=False, method="first")
+                    .to_numpy(dtype="float64")
+                )
+                for top_k in (10, 20, 50):
+                    score_rows.append(_summarize_mask(
+                        f"SurgeScore_{score_ver}_Top{top_k}_{z_label}",
+                        pool_mask & (pool_rank <= top_k), code_id, sidx, p_ld,
+                        cooldown_sessions=cooldown_sessions, base_upper_rate=s_base_rate,
+                        months_span=months_span, **common_extra,
+                        extra={"score_version": score_ver, "top_k": top_k, "filter": z_label, "scope": scope_name},
+                    ))
+    pd.DataFrame(score_rows).to_csv(out_dir / "surge_score_topk.csv", index=False)
 
-    # 6. Yearly Stability (A/B/C/D/E at Z=1M, primary horizon).
+    # 4. Yearly Stability (A..H at Z=1M, primary horizon).
     yearly_rows: list[dict] = []
     for yr in sorted(np.unique(years).tolist()):
         ymask = years == yr
@@ -931,13 +1203,13 @@ def run_surge_study(
         for rule_name, m in core_masks.items():
             yearly_rows.append(_summarize_mask(
                 rule_name, m & ymask, code_id, sidx, p_ld,
-                cooldown_sessions=cooldown_sessions, base_upper_rate=y_base, months_span=y_months,
+                cooldown_sessions=cooldown_sessions, base_upper_rate=y_base,
+                months_span=y_months, **common_extra,
                 extra={"year": int(yr), "horizon": primary_horizon},
             ))
-    yearly_df = pd.DataFrame(yearly_rows)
-    yearly_df.to_csv(out_dir / "yearly_stability.csv", index=False)
+    pd.DataFrame(yearly_rows).to_csv(out_dir / "yearly_stability.csv", index=False)
 
-    # 7. Diagnostics: Liquidity tiers (amount_median_20 & raw_close buckets — NEVER qfq prices).
+    # 5. Liquidity & raw_close tier diagnostics (strictly on raw amount/close).
     liq_rows: list[dict] = []
     amt_bins = [
         ("amt_med20_<100k", np.isfinite(amt_med20) & (amt_med20 < 100_000)),
@@ -956,15 +1228,37 @@ def run_surge_study(
         b_m = tmask & p_base_valid
         b_rate = float(np.mean(p_ld["barrier_label"][b_m])) if b_m.any() else np.nan
         liq_rows.append(_summarize_mask(
-            f"B_VAS_in_{tier_name}",
-            core_masks["B_VAS_VR20_AR20_AMT"] & tmask,
+            f"B_VAS_in_{tier_name}", core_masks["B_VAS_VR20_AR20_AMT"] & tmask,
             code_id, sidx, p_ld,
-            cooldown_sessions=cooldown_sessions, base_upper_rate=b_rate, months_span=months_span,
+            cooldown_sessions=cooldown_sessions, base_upper_rate=b_rate,
+            months_span=months_span, **common_extra,
             extra={"tier": tier_name, "tier_baseline_upper_rate": b_rate},
         ))
     pd.DataFrame(liq_rows).to_csv(out_dir / "liquidity_tier_diagnostics.csv", index=False)
 
-    # 8. Strictly-Forward Purged Walk-Forward using hkrocket.research.validation directly.
+    # 6. Realized volatility (rv_20_prev) stratified baseline & rule comparison (de-confounds vol chasing).
+    rv_rows: list[dict] = []
+    rv_bins = [
+        ("rv20_<2%", np.isfinite(rv20) & (rv20 < 0.02)),
+        ("rv20_2%_4%", (rv20 >= 0.02) & (rv20 < 0.04)),
+        ("rv20_4%_6%", (rv20 >= 0.04) & (rv20 < 0.06)),
+        ("rv20_6%_10%", (rv20 >= 0.06) & (rv20 < 0.10)),
+        ("rv20_>=10%", rv20 >= 0.10),
+    ]
+    for rv_tier, rmask in rv_bins:
+        rb_m = rmask & p_base_valid
+        rb_rate = float(np.mean(p_ld["barrier_label"][rb_m])) if rb_m.any() else np.nan
+        for rule_name in ("C_PVB_20D", "D_A2I_RNG30_P2", "E_SURGE_SCORE_TOP20", "F_PVB_40D_CLEAN", "G_HYBRID_FRESH_IGNITION", "H_SURGE_SCORE_V2_TOP20"):
+            rv_rows.append(_summarize_mask(
+                rule_name, core_masks[rule_name] & rmask,
+                code_id, sidx, p_ld,
+                cooldown_sessions=cooldown_sessions, base_upper_rate=rb_rate,
+                months_span=months_span, **common_extra,
+                extra={"rv20_tier": rv_tier, "tier_baseline_upper_rate": rb_rate},
+            ))
+    pd.DataFrame(rv_rows).to_csv(out_dir / "rv_20_tier_diagnostics.csv", index=False)
+
+    # 7. Strictly-Forward Purged Walk-Forward on FIXED core rules A..H (separate from exploratory grids).
     wf_base = pd.DataFrame({
         "stock_code": codes,
         "signal_date": panel["trade_date"].to_numpy(),
@@ -973,6 +1267,7 @@ def run_surge_study(
         "barrier_label": p_ld["barrier_label"],
         "barrier_outcome": [OUTCOME_NAMES[int(x)] for x in p_ld["outcome_code"]],
         "upper_hit_any": p_ld["upper_hit_any"],
+        "gross_return": p_ld["gross_return"],
         "mfe": p_ld["mfe"],
         "mae": p_ld["mae"],
         "holding_sessions": p_ld["holding_sessions"],
@@ -992,53 +1287,92 @@ def run_surge_study(
 
     if eff_splits > 0:
         folds = generate_purged_walk_forward_splits(
-            wf_base,
-            all_sessions,
-            n_splits=eff_splits,
-            min_train_sessions=eff_train,
-            test_sessions=eff_test,
-            embargo_sessions=embargo_sessions,
-            expanding=True,
+            wf_base, all_sessions,
+            n_splits=eff_splits, min_train_sessions=eff_train,
+            test_sessions=eff_test, embargo_sessions=embargo_sessions, expanding=True,
         )
         for rule_name, m in core_masks.items():
             dedup = deduplicate_causal_mask(code_id, sidx, m, cooldown_sessions)
             wf_base["signal_triggered"] = dedup
             fres = evaluate_surge_folds(wf_base, folds)
+            # Attach exact realized gross_return, u_over_ul, and barrier_ev_proxy per fold.
+            ul_vals, ev_vals, gm_vals, gmed_vals, tm_vals = [], [], [], [], []
+            for fold in folds:
+                te_idx = fold.test_indices
+                vm = dedup[te_idx] & (p_ld["label_status"][te_idx] == STATUS_COMPLETE)
+                if vm.any():
+                    g_sl = p_ld["gross_return"][te_idx][vm]
+                    o_sl = p_ld["outcome_code"][te_idx][vm]
+                    u_r = float(np.mean(p_ld["barrier_label"][te_idx][vm]))
+                    l_r = float(np.mean(o_sl == OUTCOME_LOWER_HIT))
+                    ul_vals.append(u_r / (u_r + l_r) if (u_r + l_r) > 0 else np.nan)
+                    ev_vals.append(profit_take * u_r + stop_loss * l_r)
+                    gm_vals.append(float(np.nanmean(g_sl)))
+                    gmed_vals.append(float(np.nanmedian(g_sl)))
+                    t_sl = o_sl == OUTCOME_TIMEOUT
+                    tm_vals.append(float(np.nanmean(g_sl[t_sl])) if t_sl.any() else np.nan)
+                else:
+                    ul_vals.append(np.nan)
+                    ev_vals.append(np.nan)
+                    gm_vals.append(np.nan)
+                    gmed_vals.append(np.nan)
+                    tm_vals.append(np.nan)
             fres.insert(0, "rule", rule_name)
+            fres["evaluation_scope"] = "fixed_rule_walk_forward_oos"
+            fres["test_u_over_ul"] = ul_vals
+            fres["test_barrier_ev_proxy"] = ev_vals
+            fres["test_gross_return_mean"] = gm_vals
+            fres["test_gross_return_median"] = gmed_vals
+            fres["test_timeout_return_mean"] = tm_vals
             wf_frames.append(fres)
     wf_df = pd.concat(wf_frames, ignore_index=True) if wf_frames else pd.DataFrame()
     wf_df.to_csv(out_dir / "walk_forward_comparison.csv", index=False)
 
-    # 9. Latest-session Top 50 preview for immediate inspection.
+    # 8. Latest-session Top 50 preview + FULL-MARKET uncapped candidate pool (strictly causal tags).
     latest_date = panel["trade_date"].max()
     latest_mask = (panel["trade_date"] == latest_date).to_numpy()
-    preview = panel.loc[latest_mask, [
+    base_latest = panel.loc[latest_mask, [
         "stock_code", "trade_date", "board", "raw_close", "board_lot_notional", "amount",
-        "active_days_20", "vr20_mean", "vr20_med", "ar20_med", "ret_5d", "ret_20d",
-        "close_pos", "breakout_10", "breakout_20", "range_20_prev", "persist_amt_5d",
-        "near_ca_5s", "is_post_resume",
+        "active_days_20", "win_cov_20_status", "vr20_mean", "vr20_med", "vr40_mean", "ar20_med",
+        "ret_5d", "ret_20d", "rv_20_prev", "close_pos", "breakout_10", "breakout_20", "breakout_40",
+        "range_20_prev", "persist_amt_5d", "ca_prev_5s", "near_ca_5s_posthoc", "is_post_resume",
     ]].copy()
-    for col in ("surge_score", "surge_rank"):
-        preview[col] = scores_df.loc[latest_mask, col].to_numpy()
+    base_latest["surge_score"] = scores_df.loc[latest_mask, "surge_score"].to_numpy()
+    base_latest["surge_rank"] = scores_df.loc[latest_mask, "surge_rank"].to_numpy()
+    base_latest["score_valid_components"] = scores_df.loc[latest_mask, "score_valid_components"].to_numpy()
+    base_latest["score_is_complete"] = scores_df.loc[latest_mask, "score_is_complete"].to_numpy()
+    base_latest["surge_score_v2"] = scores_v2_df.loc[latest_mask, "surge_score_v2"].to_numpy()
+    base_latest["score_v2_is_complete"] = scores_v2_df.loc[latest_mask, "score_v2_is_complete"].to_numpy()
     for rule_name, m in core_masks.items():
-        preview[rule_name] = m[latest_mask]
-    preview = preview.sort_values("surge_rank", na_position="last").head(50)
-    preview.to_csv(out_dir / "latest_signals_preview.csv", index=False)
+        base_latest[rule_name] = m[latest_mask]
+    base_latest.sort_values("surge_rank", na_position="last").head(50).to_csv(
+        out_dir / "latest_signals_preview.csv", index=False
+    )
+    cand_any = (
+        base_latest["C_PVB_20D"] | base_latest["D_A2I_RNG30_P2"]
+        | base_latest["F_PVB_40D_CLEAN"] | base_latest["G_HYBRID_FRESH_IGNITION"]
+        | base_latest["H_SURGE_SCORE_V2_TOP20"]
+    )
+    full_cands = base_latest.loc[cand_any].sort_values(
+        ["G_HYBRID_FRESH_IGNITION", "F_PVB_40D_CLEAN", "surge_score_v2", "surge_score"],
+        ascending=[False, False, False, False],
+        na_position="last",
+    )
+    full_cands.to_csv(out_dir / "latest_candidates_full_market.csv", index=False)
 
-    # 10. Optional tr_verified coverage diagnostic copied alongside study outputs.
+    # 9. Honest filename for tr_verified_coverage status counts (NOT raw vs tr performance attribution).
     cov_path = bdir / "tr_verified_coverage.parquet"
     cov_summary_md = ""
     if cov_path.exists():
         cov_df = pd.read_parquet(cov_path)
         cov_counts = cov_df["tr_status"].value_counts().reset_index()
         cov_counts.columns = ["tr_status", "securities"]
-        cov_counts.to_csv(out_dir / "raw_vs_tr_diff_summary.csv", index=False)
+        cov_counts.to_csv(out_dir / "tr_verified_status_counts.csv", index=False)
         cov_summary_md = "\n".join(
             f"- `{r['tr_status']}`: **{int(r['securities'])}** securities"
             for _, r in cov_counts.iterrows()
         )
 
-    # 11. Markdown Executive Report.
     def _md_table(df: pd.DataFrame, cols: list[str]) -> str:
         if df.empty:
             return "_No rows._"
@@ -1046,78 +1380,83 @@ def run_surge_study(
         for c in sub.columns:
             if "lift" in c or c.endswith("_per_month"):
                 sub[c] = sub[c].map(lambda v: f"{v:.2f}" if pd.notna(v) else "n/a")
-            elif c.endswith("_rate") or c.endswith("_coverage") or c.endswith("_mean"):
-                sub[c] = sub[c].map(lambda v: f"{v*100:.2f}%" if pd.notna(v) else "n/a")
-            elif c.endswith("_median") and "holding" not in c:
+            elif c.endswith("_rate") or c.endswith("_coverage") or c.endswith("_mean") or c == "u_over_ul" or c == "test_u_over_ul":
+                if "return_mean" in c or "ret_mean" in c or "ev_proxy" in c:
+                    sub[c] = sub[c].map(lambda v: f"{v*100:+.2f}%" if pd.notna(v) else "n/a")
+                else:
+                    sub[c] = sub[c].map(lambda v: f"{v*100:.2f}%" if pd.notna(v) else "n/a")
+            elif "ev_proxy" in c or (c.endswith("_median") and "holding" not in c):
                 sub[c] = sub[c].map(lambda v: f"{v*100:+.2f}%" if pd.notna(v) else "n/a")
         header = "| " + " | ".join(sub.columns) + " |"
         sep = "| " + " | ".join("---" for _ in sub.columns) + " |"
         body = ["| " + " | ".join(str(x) for x in r) + " |" for r in sub.itertuples(index=False, name=None)]
         return "\n".join([header, sep, *body])
 
-    primary_abl = ablation_df[ablation_df["horizon"] == primary_horizon]
+    primary_abl = ablation_df[(ablation_df["horizon"] == primary_horizon) & (ablation_df["scope"] == "all")]
     abl_cols = [
-        "scope", "rule", "signal_count", "signals_per_month", "valid_label_coverage",
-        "upper_hit_rate", "upper_hit_any_rate", "lower_hit_rate", "timeout_rate",
-        "lift_vs_baseline", "hit_10pct_3d_rate", "hit_15pct_5d_rate", "hit_20pct_10d_rate",
-        "mfe_median", "mae_median", "holding_sessions_median",
+        "rule", "signal_count", "signals_per_month", "upper_hit_rate", "upper_hit_any_rate",
+        "lower_hit_rate", "u_over_ul", "barrier_ev_proxy", "gross_return_mean", "timeout_return_mean",
+        "lift_vs_baseline", "hit_10pct_3d_rate", "holding_sessions_median",
     ]
     wf_summary = (
         wf_df.groupby("rule", as_index=False).agg(
             folds=("fold_id", "count"),
             signals=("test_valid_label_count", "sum"),
             upper_hit_mean=("test_upper_hit_rate", "mean"),
-            upper_hit_any_mean=("test_upper_hit_any_rate", "mean"),
+            lower_hit_mean=("test_lower_hit_rate", "mean"),
+            u_over_ul_mean=("test_u_over_ul", "mean"),
+            gross_ret_mean=("test_gross_return_mean", "mean"),
             lift_mean=("lift_vs_train_baseline", "mean"),
             immature_excluded=("excluded_immature_count", "max"),
         )
         if not wf_df.empty
         else pd.DataFrame()
     )
+    win20_full_pct = float((panel["cnt_v20"] == 20).mean() * 100.0)
+    win40_full_pct = float((panel["cnt_v40"] == 40).mean() * 100.0)
     report_lines = [
-        "# Phase 2A-3 Gross Upside-Surge Research Report",
+        "# Phase 2A-4 Gross Upside-Surge Research Report (Strict XHKG Session Windows)",
         "",
-        f"- Data product bundle: `{bdir.name}` (schema `{manifest.get('schema_version')}`, policy `{manifest.get('policy_version')}`)",
+        f"- Study schema: `{STUDY_SCHEMA_VERSION}` | Data bundle: `{bdir.name}` (schema `{manifest.get('schema_version')}`, policy `{manifest.get('policy_version')}`)",
         f"- Joined HKD `raw` + `tr_verified` rows: **{len(panel):,}** across **{panel['stock_code'].nunique():,}** securities (`{panel['trade_date'].min()}` ~ `{panel['trade_date'].max()}`)",
+        f"- Strict XHKG `RANGE BETWEEN` lookback full-coverage rate: 20-session = **{win20_full_pct:.2f}%**, 40-session = **{win40_full_pct:.2f}%**",
+        f"- Missingness guard: SurgeScore v1 incomplete rows = **{int((~s1_complete).sum()):,}** (never zero-filled); SurgeScore v2 incomplete = **{int((~s2_complete).sum()):,}**",
+        f"- Corporate-action flags: causal `ca_prev_5s` = **{(ca_prev.mean()*100):.2f}%** | **post-hoc diagnostic** `near_ca_5s_posthoc` = **{(near_ca_posthoc.mean()*100):.2f}%** | `is_post_resume` = **{(post_res.mean()*100):.2f}%**",
         f"- Primary Triple-Barrier: `horizon={primary_horizon}`, `profit_take=+{profit_take*100:.0f}%`, `stop_loss={stop_loss*100:.0f}%`, `cooldown={cooldown_sessions}` XHKG sessions, **gross / no trading costs**",
-        f"- Corporate action proximity flag: `±{ca_proximity_sessions}` XHKG sessions (`near_ca_5s` rate = **{(near_ca.mean()*100):.2f}%**); post-resume flag (`is_post_resume` rate = **{(post_res.mean()*100):.2f}%**)",
         f"- Primary baseline (`h={primary_horizon}`, valid complete labels): **{int(p_base_valid.sum()):,}** rows, `upper_hit_rate = {p_base_rate*100:.2f}%`",
         "",
-        "## 1. Progressive Ablation A / B / C / D / SurgeScore (Primary Horizon)",
+        "## 1. Core Rules A–H (`scope=all`, Primary Horizon)",
         "",
         _md_table(primary_abl, abl_cols),
         "",
-        "## 2. Purged Walk-Forward Summary (Strictly Forward, `embargo_applied=False`)",
+        "## 2. Fixed-Rule Purged Walk-Forward OOS Summary (`embargo_applied=False`)",
         "",
         _md_table(wf_summary, list(wf_summary.columns)) if not wf_summary.empty else "_Session span too short for walk-forward folds._",
         "",
-        "## 3. Data Quality & Coverage (`tr_verified_coverage.parquet`)",
+        "## 3. Real `raw` vs `tr_verified` Triple-Barrier Attribution (`h=20`)",
+        "",
+        _md_table(attr_df, ["slice", "common_complete_rows", "raw_upper_hit_rate", "tr_upper_hit_rate", "raw_gross_return_mean", "tr_gross_return_mean", "outcome_flip_count", "outcome_flip_rate"]),
+        "",
+        "## 4. `tr_verified` Per-Security Coverage Status Counts (`tr_verified_status_counts.csv`)",
         "",
         cov_summary_md or "_No tr_verified_coverage.parquet in bundle._",
         "",
-        "## 4. Output CSV Files",
+        "## 5. Latest-Session Full-Market Candidates",
         "",
-        "- `ablation_abcd.csv` — Progressive A/B/C/D & SurgeScore Top 20 across horizons `(10, 20, 30)` and `all` vs `ex_ca_resume`",
-        "- `parameter_grid_vas.csv` — Lookback `5/10/20/40`, mean vs median `VR`, `AR`, `Z (300k..10M)`, `active_days_20 (8/10/15)`",
-        "- `parameter_grid_pvb.csv` — Breakout `10/20/40`, `close_pos`, `Z`",
-        "- `parameter_grid_a2i.csv` — `range_20_prev`, `persist_amt_5d`, `Z`",
-        "- `surge_score_topk.csv` — Daily cross-sectional SurgeScore `Top 10/20/50`",
-        "- `yearly_stability.csv` — Per-year stability across A/B/C/D/E",
-        "- `liquidity_tier_diagnostics.csv` — `amount_median_20` & **`raw_close`** bucket diagnostics",
-        "- `walk_forward_comparison.csv` — Fold-by-fold Purged Walk-Forward metrics",
-        "- `latest_signals_preview.csv` — Top 50 latest-session candidates",
+        f"- Date: `{latest_date}` | Full-market uncapped rows passing any of `C`/`D`/`F`/`G`/`H`: **{len(full_cands):,}** (`latest_candidates_full_market.csv`)",
         "",
         "## Known Evidence Boundaries",
         "",
-        "- `delisting_status_available: false` (`current_survivors_backfill` — survivorship bias makes long-run upside rates optimistic).",
-        "- All metrics are **gross price path moves without trading costs, stamp duty, levies, or slippage**.",
-        "- `timeout` exits at last valid bar close; quiet interior `volume == 0` bars are not blocked (only entry requires `volume > 0`).",
-        "- Do not interpret full-sample parameter grid peaks as optimal; select parameters only on training folds and verify on `walk_forward_comparison.csv` + `yearly_stability.csv`.",
+        "- `ex_ca_resume_posthoc` uses future `ca_sidx` (`±5s`) and is strictly a **post-hoc robustness diagnostic**, never a live filter.",
+        "- `parameter_grid_*.csv` are tagged `exploratory_in_sample_full_period`; only `walk_forward_comparison.csv` evaluates fixed rules out-of-sample.",
+        "- `delisting_status_available: false` (`current_survivors_backfill` — survivorship bias).",
+        "- All returns are **gross price path moves without trading costs, stamp duty, levies, or slippage**.",
     ]
     report_path = out_dir / "surge_study_latest.md"
     report_path.write_text("\n".join(report_lines) + "\n", encoding="utf-8")
 
     summary = {
+        "study_schema_version": STUDY_SCHEMA_VERSION,
         "bundle_dir": str(bdir),
         "output_dir": str(out_dir),
         "report_path": str(report_path),
@@ -1126,10 +1465,11 @@ def run_surge_study(
         "primary_horizon": primary_horizon,
         "baseline_upper_hit_rate": p_base_rate,
         "walk_forward_folds": int(eff_splits),
-        "ablation_rows": int(len(ablation_df)),
-        "vas_grid_rows": int(len(vas_rows)),
-        "pvb_grid_rows": int(len(pvb_rows)),
-        "a2i_grid_rows": int(len(a2i_rows)),
+        "latest_full_candidates": int(len(full_cands)),
+        "win20_full_rate": float((panel["cnt_v20"] == 20).mean()),
+        "win40_full_rate": float((panel["cnt_v40"] == 40).mean()),
+        "s1_incomplete_rows": int((~s1_complete).sum()),
+        "s2_incomplete_rows": int((~s2_complete).sum()),
     }
-    LOG.info("Completed Phase 2A-3 surge study: %s", summary)
+    LOG.info("Completed Phase 2A-4 surge study: %s", summary)
     return summary
