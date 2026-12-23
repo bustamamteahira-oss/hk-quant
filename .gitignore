@@ -23,6 +23,7 @@ reports/**/*.md
 reports/offline_deep_audit_*/
 reports/daily_monitor/
 reports/phase2a*_surge_study*/
+reports/monte_carlo_*/
 reports/web_jobs/
 !reports/.gitkeep
 *.log

@@ -46,6 +46,11 @@ ALLOWED_STUDY_FILES = frozenset({
     "regime_diagnostics.csv",
     "barrier_sensitivity.csv",
     "nested_walk_forward_g.csv",
+    "mc_top_strategies.csv",
+    "mc_exit_frontier.csv",
+    "mc_feature_importance.csv",
+    "mc_summary.json",
+    "mc_report.md",
     "surge_study_latest.md",
 })
 
@@ -102,6 +107,7 @@ def _discover_workspace(repo_root: Path, jobs: JobManager, db_path: Path | None 
 
     reports_root = repo_root / "reports"
     study_dirs: list[dict[str, Any]] = []
+    mc_dirs: list[dict[str, Any]] = []
     if reports_root.exists():
         for p in sorted(reports_root.iterdir(), reverse=True):
             if p.is_dir() and (p / "ablation_abcd.csv").exists():
@@ -114,6 +120,15 @@ def _discover_workspace(repo_root: Path, jobs: JobManager, db_path: Path | None 
                     "csv_count": csv_count,
                     "has_2a5": (p / "ignition_ranker_comparison.csv").exists(),
                     "updated_at": mtime,
+                })
+            if p.is_dir() and (p / "mc_top_strategies.csv").exists():
+                meta = _read_json_file(p / "mc_summary.json", {})
+                mc_dirs.append({
+                    "name": p.name,
+                    "n_trials_total": meta.get("n_trials_total"),
+                    "n_trials_evaluated": meta.get("n_trials_evaluated"),
+                    "robust_discovered_count": meta.get("robust_discovered_count"),
+                    "elapsed_seconds": meta.get("elapsed_seconds"),
                 })
 
     daily_dir = reports_root / "daily_monitor"
@@ -169,6 +184,7 @@ def _discover_workspace(repo_root: Path, jobs: JobManager, db_path: Path | None 
         "repo_name": repo_root.name,
         "bundles": bundles,
         "study_dirs": study_dirs,
+        "mc_dirs": mc_dirs,
         "daily_monitor": daily_status,
         "db": db_info,
         "actions": ACTION_LABELS,
