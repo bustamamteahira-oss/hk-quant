@@ -181,3 +181,61 @@ def test_daily_scan_and_paper_track_cli_backfill(tmp_path):
     assert rc2 == 0
     assert (out_dir / "daily_scan_latest.csv").exists()
     assert (out_dir / "paper_track_summary.md").exists()
+
+
+def test_paper_track_independent_rule_cooldown_and_provenance(tmp_path):
+    bdir, sessions = _make_monitor_bundle(tmp_path, n_sessions=110)
+    ledger = tmp_path / "monitor" / "paper_track_ledger.csv"
+    prior_date = sessions[68]
+    sig_date = sessions[70]
+
+    # Seed an earlier F-only fresh signal on session 68 (2 sessions before G fires on session 70).
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame([{
+        "signal_date": prior_date,
+        "stock_code": "00001",
+        "board": "Main Board",
+        "record_mode": "live_recorded",
+        "rules_triggered": "F_PVB_40D_CLEAN",
+        "fresh_rules": "F_PVB_40D_CLEAN",
+        "in_cooldown_10s": False,
+        "dataset_version": "old_bundle",
+        "policy_version": "policy_v2",
+        "code_commit": "abc1234",
+        "data_as_of_date": str(prior_date),
+        "calculated_at": "2026-01-01T00:00:00+00:00",
+        "tr_close_sig": 2.1,
+        "profit_take": 0.30,
+        "stop_loss": -0.15,
+        "horizon": 20,
+    }]).to_csv(ledger, index=False)
+
+    update_paper_track(
+        bdir,
+        ledger_path=ledger,
+        as_of=sig_date,
+        rules=("G_HYBRID_FRESH_IGNITION", "F_PVB_40D_CLEAN"),
+    )
+    df = pd.read_csv(ledger, dtype={"stock_code": str})
+    row_70 = df[(df["stock_code"] == "00001") & (pd.to_datetime(df["signal_date"]).dt.date == sig_date)].iloc[0]
+    row_68 = df[(df["stock_code"] == "00001") & (pd.to_datetime(df["signal_date"]).dt.date == prior_date)].iloc[0]
+
+    # F is in cooldown from session 68, while G MUST stay fresh!
+    assert "F_PVB_40D_CLEAN" in str(row_70["rules_triggered"])
+    assert "G_HYBRID_FRESH_IGNITION" in str(row_70["rules_triggered"])
+    assert str(row_70["fresh_rules"]) == "G_HYBRID_FRESH_IGNITION"
+    assert not bool(row_70["in_cooldown_10s"])
+
+    # Provenance stamped on new rows and preserved on old rows.
+    assert row_70["dataset_version"] == bdir.name
+    assert row_70["policy_version"] == "policy_v2"
+    assert str(row_70["code_commit"])
+    assert str(row_70["data_as_of_date"]) == str(sig_date)
+    assert str(row_70["calculated_at"])
+    assert row_68["dataset_version"] == "old_bundle"
+    assert row_68["code_commit"] == "abc1234"
+
+    # Per-rule summary counts G_FRESH separately from F_FRESH for 00001.
+    sum_df = pd.read_csv(tmp_path / "monitor" / "paper_track_summary.csv").set_index("slice")
+    assert int(sum_df.loc["G_HYBRID_FRESH_IGNITION_FRESH", "total_rows"]) == 3
+    assert int(sum_df.loc["F_PVB_40D_CLEAN_FRESH", "total_rows"]) == 3  # 00001@68 + 00002@70 + 00003@70
