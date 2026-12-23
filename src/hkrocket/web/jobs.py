@@ -1,0 +1,518 @@
+from __future__ import annotations
+
+import logging
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+LOG = logging.getLogger(__name__)
+
+_SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_HORIZONS_RE = re.compile(r"^\d{1,3}(,\d{1,3}){0,5}$")
+
+ALLOWED_POLICIES = frozenset({"policy_v2", "policy_v1"})
+ALLOWED_SOURCES = frozenset({"tencent", "sina", "auto", "yahoo", "eastmoney", "tickflow"})
+ALLOWED_RULES = frozenset({
+    "A_VAS_VR20_AMT",
+    "B_VAS_VR20_AR20_AMT",
+    "C_PVB_20D",
+    "D_A2I_RNG30_P2",
+    "E_SURGE_SCORE_TOP20",
+    "F_PVB_40D_CLEAN",
+    "F_CALM_POOL",
+    "G_HYBRID_FRESH_IGNITION",
+    "H_SURGE_SCORE_V2_TOP20",
+    "I_IGNITION_RANK_TOP5",
+    "J_IGNITION_RANK_TOP10",
+})
+
+ACTION_LABELS = {
+    "daily_sync_and_scan": "一键每日同步 + 对账复权 + 导出 + 扫描与台账",
+    "daily_scan_only": "秒级收盘扫描 + 更新纸面跟踪台账",
+    "paper_track_backfill": "回放预热纸面跟踪台账",
+    "run_surge_study": "运行 Phase 2A-5 全量研究 / 训练评估",
+    "export_bundle": "重建 tr_verified 并导出 Parquet 数据包",
+    "backfill_bars": "历史日 K 回补",
+    "sync_universe": "刷新 HKEX 当前证券清单",
+    "sync_factors": "同步 Sina 复权因子 (qfq/hfq)",
+    "sync_hkex_quotations": "同步 HKEX 每日报价单 HTML",
+}
+
+
+def validate_safe_name(value: object, *, label: str) -> str:
+    s = str(value or "").strip()
+    if not s or s in (".", "..") or not _SAFE_NAME_RE.match(s):
+        raise ValueError(f"Invalid {label}: {value!r} (only letters, digits, '_', '-' allowed)")
+    return s
+
+
+def validate_iso_date(value: object, *, label: str) -> str:
+    s = str(value or "").strip()
+    if not _DATE_RE.match(s):
+        raise ValueError(f"Invalid {label}: expected YYYY-MM-DD, got {value!r}")
+    date.fromisoformat(s)
+    return s
+
+
+def _validate_int(value: object, *, label: str, lo: int, hi: int, default: int) -> int:
+    if value is None or str(value).strip() == "":
+        return default
+    try:
+        iv = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid integer for {label}: {value!r}") from exc
+    if not (lo <= iv <= hi):
+        raise ValueError(f"{label} must be in [{lo}, {hi}], got {iv}")
+    return iv
+
+
+def _validate_float(value: object, *, label: str, lo: float, hi: float, default: float) -> float:
+    if value is None or str(value).strip() == "":
+        return default
+    try:
+        fv = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid float for {label}: {value!r}") from exc
+    if not (lo <= fv <= hi):
+        raise ValueError(f"{label} must be in [{lo}, {hi}], got {fv}")
+    return fv
+
+
+def _resolve_child_dir(root: Path, name: str, *, label: str) -> Path:
+    safe = validate_safe_name(name, label=label)
+    root_resolved = root.resolve()
+    target = (root_resolved / safe).resolve()
+    if target.parent != root_resolved:
+        raise ValueError(f"Unsafe {label}: escapes {root_resolved}")
+    return target
+
+
+def _default_dataset_version(repo_root: Path) -> str:
+    bundle_root = repo_root / "dist" / "hk_market_data"
+    if bundle_root.exists():
+        candidates = sorted(
+            [p.name for p in bundle_root.iterdir() if p.is_dir() and (p / "manifest.json").exists()],
+            reverse=True,
+        )
+        if candidates:
+            return candidates[0]
+    return f"v{datetime.now(timezone.utc).strftime('%Y%m%d')}_p2"
+
+
+def build_action_steps(
+    action: str,
+    params: dict[str, Any] | None,
+    *,
+    repo_root: Path,
+    python_exe: str | None = None,
+    config_path: Path | None = None,
+) -> list[tuple[str, list[str]]]:
+    """Build strictly allowlisted argv steps for a web-triggered pipeline action.
+
+    Never invokes a shell and rejects any path traversal or out-of-range parameters.
+    """
+    if action not in ACTION_LABELS:
+        raise ValueError(f"Unsupported action: {action!r}. Allowed: {sorted(ACTION_LABELS)}")
+
+    p = params or {}
+    py = python_exe or sys.executable
+    base = [py, "-m", "hkrocket.cli"]
+    if config_path is not None:
+        base.extend(["--config", str(config_path)])
+
+    policy = str(p.get("policy_version") or "policy_v2").strip()
+    if policy not in ALLOWED_POLICIES:
+        raise ValueError(f"Invalid policy_version: {policy!r}")
+
+    bundle_root = repo_root / "dist" / "hk_market_data"
+    reports_root = repo_root / "reports"
+    ds_ver = validate_safe_name(
+        p.get("dataset_version") or _default_dataset_version(repo_root),
+        label="dataset_version",
+    )
+    bundle_dir = _resolve_child_dir(bundle_root, ds_ver, label="dataset_version")
+    monitor_dir = _resolve_child_dir(reports_root, str(p.get("monitor_dir") or "daily_monitor"), label="monitor_dir")
+    ledger_path = monitor_dir / "paper_track_ledger.csv"
+
+    def _cmd(*args: str) -> list[str]:
+        return [*base, *args]
+
+    if action == "sync_universe":
+        return [("刷新 HKEX 当前证券清单", _cmd("sync-universe"))]
+
+    if action == "sync_factors":
+        lim_raw = p.get("limit")
+        args = ["sync-factors"]
+        if lim_raw not in (None, ""):
+            args.extend(["--limit", str(_validate_int(lim_raw, label="limit", lo=1, hi=5000, default=10))])
+        return [("同步 Sina 复权因子 (qfq/hfq)", _cmd(*args))]
+
+    if action == "sync_hkex_quotations":
+        today = date.today()
+        start_s = str(p.get("start") or (today - timedelta(days=7)).isoformat())
+        start_v = validate_iso_date(start_s, label="start")
+        args = ["sync-hkex-quotations", "--start", start_v]
+        if p.get("end"):
+            args.extend(["--end", validate_iso_date(p.get("end"), label="end")])
+        return [(f"同步 HKEX 每日报价单 ({start_v} 起)", _cmd(*args))]
+
+    if action == "backfill_bars":
+        source = str(p.get("source") or "tencent").strip().lower()
+        if source not in ALLOWED_SOURCES:
+            raise ValueError(f"Invalid source: {source!r}")
+        start_v = validate_iso_date(p.get("start") or "2020-01-01", label="start")
+        args = ["backfill-bars", "--source", source, "--start", start_v]
+        if p.get("end"):
+            args.extend(["--end", validate_iso_date(p.get("end"), label="end")])
+        if p.get("limit") not in (None, ""):
+            args.extend(["--limit", str(_validate_int(p.get("limit"), label="limit", lo=1, hi=5000, default=10))])
+        return [(f"回补 {source} 历史日 K ({start_v})", _cmd(*args))]
+
+    if action == "export_bundle":
+        steps: list[tuple[str, list[str]]] = []
+        refresh_tr = bool(p.get("refresh_tr", True))
+        if refresh_tr:
+            steps.append((
+                f"重建 tr_verified ({policy})",
+                _cmd("build-adjusted-bars", "--policy-version", policy, "--ordinary-only"),
+            ))
+        steps.append((
+            f"导出数据包 {ds_ver}",
+            _cmd(
+                "export-data-product",
+                "--output-dir", str(bundle_root),
+                "--version", ds_ver,
+                "--policy-version", policy,
+                "--overwrite",
+            ),
+        ))
+        return steps
+
+    if action == "daily_scan_only":
+        if not (bundle_dir / "manifest.json").exists():
+            raise ValueError(f"Bundle not found: {ds_ver} (missing manifest.json)")
+        args = [
+            "daily-scan",
+            "--bundle", str(bundle_dir),
+            "--output-dir", str(monitor_dir),
+            "--ledger", str(ledger_path),
+            "--update-ledger",
+            "--profit-take", str(_validate_float(p.get("profit_take"), label="profit_take", lo=0.01, hi=5.0, default=0.30)),
+            "--stop-loss", str(_validate_float(p.get("stop_loss"), label="stop_loss", lo=-0.95, hi=-0.01, default=-0.15)),
+            "--horizon", str(_validate_int(p.get("horizon"), label="horizon", lo=1, hi=120, default=20)),
+        ]
+        if p.get("as_of"):
+            args.extend(["--as-of", validate_iso_date(p.get("as_of"), label="as_of")])
+        if p.get("rules"):
+            raw_rules = [x.strip() for x in str(p.get("rules")).split(",") if x.strip()]
+            bad = [x for x in raw_rules if x not in ALLOWED_RULES]
+            if bad or not raw_rules:
+                raise ValueError(f"Invalid rules: {bad}")
+            args.extend(["--rules", ",".join(raw_rules)])
+        return [(f"秒级收盘扫描 ({ds_ver}) 并更新台账", _cmd(*args))]
+
+    if action == "paper_track_backfill":
+        if not (bundle_dir / "manifest.json").exists():
+            raise ValueError(f"Bundle not found: {ds_ver} (missing manifest.json)")
+        n_sess = _validate_int(p.get("backfill_sessions"), label="backfill_sessions", lo=1, hi=250, default=40)
+        args = [
+            "paper-track",
+            "--bundle", str(bundle_dir),
+            "--ledger", str(ledger_path),
+            "--backfill-sessions", str(n_sess),
+            "--profit-take", str(_validate_float(p.get("profit_take"), label="profit_take", lo=0.01, hi=5.0, default=0.30)),
+            "--stop-loss", str(_validate_float(p.get("stop_loss"), label="stop_loss", lo=-0.95, hi=-0.01, default=-0.15)),
+            "--horizon", str(_validate_int(p.get("horizon"), label="horizon", lo=1, hi=120, default=20)),
+        ]
+        if p.get("as_of"):
+            args.extend(["--as-of", validate_iso_date(p.get("as_of"), label="as_of")])
+        return [(f"回放预热最近 {n_sess} 个交易日到台账", _cmd(*args))]
+
+    if action == "run_surge_study":
+        if not (bundle_dir / "manifest.json").exists():
+            raise ValueError(f"Bundle not found: {ds_ver} (missing manifest.json)")
+        out_name = validate_safe_name(p.get("output_dir") or "phase2a5_surge_study", label="output_dir")
+        out_dir = _resolve_child_dir(reports_root, out_name, label="output_dir")
+        horizons = str(p.get("horizons") or "10,20,30").strip()
+        if not _HORIZONS_RE.match(horizons):
+            raise ValueError(f"Invalid horizons: {horizons!r}")
+        p_h = _validate_int(p.get("primary_horizon"), label="primary_horizon", lo=1, hi=120, default=20)
+        pt = _validate_float(p.get("profit_take"), label="profit_take", lo=0.01, hi=5.0, default=0.30)
+        sl = _validate_float(p.get("stop_loss"), label="stop_loss", lo=-0.95, hi=-0.01, default=-0.15)
+        cd = _validate_int(p.get("cooldown"), label="cooldown", lo=1, hi=60, default=10)
+        n_splits = _validate_int(p.get("n_splits"), label="n_splits", lo=1, hi=10, default=4)
+        args = [
+            "surge-study",
+            "--bundle", str(bundle_dir),
+            "--output-dir", str(out_dir),
+            "--horizons", horizons,
+            "--primary-horizon", str(p_h),
+            "--profit-take", str(pt),
+            "--stop-loss", str(sl),
+            "--cooldown", str(cd),
+            "--n-splits", str(n_splits),
+        ]
+        if bool(p.get("save_features", False)):
+            args.append("--save-features")
+        return [(f"运行 Phase 2A-5 研究套件 → reports/{out_name}", _cmd(*args))]
+
+    if action == "daily_sync_and_scan":
+        lookback = _validate_int(p.get("lookback_days"), label="lookback_days", lo=1, hi=60, default=10)
+        q_start = (date.today() - timedelta(days=max(7, lookback))).isoformat()
+        return [
+            ("更新 Tencent 日线", _cmd("update-daily", "--source", "tencent", "--lookback-days", str(lookback))),
+            ("更新 Sina 日线", _cmd("update-daily", "--source", "sina", "--lookback-days", str(lookback))),
+            (f"同步 HKEX 报价单 ({q_start} 起)", _cmd("sync-hkex-quotations", "--start", q_start)),
+            ("同步 Sina 复权因子", _cmd("sync-factors")),
+            (f"跨源对账生成主线 ({policy})", _cmd("reconcile-bars", "--build-canonical", "--policy-version", policy, "--ordinary-only")),
+            (f"重建 tr_verified ({policy})", _cmd("build-adjusted-bars", "--policy-version", policy, "--ordinary-only")),
+            (
+                f"导出数据包 {ds_ver}",
+                _cmd(
+                    "export-data-product",
+                    "--output-dir", str(bundle_root),
+                    "--version", ds_ver,
+                    "--policy-version", policy,
+                    "--overwrite",
+                ),
+            ),
+            (
+                "秒级扫描并更新纸面跟踪台账",
+                _cmd(
+                    "daily-scan",
+                    "--bundle", str(bundle_dir),
+                    "--output-dir", str(monitor_dir),
+                    "--ledger", str(ledger_path),
+                    "--update-ledger",
+                ),
+            ),
+        ]
+
+    raise ValueError(f"Unhandled action: {action!r}")
+
+
+@dataclass
+class JobRecord:
+    job_id: str
+    action: str
+    label: str
+    params: dict[str, Any]
+    status: str  # queued | running | succeeded | failed | canceled
+    created_at: str
+    started_at: str | None = None
+    finished_at: str | None = None
+    step_index: int = 0
+    step_count: int = 0
+    current_step: str = ""
+    return_code: int | None = None
+    error: str | None = None
+    log_path: str = ""
+    logs: deque[str] = field(default_factory=lambda: deque(maxlen=500))
+
+    def to_dict(self, *, include_logs: bool = False) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "job_id": self.job_id,
+            "action": self.action,
+            "label": self.label,
+            "params": self.params,
+            "status": self.status,
+            "created_at": self.created_at,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "step_index": self.step_index,
+            "step_count": self.step_count,
+            "current_step": self.current_step,
+            "return_code": self.return_code,
+            "error": self.error,
+        }
+        if include_logs:
+            out["logs"] = list(self.logs)
+        return out
+
+
+class JobManager:
+    """Single-active-job subprocess orchestrator preventing DuckDB write-lock conflicts."""
+
+    def __init__(
+        self,
+        repo_root: Path,
+        *,
+        python_exe: str | None = None,
+        config_path: Path | None = None,
+        max_history: int = 30,
+    ) -> None:
+        self.repo_root = Path(repo_root).resolve()
+        self.python_exe = python_exe or sys.executable
+        self.config_path = Path(config_path).resolve() if config_path is not None else None
+        self.logs_dir = self.repo_root / "reports" / "web_jobs"
+        self.logs_dir.mkdir(parents=True, exist_ok=True)
+        self._max_history = max_history
+        self._lock = threading.Lock()
+        self._jobs: dict[str, JobRecord] = {}
+        self._order: deque[str] = deque(maxlen=max_history)
+        self._active_job_id: str | None = None
+        self._active_proc: subprocess.Popen[str] | None = None
+        self._cancel_requested: set[str] = set()
+
+    def active_job(self) -> dict[str, Any] | None:
+        with self._lock:
+            if not self._active_job_id:
+                return None
+            job = self._jobs.get(self._active_job_id)
+            return job.to_dict(include_logs=False) if job else None
+
+    def list_jobs(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [self._jobs[jid].to_dict(include_logs=False) for jid in reversed(self._order) if jid in self._jobs]
+
+    def get_job(self, job_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            return job.to_dict(include_logs=True) if job else None
+
+    def submit(self, action: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        steps = build_action_steps(
+            action,
+            params,
+            repo_root=self.repo_root,
+            python_exe=self.python_exe,
+            config_path=self.config_path,
+        )
+        with self._lock:
+            if self._active_job_id is not None:
+                cur = self._jobs.get(self._active_job_id)
+                cur_lbl = cur.label if cur else self._active_job_id
+                raise RuntimeError(f"Another job is already running: {cur_lbl}")
+            jid = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{uuid.uuid4().hex[:6]}"
+            log_path = self.logs_dir / f"{jid}_{action}.log"
+            rec = JobRecord(
+                job_id=jid,
+                action=action,
+                label=ACTION_LABELS[action],
+                params=dict(params or {}),
+                status="queued",
+                created_at=datetime.now(timezone.utc).isoformat(),
+                step_count=len(steps),
+                current_step=steps[0][0] if steps else "",
+                log_path=str(log_path),
+            )
+            self._jobs[jid] = rec
+            self._order.append(jid)
+            self._active_job_id = jid
+            while len(self._jobs) > self._max_history:
+                oldest = next(iter(self._jobs))
+                if oldest != self._active_job_id:
+                    self._jobs.pop(oldest, None)
+                else:
+                    break
+
+        t = threading.Thread(target=self._run_worker, args=(jid, steps), daemon=True)
+        t.start()
+        return rec.to_dict(include_logs=True)
+
+    def cancel(self, job_id: str) -> dict[str, Any]:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise KeyError(job_id)
+            if job.status not in ("queued", "running"):
+                return job.to_dict(include_logs=True)
+            self._cancel_requested.add(job_id)
+            proc = self._active_proc if self._active_job_id == job_id else None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        return self.get_job(job_id) or {}
+
+    def _append_log(self, job: JobRecord, fh: Any, line: str) -> None:
+        ts = time.strftime("%H:%M:%S")
+        msg = f"[{ts}] {line.rstrip()}"
+        with self._lock:
+            job.logs.append(msg)
+        fh.write(msg + "\n")
+        fh.flush()
+
+    def _run_worker(self, job_id: str, steps: list[tuple[str, list[str]]]) -> None:
+        with self._lock:
+            job = self._jobs[job_id]
+            job.status = "running"
+            job.started_at = datetime.now(timezone.utc).isoformat()
+
+        env = os.environ.copy()
+        env["PYTHONUNBUFFERED"] = "1"
+        env["HKROCKET_DATA_DIR"] = env.get("HKROCKET_DATA_DIR", str(self.repo_root / "data"))
+
+        try:
+            with Path(job.log_path).open("w", encoding="utf-8") as fh:
+                self._append_log(job, fh, f"启动任务: {job.label} ({len(steps)} 步)")
+                for idx, (step_label, argv) in enumerate(steps, start=1):
+                    with self._lock:
+                        if job_id in self._cancel_requested:
+                            job.status = "canceled"
+                            job.finished_at = datetime.now(timezone.utc).isoformat()
+                            self._append_log(job, fh, "任务已取消。")
+                            return
+                        job.step_index = idx
+                        job.current_step = step_label
+                    self._append_log(job, fh, f"--- 步骤 {idx}/{len(steps)}: {step_label} ---")
+                    proc = subprocess.Popen(
+                        argv,
+                        cwd=str(self.repo_root),
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        bufsize=1,
+                        env=env,
+                    )
+                    with self._lock:
+                        self._active_proc = proc
+                    assert proc.stdout is not None
+                    for raw_line in proc.stdout:
+                        self._append_log(job, fh, raw_line)
+                    rc = proc.wait()
+                    with self._lock:
+                        self._active_proc = None
+                        job.return_code = rc
+                        canceled = job_id in self._cancel_requested
+                    if canceled:
+                        with self._lock:
+                            job.status = "canceled"
+                            job.finished_at = datetime.now(timezone.utc).isoformat()
+                        self._append_log(job, fh, "任务已被用户取消。")
+                        return
+                    if rc != 0:
+                        with self._lock:
+                            job.status = "failed"
+                            job.error = f"步骤 '{step_label}' 退出码 {rc}"
+                            job.finished_at = datetime.now(timezone.utc).isoformat()
+                        self._append_log(job, fh, f"[ERROR] {job.error}")
+                        return
+                with self._lock:
+                    job.status = "succeeded"
+                    job.current_step = "全部完成"
+                    job.finished_at = datetime.now(timezone.utc).isoformat()
+                self._append_log(job, fh, "全部步骤执行成功。")
+        except Exception as exc:  # pragma: no cover - defensive runtime guard
+            LOG.exception("Web job %s crashed", job_id)
+            with self._lock:
+                job.status = "failed"
+                job.error = str(exc)
+                job.finished_at = datetime.now(timezone.utc).isoformat()
+        finally:
+            with self._lock:
+                self._active_proc = None
+                if self._active_job_id == job_id:
+                    self._active_job_id = None
+                self._cancel_requested.discard(job_id)

@@ -1,0 +1,508 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>HK Quant · Integrated Research Workbench</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark">HK<span>Q</span></div>
+        <div>
+          <div class="brand-title">HK QUANT <span>WORKBENCH</span></div>
+          <div class="brand-sub">数据拉取 · 复权研究 · 样本外验证 · 每日盯盘与纸面台账</div>
+        </div>
+      </div>
+      <div class="top-actions">
+        <div class="load-state" id="loadState"><i class="dot"></i><span>正在连接本地服务…</span></div>
+        <select class="top-select hidden" id="studyDirSelect" title="切换 reports/ 下的研究输出目录"></select>
+        <button class="btn btn-quiet" id="chooseFolderBtn" title="离线模式：手动选择本地 CSV 目录">载入本地目录</button>
+        <button class="btn btn-quiet" id="summaryBtn" disabled>研究摘要</button>
+        <button class="icon-btn" id="themeBtn" title="切换亮/暗主题">◐</button>
+        <input id="folderInput" type="file" webkitdirectory directory multiple hidden>
+      </div>
+    </header>
+
+    <div class="evidence-strip">
+      <span class="evidence-item"><b>GROSS</b> 纯毛收益，不含佣金 / 印花税 / 滑点</span>
+      <span class="evidence-item"><b>BIAS</b> 存在退市幸存者偏差</span>
+      <span class="evidence-item"><b>XHKG</b> 严格港股交易日 RANGE 窗口</span>
+      <span class="evidence-item"><b>OOS</b> 探索网格 ≠ 样本外验证</span>
+      <span class="evidence-item"><b>LOCAL</b> 仅绑定 127.0.0.1，不连券商不自动下单</span>
+    </div>
+
+    <div class="workspace">
+      <aside class="sidebar">
+        <div class="side-label">RESEARCH &amp; OPS</div>
+        <button class="nav-item active" data-tab="overview"><span class="nav-index">01</span><span>研究总览</span><small>Overview</small></button>
+        <button class="nav-item" data-tab="ablation"><span class="nav-index">02</span><span>策略与障碍</span><small>Rules &amp; Stops</small></button>
+        <button class="nav-item" data-tab="oos"><span class="nav-index">03</span><span>样本外验证</span><small>WF &amp; Nested</small></button>
+        <button class="nav-item" data-tab="tiers"><span class="nav-index">04</span><span>状态与分层</span><small>Regime &amp; Tiers</small></button>
+        <button class="nav-item" data-tab="grids"><span class="nav-index">05</span><span>参数实验室</span><small>Grids &amp; Ranker</small></button>
+        <button class="nav-item" data-tab="quality"><span class="nav-index">06</span><span>数据质量</span><small>raw vs tr_verified</small></button>
+        <button class="nav-item" data-tab="watchlist"><span class="nav-index">07</span><span>每日盯盘台账</span><small>Watchlist &amp; Paper</small></button>
+        <button class="nav-item" data-tab="ops"><span class="nav-index">08</span><span>数据与任务</span><small>Sync &amp; Train</small></button>
+
+        <div class="side-bottom">
+          <div class="side-label">DATA CONTRACT</div>
+          <div class="contract-card">
+            <div class="contract-title">Schema <strong id="schemaBadge">2.1.0</strong></div>
+            <div class="contract-row"><span>后端模式</span><b id="backendModeLabel">检测中</b></div>
+            <div class="contract-row"><span>策略计算</span><b>Python 上游</b></div>
+            <div class="contract-row"><span>运行中任务</span><b id="sideJobLabel">空闲</b></div>
+          </div>
+          <div class="side-foot">HK Quant Workbench v2.0<br>Local-first · No broker API</div>
+        </div>
+      </aside>
+
+      <main class="main-content">
+        <!-- 01 OVERVIEW -->
+        <section class="tab-panel active" id="tab-overview">
+          <div class="page-heading">
+            <div>
+              <div class="eyebrow">MARKET RESEARCH / 01</div>
+              <h1>研究总览</h1>
+              <p>先看策略在 +30% / −15% 障碍下是否具备正期望，再看市场状态、样本外稳健性与候选池。</p>
+            </div>
+            <div class="heading-right">
+              <span class="regime-pill neutral" id="overviewRegime">市场状态：—</span>
+              <div class="heading-meta" id="overviewDate">尚未载入数据</div>
+            </div>
+          </div>
+          <div class="kpi-grid" id="overviewKpis"></div>
+          <div class="grid-2 overview-grid">
+            <article class="panel chart-panel">
+              <div class="panel-head">
+                <div><h2>风险 / 收益象限（悬停查看详情）</h2><p>气泡面积 = 信号数 · X = 先止损率 · Y = 先止盈率 · 斜线 = 33.33% 平衡线</p></div>
+                <span class="tag">h = 20 · scope = all</span>
+              </div>
+              <div class="chart-wrap"><canvas id="bubbleChart" aria-label="策略风险收益象限图"></canvas><div class="chart-empty" id="bubbleEmpty">载入研究目录或点击「08 数据与任务」运行研究</div></div>
+              <div class="chart-legend"><span><i class="legend-dot good"></i>u/(u+l) ≥ 33.33%</span><span><i class="legend-dot bad"></i>u/(u+l) &lt; 33.33%</span><span class="legend-line"></span>盈亏平衡线 y = 0.5x</div>
+            </article>
+            <article class="panel">
+              <div class="panel-head"><div><h2>策略定位（A–J）</h2><p>按研究与实盘观察用途分层，不代表单票上涨保障</p></div><span class="tag">11 Rules</span></div>
+              <div class="strategy-list" id="strategyCards"></div>
+            </article>
+          </div>
+          <article class="panel table-panel">
+            <div class="panel-head"><div><h2>h=20 策略总览表</h2><p>主 / 副暴涨指标分开；收益均为纯毛统计</p></div><span class="tag">source: ablation_abcd.csv</span></div>
+            <div class="table-scroll" id="overviewTable"></div>
+          </article>
+        </section>
+
+        <!-- 02 ABLATION & BARRIER SENSITIVITY -->
+        <section class="tab-panel" id="tab-ablation">
+          <div class="page-heading">
+            <div>
+              <div class="eyebrow">RULE COMPARISON / 02</div>
+              <h1>策略表现与止盈止损敏感性</h1>
+              <p>在同一标签口径下对比 A–J 与 F_CALM_POOL，并检验短周期爆发目标及波动率自适应止损。</p>
+            </div>
+            <div class="heading-meta">主标签 +30% / −15%</div>
+          </div>
+          <div class="toolbar panel slim">
+            <label>观察周期
+              <select id="horizonSelect"><option value="20">20 日</option><option value="10">10 日</option><option value="30">30 日</option></select>
+            </label>
+            <label>研究切片
+              <select id="scopeSelect"><option value="all">全样本 all</option><option value="ex_ca_resume_posthoc">排除公司行动 / 复牌（事后诊断）</option></select>
+            </label>
+            <div class="toolbar-spacer"></div>
+            <span class="tag" id="ablationCount">—</span>
+          </div>
+          <div class="warning-banner hidden" id="posthocWarning">事后诊断切片：使用信号日之后 ±5 个交易日内的公司行动信息。仅用于历史稳健性比较，不能作为实时过滤条件。</div>
+          <div class="grid-2">
+            <article class="panel chart-panel">
+              <div class="panel-head"><div><h2>主结果与路径分类</h2><p>先止盈 / 曾触止盈 / 先止损 / 超时（自动缩放）</p></div></div>
+              <div class="chart-wrap tall"><canvas id="ablationChart"></canvas><div class="chart-empty" id="ablationEmpty">等待 ablation_abcd.csv</div></div>
+              <div class="chart-legend" id="ablationLegend"></div>
+            </article>
+            <article class="panel chart-panel">
+              <div class="panel-head"><div><h2>快速启动概率</h2><p>3 日 +10% · 5 日 +15% · 10 日 +20%</p></div></div>
+              <div class="chart-wrap tall"><canvas id="speedChart"></canvas><div class="chart-empty" id="speedEmpty">等待启动速度指标</div></div>
+              <div class="chart-legend" id="speedLegend"></div>
+            </article>
+          </div>
+          <article class="panel table-panel">
+            <div class="panel-head"><div><h2>完整策略指标</h2><p>u/(u+l) 与 33.33% 理论盈亏平衡线对照</p></div></div>
+            <div class="table-scroll" id="ablationTable"></div>
+          </article>
+          <article class="panel table-panel">
+            <div class="panel-head">
+              <div><h2>爆发速度与波动率自适应止损对比</h2><p>Phase 2A-5 P1-1：固定 5d/10d/20d 与基于因果 rv_20_prev 的自适应止盈止损</p></div>
+              <select id="barrierRuleFilter">
+                <option value="G_HYBRID_FRESH_IGNITION">G · 新鲜点火</option>
+                <option value="F_PVB_40D_CLEAN">F · 40日清洁突破</option>
+                <option value="I_IGNITION_RANK_TOP5">I · 池内Top5</option>
+                <option value="C_PVB_20D">C · 20日突破</option>
+              </select>
+            </div>
+            <div class="table-scroll" id="barrierTable"></div>
+          </article>
+        </section>
+
+        <!-- 03 OOS & NESTED WF -->
+        <section class="tab-panel" id="tab-oos">
+          <div class="page-heading">
+            <div>
+              <div class="eyebrow">OUT-OF-SAMPLE / 03</div>
+              <h1>样本外验证、真嵌套选参与年度稳定性</h1>
+              <p>区分「固定规则样本外 OOS」与「严格训练集内选参 → 测试集外评估（Nested Walk-Forward）」。</p>
+            </div>
+            <span class="badge badge-blue">Purged Walk-Forward</span>
+          </div>
+          <div class="kpi-grid four" id="oosKpis"></div>
+          <article class="panel">
+            <div class="panel-head"><div><h2>Walk-Forward 时间分割</h2><p>训练窗 → purge 清除重叠 → 独立测试窗</p></div></div>
+            <div id="foldTimeline" class="timeline"></div>
+          </article>
+          <div class="grid-2">
+            <article class="panel chart-panel">
+              <div class="panel-head">
+                <div><h2>逐折 OOS 结果</h2><p>33.33% 或 0% / 1.0x 为参考线</p></div>
+                <select id="wfMetric">
+                  <option value="test_u_over_ul">u/(u+l)</option>
+                  <option value="test_gross_return_mean">毛均收益</option>
+                  <option value="test_upper_hit_rate">upper_hit_rate</option>
+                  <option value="lift_vs_test_baseline">Lift vs test baseline</option>
+                  <option value="lift_vs_train_baseline">Lift vs train baseline</option>
+                </select>
+              </div>
+              <div class="chart-wrap tall"><canvas id="wfChart"></canvas><div class="chart-empty" id="wfEmpty">等待 OOS 数据</div></div>
+              <div class="chart-legend" id="wfLegend"></div>
+            </article>
+            <article class="panel chart-panel">
+              <div class="panel-head">
+                <div><h2>年度稳定性（2020–2026）</h2><p>2026 含尾端未成熟行，需结合覆盖率审读</p></div>
+                <select id="yearMetric">
+                  <option value="u_over_ul">u/(u+l)</option>
+                  <option value="gross_return_mean">毛均收益</option>
+                  <option value="lift_vs_baseline">Lift</option>
+                  <option value="signal_count">信号数量</option>
+                </select>
+              </div>
+              <div class="chart-wrap tall"><canvas id="yearChart"></canvas><div class="chart-empty" id="yearEmpty">等待 yearly_stability.csv</div></div>
+              <div class="chart-legend" id="yearLegend"></div>
+            </article>
+          </div>
+          <article class="panel table-panel">
+            <div class="panel-head">
+              <div><h2>真嵌套 Purged Walk-Forward 选参验证（围绕 G）</h2><p>每折仅在已 purged 训练窗从 54 组参数中择优，随后在未触碰测试窗评估；同时列出固定 G 锚点</p></div>
+              <span class="badge badge-good">nested_walk_forward_g.csv</span>
+            </div>
+            <div class="table-scroll" id="nestedWfTable"></div>
+          </article>
+          <details class="panel audit-details">
+            <summary>验证审计细节（purge / 尾端未成熟 / embargo / 同折测试基准）</summary>
+            <div class="table-scroll" id="wfAudit"></div>
+            <p class="muted small">严格向前 Walk-Forward 的 post-test embargo 仅为诊断计数，embargo_applied=false；训练集始终早于测试集。</p>
+          </details>
+        </section>
+
+        <!-- 04 REGIME & TIERS -->
+        <section class="tab-panel" id="tab-tiers">
+          <div class="page-heading">
+            <div>
+              <div class="eyebrow">REGIME &amp; CONDITIONAL PERFORMANCE / 04</div>
+              <h1>市场状态开关、波动率与流动性分层</h1>
+              <p>验证策略优势是否真实超越同波动率基准，以及严格因果市场状态开关能否规避弱市亏损。</p>
+            </div>
+            <div class="heading-meta">raw 流动性 · tr_verified 波动率/状态</div>
+          </div>
+          <article class="panel chart-panel">
+            <div class="panel-head">
+              <div><h2>港股等权市场宽度与趋势（严格因果）</h2><p>流动性普通股站上 MA20 比例（左轴）与等权指数相对 MA60 状态</p></div>
+              <span class="tag">market_regime_daily.csv</span>
+            </div>
+            <div class="chart-wrap"><canvas id="regimeChart"></canvas><div class="chart-empty" id="regimeEmpty">等待 market_regime_daily.csv（Phase 2A-5）</div></div>
+            <div class="chart-legend" id="regimeLegend"></div>
+          </article>
+          <article class="panel table-panel">
+            <div class="panel-head">
+              <div><h2>市场状态开关效果（ON vs OFF）</h2><p>对比全周期及弱势年份（2022 / 2023 / 2026）的表现差异</p></div>
+              <select id="regimeRuleFilter">
+                <option value="G_HYBRID_FRESH_IGNITION">G · 新鲜点火</option>
+                <option value="I_IGNITION_RANK_TOP5">I · 池内Top5</option>
+                <option value="F_PVB_40D_CLEAN">F · 40日清洁突破</option>
+                <option value="D_A2I_RNG30_P2">D · 底部吸筹</option>
+              </select>
+            </div>
+            <div class="table-scroll" id="regimeTable"></div>
+          </article>
+          <article class="panel chart-panel">
+            <div class="panel-head"><div><h2>RV20 波动率分档 u/(u+l)</h2><p>虚线 = 33.33% 理论平衡线；≥6% 高波动区间为全规则绞肉机区</p></div><span class="tag">rv_20_tier_diagnostics.csv</span></div>
+            <div class="chart-wrap tall"><canvas id="rvChart"></canvas><div class="chart-empty" id="rvEmpty">等待波动率分层数据</div></div>
+            <div class="chart-legend" id="rvLegend"></div>
+          </article>
+          <div class="grid-2">
+            <article class="panel chart-panel">
+              <div class="panel-head"><div><h2>成交额中位数分层</h2><p>过去 20 个 XHKG 交易日真实 HKD 成交额中位数</p></div></div>
+              <div class="chart-wrap tall"><canvas id="amountTierChart"></canvas><div class="chart-empty" id="amountTierEmpty">等待流动性数据</div></div>
+              <div class="chart-legend" id="amountTierLegend"></div>
+            </article>
+            <article class="panel chart-panel">
+              <div class="panel-head"><div><h2>原始股价分层</h2><p>raw_close 名义价格（严禁使用 qfq 价格分档）</p></div></div>
+              <div class="chart-wrap tall"><canvas id="priceTierChart"></canvas><div class="chart-empty" id="priceTierEmpty">等待价格分层数据</div></div>
+              <div class="chart-legend" id="priceTierLegend"></div>
+            </article>
+          </div>
+          <div class="grid-2">
+            <article class="panel table-panel"><div class="panel-head"><div><h2>RV20 分档明细（含同档基准 u/(u+l)）</h2></div></div><div class="table-scroll" id="rvTierTable"></div></article>
+            <article class="panel table-panel"><div class="panel-head"><div><h2>流动性与股价分档明细</h2></div></div><div class="table-scroll" id="liqTierTable"></div></article>
+          </div>
+        </section>
+
+        <!-- 05 GRIDS & RANKER -->
+        <section class="tab-panel" id="tab-grids">
+          <div class="page-heading">
+            <div>
+              <div class="eyebrow">EXPERIMENTAL PARAMETER SPACE / 05</div>
+              <h1>参数实验室与池内排序器对比</h1>
+              <p>观察参数敏感性与稳定平台，并对比全局评分 v1/v2 与硬触发池内排序器 I/J。</p>
+            </div>
+            <span class="badge badge-warning">exploratory_in_sample_full_period</span>
+          </div>
+          <div class="warning-banner">⚠ 全样本探索结果：最高格不代表样本外最优参数，请对照「03 样本外验证」中的真嵌套选参表使用。</div>
+          <article class="panel table-panel">
+            <div class="panel-head"><div><h2>P0-1 池内排序器横向对照（F / F_CALM_POOL / G / H / I / J）</h2><p>检验软打分排序是否真正跑赢硬阈值规则 G 或未排序池 F_CALM_POOL</p></div><span class="tag">ignition_ranker_comparison.csv</span></div>
+            <div class="table-scroll" id="rankerTable"></div>
+          </article>
+          <div class="toolbar panel slim wrap">
+            <label>算法 <select id="gridAlgo"><option value="vas">VAS</option><option value="pvb">PVB</option><option value="a2i">A2I</option></select></label>
+            <label>显示指标 <select id="gridMetric"><option value="u_over_ul">u/(u+l)</option><option value="barrier_ev_proxy">障碍期望代理</option><option value="gross_return_mean">毛均收益</option><option value="upper_hit_rate">upper_hit_rate</option><option value="lift_vs_baseline">Lift</option><option value="signal_count">信号数</option></select></label>
+            <div id="gridFilters" class="inline-filters"></div>
+          </div>
+          <div class="warning-banner hidden" id="gridCollisionWarn">当前筛选存在多行映射到同一格，已显示平均聚合值；建议固定全部切片维度以查看精确单格。</div>
+          <article class="panel chart-panel">
+            <div class="panel-head"><div><h2 id="gridTitle">VAS 参数热力图</h2><p id="gridSubtitle">VR 倍数 × 成交金额门槛</p></div><span class="tag">全样本探索 · 非 OOS</span></div>
+            <div id="heatmap" class="heatmap"></div>
+            <div class="heat-legend"><span>低值</span><i></i><span>高值</span><span class="muted">空值保持空白</span></div>
+          </article>
+          <article class="panel table-panel">
+            <div class="panel-head"><div><h2>Score Top-K 对照（全局 v1 vs v2）</h2><p>不把全局排名 Top-K 当作独立暴涨策略保障</p></div></div>
+            <div class="table-scroll" id="scoreTopkTable"></div>
+          </article>
+        </section>
+
+        <!-- 06 DATA QUALITY -->
+        <section class="tab-panel" id="tab-quality">
+          <div class="page-heading">
+            <div>
+              <div class="eyebrow">DATA AUDIT / 06</div>
+              <h1>数据质量与口径归因</h1>
+              <p>核查复权覆盖完整性、严格 XHKG 窗口覆盖率，以及 raw 与 tr_verified 对标签收益的真实影响。</p>
+            </div>
+            <span class="tag">raw / tr_verified 分离</span>
+          </div>
+          <div class="grid-2">
+            <article class="panel chart-panel"><div class="panel-head"><div><h2>tr_verified 状态分布</h2><p>按证券数量统计</p></div></div><div class="chart-wrap"><canvas id="statusChart"></canvas><div class="chart-empty" id="statusEmpty">等待状态计数</div></div></article>
+            <article class="panel chart-panel"><div class="panel-head"><div><h2>XHKG 窗口覆盖率</h2><p>5 / 10 / 20 / 40 个交易日</p></div></div><div class="chart-wrap"><canvas id="coverageChart"></canvas><div class="chart-empty" id="coverageEmpty">等待窗口覆盖数据</div></div></article>
+          </div>
+          <article class="panel chart-panel">
+            <div class="panel-head"><div><h2>raw vs tr_verified 真实标签归因</h2><p>共同完整标签样本；公司行动 ±20 日窗内未复权存在严重假收益膨胀</p></div><span class="tag">raw_vs_tr_attribution.csv</span></div>
+            <div class="chart-wrap tall"><canvas id="attributionChart"></canvas><div class="chart-empty" id="attributionEmpty">等待归因数据</div></div>
+            <div class="chart-legend" id="attributionLegend"></div>
+          </article>
+          <article class="panel table-panel"><div class="panel-head"><div><h2>结果翻转证券 Top 30</h2><p>raw / tr 标签或路径分类发生变化的证券</p></div></div><div class="table-scroll" id="flipTable"></div></article>
+        </section>
+
+        <!-- 07 WATCHLIST & AUTO PAPER TRACK -->
+        <section class="tab-panel" id="tab-watchlist">
+          <div class="page-heading">
+            <div>
+              <div class="eyebrow">DAILY CLOSE SCAN / 07</div>
+              <h1>每日候选盯盘与自动纸面台账</h1>
+              <p>收盘后离线候选池 + 自动回填 T+1 开盘价与 3/5/10/20 日表现的纸面跟踪台账。</p>
+            </div>
+            <div class="heading-right">
+              <span class="regime-pill neutral" id="watchRegime">市场状态：—</span>
+              <div class="heading-meta" id="watchDate">数据日期：—</div>
+            </div>
+          </div>
+          <div class="offline-notice">
+            <span class="pulse-dot"></span>
+            <div><strong id="watchFreshness">尚未载入每日候选文件</strong><small>收盘后离线扫描 · 非实时行情 · T 日信号假设 T+1 开盘观察</small></div>
+            <div class="toolbar-spacer"></div>
+            <button class="btn btn-secondary hidden" id="quickScanBtn">⚡ 秒级刷新扫描 + 更新台账</button>
+            <select id="candidateSource">
+              <option value="daily_scan_latest.csv">每日监控 scan (优先)</option>
+              <option value="latest_candidates_full_market.csv">全市场研究候选池</option>
+              <option value="latest_signals_preview.csv">v1 排名预览（Top 50）</option>
+            </select>
+          </div>
+          <div class="chip-row" id="watchChips">
+            <button class="chip active" data-preset="all">全部候选</button>
+            <button class="chip" data-preset="G_HYBRID_FRESH_IGNITION">G 主推 · 新鲜点火</button>
+            <button class="chip" data-preset="I_IGNITION_RANK_TOP5">I5 · 池内 Top5</button>
+            <button class="chip" data-preset="F_PVB_40D_CLEAN">F 备选 · 40 日突破</button>
+            <button class="chip" data-preset="D_A2I_RNG30_P2">D 辅助 · 底部吸筹</button>
+            <button class="chip" data-preset="clean">清洁无警示</button>
+          </div>
+          <div class="filter-panel panel">
+            <div class="filter-grid">
+              <label>代码搜索<input id="searchCode" type="search" placeholder="如 00517"></label>
+              <label>上市板块<select id="boardFilter"><option value="">全部板块</option><option value="Main Board">Main Board</option><option value="GEM">GEM</option></select></label>
+              <label>最低成交额 HKD<input id="minAmount" type="number" min="0" step="100000" placeholder="如 1000000"></label>
+              <label>最低 VR20<input id="minVr" type="number" min="0" step="0.1" placeholder="如 2"></label>
+              <label>最低持续放量天数<input id="minPersist" type="number" min="0" max="5" step="1" placeholder="0–5"></label>
+              <label>一手金额上限 HKD<input id="maxLot" type="number" min="0" step="1000" placeholder="可选"></label>
+            </div>
+            <div class="filter-actions">
+              <label class="check-label"><input id="hideWarnings" type="checkbox"> 仅显示无风险警示</label>
+              <button class="btn btn-quiet" id="resetFilters">重置筛选</button>
+              <span class="toolbar-spacer"></span>
+              <span id="watchCount" class="muted small">0 个候选</span>
+              <button class="btn btn-primary" id="exportSelected">导出勾选 CSV</button>
+              <button class="btn btn-secondary" id="addSelectedPaper">加入本地手工跟踪</button>
+            </div>
+          </div>
+          <article class="panel table-panel watch-table-panel">
+            <div class="panel-head"><div><h2>候选列表</h2><p>默认优先级：G → I5 → F → D → 其余候选；风险徽章仅使用因果字段 ca_prev_5s</p></div><span class="tag" id="notesSyncTag">备注保存在本地</span></div>
+            <div class="table-scroll" id="watchTable"></div>
+          </article>
+
+          <article class="panel paper-panel">
+            <div class="panel-head">
+              <div><h2>后端自动纸面跟踪台账（paper_track_ledger.csv）</h2><p>由 Python 引擎自动追加并回填 T+1 开盘跳空、3/5/10/20 日涨跌与 Triple-Barrier 结算状态</p></div>
+              <div class="paper-actions">
+                <button class="btn btn-quiet hidden" id="backfill40Btn">预热回放 40 日</button>
+                <button class="btn btn-quiet" id="exportAutoPaper">导出自动台账</button>
+              </div>
+            </div>
+            <div class="table-scroll" id="autoPaperSummary"></div>
+            <div class="table-scroll" id="autoPaperTable" style="margin-top:10px"></div>
+          </article>
+
+          <article class="panel paper-panel">
+            <div class="panel-head">
+              <div><h2>人工盘口观察台账（手动价差 / 实盘笔记）</h2><p>手动记录真实委托价、买卖价差与放弃原因；后端在线时自动持久化到本地 JSON</p></div>
+              <div class="paper-actions">
+                <button class="btn btn-quiet" id="exportPaper">导出手工 CSV</button>
+                <button class="btn btn-quiet danger-text" id="clearPaper">清空手工台账</button>
+              </div>
+            </div>
+            <div class="table-scroll" id="paperTable"></div>
+          </article>
+        </section>
+
+        <!-- 08 INTEGRATED OPS / DATA & JOB CENTER -->
+        <section class="tab-panel" id="tab-ops">
+          <div class="page-heading">
+            <div>
+              <div class="eyebrow">ZERO-CLI CONTROL CENTER / 08</div>
+              <h1>数据拉取、复权导出与训练任务中心</h1>
+              <p>所有操作仅调用本机允许清单内的 hkrocket 子命令（串行锁保护 DuckDB），完成后自动刷新全站页面。</p>
+            </div>
+            <button class="btn btn-quiet" id="refreshWorkspaceBtn">刷新状态</button>
+          </div>
+
+          <div class="warning-banner hidden" id="opsOfflineWarn">当前为离线静态模式，未检测到本地后端 API。请在项目根目录双击 <b>start_workbench.command</b> 或运行 <code>hkrocket serve</code> 以启用网页端数据拉取与训练。</div>
+
+          <div class="kpi-grid four" id="opsStatusKpis"></div>
+
+          <div class="grid-2">
+            <article class="panel">
+              <div class="panel-head"><div><h2>常用一键流水线</h2><p>日常收盘后与研究重跑无需打开终端</p></div><span class="tag">安全白名单</span></div>
+              <div class="ops-cards">
+                <div class="ops-card">
+                  <div><h3>一键每日同步 + 扫描 + 更新台账</h3><p>Tencent/Sina 增量日线 → HKEX 报价单 → 复权因子 → 对账主线 → tr_verified → 导出 → 秒级扫描与纸面回填</p></div>
+                  <div class="ops-form">
+                    <label>回看天数 <input id="opSyncLookback" type="number" min="1" max="60" value="10"></label>
+                    <label>数据包版本 <input id="opSyncDataset" type="text" placeholder="自动使用最新包"></label>
+                    <button class="btn btn-primary" data-job="daily_sync_and_scan">立即执行</button>
+                  </div>
+                </div>
+                <div class="ops-card">
+                  <div><h3>秒级收盘扫描 + 更新纸面台账</h3><p>不拉网，直接基于已有 Parquet 包重算今日候选与回填台账（通常 1–3 秒）</p></div>
+                  <div class="ops-form">
+                    <label>回放日期(可选) <input id="opScanDate" type="date"></label>
+                    <button class="btn btn-secondary" data-job="daily_scan_only">秒级扫描</button>
+                  </div>
+                </div>
+                <div class="ops-card">
+                  <div><h3>回放预热纸面台账</h3><p>将最近 N 个交易日的 G/I5/F 历史信号写入台账（标为 seeded_replay），快速检验实盘前向统计</p></div>
+                  <div class="ops-form">
+                    <label>回放交易日数 <input id="opBackfillN" type="number" min="1" max="250" value="40"></label>
+                    <button class="btn btn-quiet" data-job="paper_track_backfill">执行预热</button>
+                  </div>
+                </div>
+              </div>
+            </article>
+
+            <article class="panel">
+              <div class="panel-head"><div><h2>全量研究 / 训练评估 &amp; 数据维护</h2><p>自定义周期、止盈止损或执行单项数据维护</p></div><span class="tag">DuckDB 单写锁</span></div>
+              <div class="ops-cards">
+                <div class="ops-card">
+                  <div><h3>运行 Phase 2A-5 研究与真嵌套训练验证</h3><p>重跑 A–J、池内排序器、Regime 开关、自适应止损与 Nested Walk-Forward（全市场约 5 分钟）</p></div>
+                  <div class="ops-form grid">
+                    <label>观察周期 <input id="opStudyHorizons" type="text" value="10,20,30"></label>
+                    <label>主周期 <input id="opStudyPrimary" type="number" min="1" max="120" value="20"></label>
+                    <label>止盈 (小数) <input id="opStudyPt" type="number" step="0.05" value="0.30"></label>
+                    <label>止损 (负小数) <input id="opStudySl" type="number" step="0.05" value="-0.15"></label>
+                    <label>冷却日 <input id="opStudyCd" type="number" min="1" max="60" value="10"></label>
+                    <label>输出目录名 <input id="opStudyOut" type="text" value="phase2a5_surge_study"></label>
+                    <button class="btn btn-primary" data-job="run_surge_study">开始研究运行</button>
+                  </div>
+                </div>
+                <div class="ops-card">
+                  <div><h3>单项数据维护 / 导出</h3><p>按需单独执行证券清单、报价单、复权因子、历史 K 线回补或数据包导出</p></div>
+                  <div class="ops-form flex-wrap">
+                    <button class="btn btn-quiet" data-job="sync_universe">刷新证券清单</button>
+                    <button class="btn btn-quiet" data-job="sync_factors">同步复权因子</button>
+                    <button class="btn btn-quiet" data-job="sync_hkex_quotations">同步 HKEX 报价单</button>
+                    <button class="btn btn-quiet" data-job="export_bundle">重建复权并导出包</button>
+                  </div>
+                  <div class="ops-form grid" style="margin-top:8px">
+                    <label>回补源 <select id="opBfSource"><option value="tencent">tencent</option><option value="sina">sina</option><option value="auto">auto</option></select></label>
+                    <label>起始日 <input id="opBfStart" type="date" value="2020-01-01"></label>
+                    <label>限股数(空=全量) <input id="opBfLimit" type="number" min="1" max="5000" placeholder="可选"></label>
+                    <button class="btn btn-quiet" data-job="backfill_bars">回补历史 K 线</button>
+                  </div>
+                </div>
+              </div>
+            </article>
+          </div>
+
+          <article class="panel">
+            <div class="panel-head">
+              <div><h2>实时任务日志与进度</h2><p id="jobMetaText">当前无运行中任务</p></div>
+              <div class="paper-actions">
+                <span class="badge" id="jobStatusBadge">IDLE</span>
+                <button class="btn btn-quiet danger-text" id="cancelJobBtn" disabled>取消当前任务</button>
+              </div>
+            </div>
+            <pre class="job-console" id="jobConsole">等待启动任务…</pre>
+          </article>
+
+          <div class="grid-2">
+            <article class="panel table-panel"><div class="panel-head"><div><h2>历史任务记录</h2></div></div><div class="table-scroll" id="jobHistoryTable"></div></article>
+            <article class="panel table-panel"><div class="panel-head"><div><h2>本地 DuckDB 表与数据包</h2></div></div><div class="table-scroll" id="dbStatusTable"></div></article>
+          </div>
+        </section>
+
+        <footer class="app-footer">
+          <span>HK QUANT · INTEGRATED LOCAL RESEARCH WORKBENCH</span>
+          <span>Schema 2.1.0 · Frontend never recalculates strategy returns / labels / scores</span>
+        </footer>
+      </main>
+    </div>
+  </div>
+
+  <dialog id="summaryDialog" class="modal">
+    <div class="modal-head"><div><div class="eyebrow">RESEARCH REPORT</div><h2>研究摘要</h2></div><button class="icon-btn" data-close="summaryDialog">×</button></div>
+    <pre id="summaryText">未找到 surge_study_latest.md</pre>
+  </dialog>
+  <dialog id="candidateDialog" class="modal candidate-modal">
+    <div class="modal-head"><div><div class="eyebrow">WATCHLIST DETAIL</div><h2 id="candidateTitle">候选明细</h2></div><button class="icon-btn" data-close="candidateDialog">×</button></div>
+    <div id="candidateDetail"></div>
+  </dialog>
+  <div class="chart-tooltip hidden" id="chartTooltip"></div>
+  <div class="toast" id="toast" role="status"></div>
+  <script src="app.js"></script>
+</body>
+</html>
