@@ -131,3 +131,78 @@ def test_invalid_ohlc_mask_flags_non_positive_prices_and_nominal_close_outside_h
     assert not is_hkd_currency("UNKNOWN")
     assert not is_hkd_currency("RMB")
     assert not is_hkd_currency("USD")
+
+
+def test_classify_instrument_excludes_non_ordinary_counters_from_ordinary_candidate():
+    assert (
+        classify_instrument(
+            "MICROSOFT-T", "04338", "Equity", board="Trading Only Securities", currency="HKD"
+        )
+        == "trading_only"
+    )
+    assert (
+        classify_instrument("CIL GROUP-4K", "02977", "Equity", board="Main Board", currency="HKD")
+        == "temporary_counter"
+    )
+    assert (
+        classify_instrument("MACAU LEGEND", "02994", "Equity", board="Main Board", currency="HKD")
+        == "temporary_counter"
+    )
+    assert (
+        classify_instrument("HUA XIA-OLD", "08586", "Equity", board="GEM", currency="HKD")
+        == "temporary_counter"
+    )
+    assert (
+        classify_instrument("JIADING INT RTS", "08589", "Equity", board="GEM", currency="HKD")
+        == "temporary_counter"
+    )
+    assert (
+        classify_instrument("CH CASTSON-OLD", "02970", "Equity", board="Investment Companies", currency="HKD")
+        == "temporary_counter"
+    )
+    assert (
+        classify_instrument("CAI CORP", "00080", "Equity", board="Investment Companies", currency="HKD")
+        == "investment_company"
+    )
+    assert (
+        classify_instrument("TENCENT-R", "80700", "Equity", board="Main Board", currency="RMB")
+        == "dual_counter_rmb"
+    )
+    assert (
+        classify_instrument("BABA-WR", "89988", "Equity", board="Main Board", currency="RMB")
+        == "dual_counter_rmb"
+    )
+    # Must preserve REIT, GEM ordinary, and Main Board ordinary stocks.
+    assert (
+        classify_instrument(
+            "HUI XIAN REIT", "87001", "Real Estate Investment Trusts", board="Real Estate Investment Trusts", currency="RMB"
+        )
+        == "reit"
+    )
+    assert (
+        classify_instrument("ECHO INT HOLD", "08218", "Equity", board="GEM", currency="HKD")
+        == "ordinary_candidate"
+    )
+    assert (
+        classify_instrument("TENCENT", "00700", "Equity", board="Main Board", currency="HKD")
+        == "ordinary_candidate"
+    )
+    # normalize_universe passes board and currency through to classify_instrument.
+    frame = pd.DataFrame(
+        {
+            "Stock Code": ["04338", "02977", "00080", "80700", "00700"],
+            "Name of Securities": ["MICROSOFT-T", "CIL GROUP-4K", "CAI CORP", "TENCENT-R", "TENCENT"],
+            "Category": ["Equity"] * 5,
+            "Board": ["Trading Only Securities", "Main Board", "Investment Companies", "Main Board", "Main Board"],
+            "Currency": ["HKD", "HKD", "HKD", "RMB", "HKD"],
+        }
+    )
+    res = normalize_universe(frame)
+    assert res["instrument_type"].tolist() == [
+        "trading_only",
+        "temporary_counter",
+        "investment_company",
+        "dual_counter_rmb",
+        "ordinary_candidate",
+    ]
+

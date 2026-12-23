@@ -43,7 +43,8 @@ _QUOTE_LINE2_RE = re.compile(
     rf"^\s{{15,}}({_VAL})\s+({_VAL})\s+({_VAL})\s+({_VAL})\s*$"
 )
 _SALES_START_RE = re.compile(r"^\s*(\d{1,5})\s+(.*)$")
-_TRADE_TOKEN_RE = re.compile(r"([A-Z]?)([0-9][0-9,]*)-([0-9]+(?:\.[0-9]+)?)")
+_TRADE_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])([A-Z]?)([0-9][0-9,]*)-([0-9]+(?:\.[0-9]+)?)")
+_SALES_DELIM_RE = re.compile(r"[<\[]")
 _FILENAME_DATE_RE = re.compile(
     r"(?:d|e_G)(\d{2})(\d{2})(\d{2})(?:e)?(?:__\d{8}T\d{6}(?:\d{6})?Z)?(?:__[0-9a-f]+)?\.htm$",
     re.IGNORECASE,
@@ -123,7 +124,13 @@ def _extract_section(raw_html: str, anchor_name: str) -> str:
 
 
 def _parse_sales_records(sales_text: str) -> dict[str, tuple[float | None, int]]:
-    """Return ``{stock_code: (open_price, odd_lot_volume)}`` from SALES RECORDS."""
+    """Return ``{stock_code: (open_price, odd_lot_volume)}`` from SALES RECORDS.
+
+    Strips the code and security name columns before the first ``<`` or ``[``
+    session delimiter (preventing names like ``7-10Y UST`` from matching as
+    trades), and derives ``open_price`` strictly from unprefixed automatch
+    non-direct board-lot prints (excluding ``C/D/M/P/U/X/Y``).
+    """
     if not sales_text:
         return {}
     lines_by_code: dict[str, list[str]] = {}
@@ -150,7 +157,12 @@ def _parse_sales_records(sales_text: str) -> dict[str, tuple[float | None, int]]
             except ValueError:
                 current_code = None
                 continue
-            lines_by_code.setdefault(current_code, []).append(match.group(2))
+            rest = match.group(2)
+            delim = _SALES_DELIM_RE.search(rest)
+            if delim is not None:
+                lines_by_code.setdefault(current_code, []).append(rest[delim.start() :])
+            else:
+                lines_by_code.setdefault(current_code, [])
         elif current_code is not None and line.startswith(" " * 10):
             lines_by_code[current_code].append(stripped)
 
@@ -165,7 +177,8 @@ def _parse_sales_records(sales_text: str) -> dict[str, tuple[float | None, int]]
             if prefix == "D":
                 odd_lot_vol += qty
                 continue
-            if open_price is None and prefix not in ("M", "X") and price is not None and price > 0:
+            # Only unprefixed automatch non-direct prints govern HKEX official H/L and open.
+            if open_price is None and prefix == "" and price is not None and price > 0:
                 open_price = price
         results[code] = (open_price, odd_lot_vol)
     return results

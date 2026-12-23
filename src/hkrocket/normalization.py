@@ -117,23 +117,33 @@ def normalize_universe(frame: pd.DataFrame) -> pd.DataFrame:
                 output[target] = pd.to_numeric(values, errors="coerce").astype("Int64")
 
     output = output.drop_duplicates(subset=["stock_code"], keep="last").reset_index(drop=True)
+    output["board"] = output["board"].fillna("unknown")
     output["instrument_type"] = [
-        classify_instrument(name, code, category)
-        for name, code, category in zip(
-            output["name"], output["stock_code"], output["security_category"]
+        classify_instrument(name, code, category, board=board, currency=currency)
+        for name, code, category, board, currency in zip(
+            output["name"],
+            output["stock_code"],
+            output["security_category"],
+            output["board"],
+            output["currency"],
         )
     ]
-    output["board"] = output["board"].fillna("unknown")
     return output
 
 
 def classify_instrument(
-    name: str, stock_code: str | None = None, security_category: str | None = None
+    name: str,
+    stock_code: str | None = None,
+    security_category: str | None = None,
+    *,
+    board: str | None = None,
+    currency: str | None = None,
 ) -> str:
-    """Bilingual name classifier plus a conservative structured-product code review hint.
+    """Bilingual name classifier plus HKEX board, code, and dual-counter rules.
 
-    HKEX numeric code ranges overlap regular equity listings, so the code heuristic
-    marks a security for review but never silently drops it from historical ingestion.
+    Separates non-ordinary equity counters (``trading_only``, ``temporary_counter``,
+    ``investment_company``, ``dual_counter_rmb``) out of ``ordinary_candidate``
+    while keeping every security in ``security_master`` for full auditability.
     """
     category_raw = (
         ""
@@ -141,6 +151,14 @@ def classify_instrument(
         else str(security_category)
     )
     category = category_raw.upper().replace(" ", "")
+    board_raw = "" if board is None or pd.isna(board) else str(board)
+    board_norm = board_raw.upper().replace(" ", "")
+    currency_raw = "" if currency is None or pd.isna(currency) else str(currency)
+    currency_norm = currency_raw.upper().strip()
+    name_upper = str(name).upper().strip()
+    digits = re.sub(r"\D", "", str(stock_code or ""))
+    code_num = int(digits) if digits else None
+
     if category:
         if any(token in category for token in ("WARRANT", "CBBC", "BULL/BEAR")):
             return "warrant_or_cbbc"
@@ -150,10 +168,22 @@ def classify_instrument(
             return "reit"
         if any(token in category for token in ("BOND", "DEBT", "PREFERENCE", "DEBENTURE")):
             return "other"
-        if any(token in category for token in ("EQUITY", "ORDINARYSHARE", "COMMONSHARE")):
-            return "ordinary_candidate"
 
-    value = str(name).upper().replace(" ", "")
+    if board_norm == "TRADINGONLYSECURITIES":
+        return "trading_only"
+    if (code_num is not None and 2900 <= code_num <= 2999) or name_upper.endswith((" RTS", "-OLD")):
+        return "temporary_counter"
+    if board_norm == "INVESTMENTCOMPANIES":
+        return "investment_company"
+
+    if category and any(token in category for token in ("EQUITY", "ORDINARYSHARE", "COMMONSHARE")):
+        if code_num is not None and 80000 <= code_num <= 89999:
+            return "dual_counter_rmb"
+        if currency_norm in {"RMB", "CNY"} and name_upper.endswith(("-R", "-WR", "-SWR")):
+            return "dual_counter_rmb"
+        return "ordinary_candidate"
+
+    value = name_upper.replace(" ", "")
     derivative_tokens = (
         "牛熊", "牛熊證", "牛熊证", "認股證", "认股证", "權證", "权证",
         "WARRANT", "CBBC", "窩輪", "窝轮", "界內證", "界内证",
@@ -172,8 +202,9 @@ def classify_instrument(
         "債券", "债券", "BOND", "優先股", "优先股", "永續證券", "永续证券", "票據", "票据",
     )):
         return "other"
-    digits = re.sub(r"\D", "", str(stock_code or ""))
-    if digits and 10000 <= int(digits) <= 89999:
+    if code_num is not None and 80000 <= code_num <= 89999 and currency_norm in {"RMB", "CNY"}:
+        return "dual_counter_rmb"
+    if code_num is not None and 10000 <= code_num <= 89999:
         return "review_required"
     return "ordinary_candidate"
 
