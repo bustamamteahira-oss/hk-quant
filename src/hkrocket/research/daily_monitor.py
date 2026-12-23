@@ -1,0 +1,894 @@
+from __future__ import annotations
+
+import logging
+from datetime import date, timedelta
+from pathlib import Path
+
+import duckdb
+import numpy as np
+import pandas as pd
+
+from .surge_study import (
+    STATUS_BAD_ENTRY,
+    STATUS_BAD_FUTURE,
+    STATUS_GAP_ENTRY,
+    STATUS_GAP_WINDOW,
+    STATUS_INCOMPLETE,
+    STUDY_SCHEMA_VERSION,
+    build_unified_surge_features,
+    compute_causal_market_regime,
+    compute_ignition_ranker,
+    compute_surge_scores,
+    compute_surge_scores_v2,
+    validate_bundle_dir,
+)
+
+LOG = logging.getLogger(__name__)
+
+DEFAULT_TRACKED_RULES: tuple[str, ...] = (
+    "G_HYBRID_FRESH_IGNITION",
+    "I_IGNITION_RANK_TOP5",
+    "F_PVB_40D_CLEAN",
+)
+
+ALL_RULE_COLS: tuple[str, ...] = (
+    "A_VAS_VR20_AMT",
+    "B_VAS_VR20_AR20_AMT",
+    "C_PVB_20D",
+    "D_A2I_RNG30_P2",
+    "E_SURGE_SCORE_TOP20",
+    "F_PVB_40D_CLEAN",
+    "F_CALM_POOL",
+    "G_HYBRID_FRESH_IGNITION",
+    "H_SURGE_SCORE_V2_TOP20",
+    "I_IGNITION_RANK_TOP5",
+    "J_IGNITION_RANK_TOP10",
+)
+
+LEDGER_COLUMNS: tuple[str, ...] = (
+    "signal_date",
+    "stock_code",
+    "board",
+    "record_mode",
+    "rules_triggered",
+    "in_cooldown_10s",
+    "ignition_rank",
+    "ignition_rank_score",
+    "raw_close_sig",
+    "tr_close_sig",
+    "board_lot_notional",
+    "amount_sig",
+    "vr20_mean",
+    "vr40_mean",
+    "ret_5d_sig",
+    "rv_20_prev",
+    "range_20_prev",
+    "persist_amt_5d",
+    "close_pos",
+    "ca_prev_5s",
+    "is_post_resume",
+    "mkt_breadth_above_ma20",
+    "regime_on_dual",
+    "profit_take",
+    "stop_loss",
+    "horizon",
+    "entry_date",
+    "entry_raw_open",
+    "entry_tr_open",
+    "entry_gap_pct",
+    "entry_status",
+    "elapsed_sessions",
+    "ret_3d_fwd",
+    "ret_5d_fwd",
+    "ret_10d_fwd",
+    "ret_20d_fwd",
+    "latest_date",
+    "latest_ret",
+    "mfe_so_far",
+    "mae_so_far",
+    "upper_hit_any_so_far",
+    "tb_status",
+    "tb_exit_date",
+    "tb_exit_ret",
+    "tb_holding_sessions",
+)
+
+
+def _sql_quote(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _atomic_write_csv(df: pd.DataFrame, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".csv.tmp")
+    if tmp.exists():
+        tmp.unlink()
+    df.to_csv(tmp, index=False)
+    tmp.replace(path)
+
+
+def _bundle_max_date(bdir: Path) -> date:
+    tr_p = _sql_quote(str(bdir / "daily_bars_tr_verified.parquet"))
+    con = duckdb.connect()
+    try:
+        res = con.execute(f"SELECT MAX(trade_date) FROM read_parquet({tr_p})").fetchone()
+    finally:
+        con.close()
+    if not res or res[0] is None:
+        raise ValueError(f"No rows found in {bdir / 'daily_bars_tr_verified.parquet'}")
+    return pd.Timestamp(res[0]).date()
+
+
+def _parse_bool(val: object) -> bool:
+    if isinstance(val, bool):
+        return val
+    if val is None or (isinstance(val, float) and np.isnan(val)):
+        return False
+    return str(val).strip().lower() in ("true", "1", "yes")
+
+
+def _compute_tail_panel(
+    bdir: Path,
+    *,
+    target_date: date,
+    min_trade_date: date,
+    ca_proximity_sessions: int = 5,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Compute tail-window causal features, rule flags, ignition ranker, and regime."""
+    panel = build_unified_surge_features(
+        bdir,
+        ca_proximity_sessions=ca_proximity_sessions,
+        min_trade_date=min_trade_date,
+    )
+    if panel.empty:
+        return panel, pd.DataFrame()
+    panel = panel[panel["trade_date"] <= target_date].reset_index(drop=True)
+    if panel.empty:
+        return panel, pd.DataFrame()
+
+    amt = panel["amount"].to_numpy(dtype="float64")
+    act20 = pd.to_numeric(panel["active_days_20"], errors="coerce").to_numpy(dtype="float64")
+    raw_c = panel["raw_close"].to_numpy(dtype="float64")
+    cpos = panel["close_pos"].to_numpy(dtype="float64")
+    rng20 = panel["range_20_prev"].to_numpy(dtype="float64")
+    rv20 = panel["rv_20_prev"].to_numpy(dtype="float64")
+    ret5 = panel["ret_5d"].to_numpy(dtype="float64")
+    pers5 = pd.to_numeric(panel["persist_amt_5d"], errors="coerce").to_numpy(dtype="float64")
+    brk20 = panel["breakout_20"].to_numpy(dtype=bool)
+    brk40 = panel["breakout_40"].to_numpy(dtype=bool)
+    high10 = panel["high_max_10_prev"].to_numpy(dtype="float64")
+    tr_c = panel["tr_close"].to_numpy(dtype="float64")
+    vr20_m = panel["vr20_mean"].to_numpy(dtype="float64")
+    ar20 = panel["ar20_med"].to_numpy(dtype="float64")
+
+    scores_df = compute_surge_scores(panel)
+    scores_v2_df = compute_surge_scores_v2(panel)
+    s1_complete = scores_df["score_is_complete"].to_numpy(dtype=bool)
+    s2_complete = scores_v2_df["score_v2_is_complete"].to_numpy(dtype=bool)
+
+    liq_10 = np.isfinite(act20) & (act20 >= 10)
+    raw_ge_010 = np.isfinite(raw_c) & (raw_c >= 0.10)
+    near_brk10 = np.isfinite(high10) & (high10 > 0) & (tr_c >= 0.95 * high10)
+    liq_z = liq_10 & (amt >= 1_000_000.0)
+
+    a = liq_z & (vr20_m >= 2.0)
+    b = a & (ar20 >= 2.0)
+    c20 = b & brk20 & (cpos >= 0.70)
+    d_a2i = b & (rng20 <= 0.30) & (cpos >= 0.70) & near_brk10 & (pers5 >= 2)
+
+    s1_pool = liq_z & s1_complete
+    s1_rank = (
+        scores_df["surge_score"].where(s1_pool, np.nan)
+        .groupby(panel["trade_date"]).rank(ascending=False, method="first").to_numpy(dtype="float64")
+    )
+    e_top20 = s1_pool & (s1_rank <= 20)
+
+    f_pvb40 = liq_z & raw_ge_010 & (vr20_m >= 2.0) & brk40 & (cpos >= 0.70)
+    f_calm = f_pvb40 & np.isfinite(rv20) & (rv20 < 0.06)
+    g_hybrid = f_pvb40 & (pers5 >= 3) & (rng20 <= 0.40) & np.isfinite(ret5) & (ret5 <= 0.35)
+
+    s2_pool = liq_z & raw_ge_010 & s2_complete
+    s2_rank = (
+        scores_v2_df["surge_score_v2"].where(s2_pool, np.nan)
+        .groupby(panel["trade_date"]).rank(ascending=False, method="first").to_numpy(dtype="float64")
+    )
+    h_s2_top20 = s2_pool & (s2_rank <= 20)
+
+    ig_df = compute_ignition_ranker(panel, f_calm)
+    ig_complete = ig_df["ignition_score_is_complete"].to_numpy(dtype=bool)
+    ig_rank = ig_df["ignition_rank"].to_numpy(dtype="float64")
+    i_top5 = f_calm & ig_complete & (ig_rank <= 5)
+    j_top10 = f_calm & ig_complete & (ig_rank <= 10)
+
+    regime_daily = compute_causal_market_regime(panel)
+    panel = panel.copy()
+    panel["surge_score"] = scores_df["surge_score"].to_numpy()
+    panel["surge_rank"] = scores_df["surge_rank"].to_numpy()
+    panel["score_valid_components"] = scores_df["score_valid_components"].to_numpy()
+    panel["score_is_complete"] = s1_complete
+    panel["surge_score_v2"] = scores_v2_df["surge_score_v2"].to_numpy()
+    panel["score_v2_is_complete"] = s2_complete
+    panel["ignition_rank_score"] = ig_df["ignition_rank_score"].to_numpy()
+    panel["ignition_rank"] = ig_rank
+    panel["ignition_score_is_complete"] = ig_complete
+
+    panel["A_VAS_VR20_AMT"] = a
+    panel["B_VAS_VR20_AR20_AMT"] = b
+    panel["C_PVB_20D"] = c20
+    panel["D_A2I_RNG30_P2"] = d_a2i
+    panel["E_SURGE_SCORE_TOP20"] = e_top20
+    panel["F_PVB_40D_CLEAN"] = f_pvb40
+    panel["F_CALM_POOL"] = f_calm
+    panel["G_HYBRID_FRESH_IGNITION"] = g_hybrid
+    panel["H_SURGE_SCORE_V2_TOP20"] = h_s2_top20
+    panel["I_IGNITION_RANK_TOP5"] = i_top5
+    panel["J_IGNITION_RANK_TOP10"] = j_top10
+
+    if not regime_daily.empty:
+        rmap = regime_daily.set_index("trade_date")
+        for rcol in ("mkt_breadth_pos20", "mkt_breadth_above_ma20", "regime_ew_ma60", "regime_on_dual"):
+            panel[rcol] = panel["trade_date"].map(rmap[rcol])
+    else:
+        panel["mkt_breadth_pos20"] = np.nan
+        panel["mkt_breadth_above_ma20"] = np.nan
+        panel["regime_ew_ma60"] = False
+        panel["regime_on_dual"] = False
+
+    return panel, regime_daily
+
+
+def _load_forward_bars(
+    bdir: Path,
+    stock_codes: list[str],
+    min_signal_date: date,
+    max_trade_date: date,
+) -> tuple[dict[str, pd.DataFrame], dict[date, int], dict[int, date], date]:
+    """Load only tracked stocks' OHLCV bars needed for paper-track forward backfill."""
+    cal_df = pd.read_parquet(bdir / "trading_calendar.parquet")
+    cal_df = cal_df[cal_df["exchange"] == "XHKG"].sort_values("session_index")
+    cal_df["trade_date"] = pd.to_datetime(cal_df["trade_date"]).dt.date
+    date_to_sidx = dict(zip(cal_df["trade_date"], cal_df["session_index"].astype(int)))
+    sidx_to_date = dict(zip(cal_df["session_index"].astype(int), cal_df["trade_date"]))
+    if not stock_codes:
+        return {}, date_to_sidx, sidx_to_date, max_trade_date
+
+    raw_p = _sql_quote(str(bdir / "daily_bars_raw.parquet"))
+    tr_p = _sql_quote(str(bdir / "daily_bars_tr_verified.parquet"))
+    codes_sql = ", ".join(_sql_quote(c) for c in sorted(set(stock_codes)))
+    min_lit = _sql_quote(min_signal_date.isoformat())
+    max_lit = _sql_quote(max_trade_date.isoformat())
+
+    con = duckdb.connect()
+    try:
+        bars = con.execute(
+            f"""
+            SELECT
+                r.stock_code,
+                r.trade_date,
+                CAST(r.open AS DOUBLE) AS raw_open,
+                CAST(r.volume AS DOUBLE) AS raw_volume,
+                CAST(a.open AS DOUBLE) AS tr_open,
+                CAST(a.high AS DOUBLE) AS tr_high,
+                CAST(a.low AS DOUBLE) AS tr_low,
+                CAST(a.close AS DOUBLE) AS tr_close
+            FROM read_parquet({raw_p}) r
+            JOIN read_parquet({tr_p}) a
+              ON r.stock_code = a.stock_code AND r.trade_date = a.trade_date
+            WHERE r.stock_code IN ({codes_sql})
+              AND r.trade_date >= DATE {min_lit}
+              AND r.trade_date <= DATE {max_lit}
+              AND UPPER(COALESCE(r.currency, '')) = 'HKD'
+              AND UPPER(COALESCE(a.currency, '')) = 'HKD'
+            ORDER BY r.stock_code, r.trade_date
+            """
+        ).df()
+    finally:
+        con.close()
+
+    if bars.empty:
+        return {}, date_to_sidx, sidx_to_date, max_trade_date
+    bars["trade_date"] = pd.to_datetime(bars["trade_date"]).dt.date
+    bars["session_index"] = bars["trade_date"].map(date_to_sidx)
+    bars = bars.dropna(subset=["session_index"]).copy()
+    bars["session_index"] = bars["session_index"].astype("int64")
+    by_code = {code: grp.sort_values("session_index").reset_index(drop=True) for code, grp in bars.groupby("stock_code", sort=False)}
+    eff_max_date = max(bars["trade_date"]) if not bars.empty else max_trade_date
+    return by_code, date_to_sidx, sidx_to_date, eff_max_date
+
+
+def _bar_is_valid(row_o: float, row_h: float, row_l: float, row_c: float) -> bool:
+    return (
+        np.isfinite(row_o) and np.isfinite(row_h) and np.isfinite(row_l) and np.isfinite(row_c)
+        and row_o > 0 and row_h > 0 and row_l > 0 and row_c > 0 and row_h >= row_l
+    )
+
+
+def _evaluate_ledger_row_forward(
+    row: dict,
+    stock_bars: pd.DataFrame | None,
+    date_to_sidx: dict[date, int],
+    max_data_date: date,
+    *,
+    max_entry_session_gap: int = 5,
+) -> dict:
+    """Backfill forward realized gross outcomes matching ``triple_barrier.py`` semantics."""
+    sig_date = pd.Timestamp(row["signal_date"]).date()
+    sig_sidx = date_to_sidx.get(sig_date)
+    pt = float(row["profit_take"])
+    sl = float(row["stop_loss"])
+    horizon = int(row["horizon"])
+    tr_close_sig = float(row["tr_close_sig"]) if pd.notna(row["tr_close_sig"]) else np.nan
+    max_data_sidx = date_to_sidx.get(max_data_date, -1)
+
+    res = {
+        "entry_date": None,
+        "entry_raw_open": np.nan,
+        "entry_tr_open": np.nan,
+        "entry_gap_pct": np.nan,
+        "entry_status": "pending_next_session",
+        "elapsed_sessions": 0,
+        "ret_3d_fwd": np.nan,
+        "ret_5d_fwd": np.nan,
+        "ret_10d_fwd": np.nan,
+        "ret_20d_fwd": np.nan,
+        "latest_date": None,
+        "latest_ret": np.nan,
+        "mfe_so_far": np.nan,
+        "mae_so_far": np.nan,
+        "upper_hit_any_so_far": False,
+        "tb_status": "pending_entry",
+        "tb_exit_date": None,
+        "tb_exit_ret": np.nan,
+        "tb_holding_sessions": np.nan,
+    }
+    if sig_sidx is None or stock_bars is None or stock_bars.empty:
+        return res
+
+    sidxs = stock_bars["session_index"].to_numpy(dtype="int64")
+    after_pos = int(np.searchsorted(sidxs, sig_sidx, side="right"))
+    if after_pos >= len(sidxs):
+        return res
+
+    entry_sidx = int(sidxs[after_pos])
+    if (entry_sidx - sig_sidx) > max_entry_session_gap:
+        res["entry_status"] = STATUS_GAP_ENTRY
+        res["tb_status"] = STATUS_GAP_ENTRY
+        return res
+
+    e_bar = stock_bars.iloc[after_pos]
+    e_raw_o = float(e_bar["raw_open"]) if pd.notna(e_bar["raw_open"]) else np.nan
+    e_raw_v = float(e_bar["raw_volume"]) if pd.notna(e_bar["raw_volume"]) else np.nan
+    e_tr_o = float(e_bar["tr_open"]) if pd.notna(e_bar["tr_open"]) else np.nan
+    res["entry_date"] = e_bar["trade_date"]
+    res["entry_raw_open"] = e_raw_o
+    res["entry_tr_open"] = e_tr_o
+
+    if not (np.isfinite(e_tr_o) and e_tr_o > 0 and np.isfinite(e_raw_v) and e_raw_v > 0):
+        res["entry_status"] = STATUS_BAD_ENTRY
+        res["tb_status"] = STATUS_BAD_ENTRY
+        return res
+
+    res["entry_status"] = "entered"
+    if np.isfinite(tr_close_sig) and tr_close_sig > 0:
+        res["entry_gap_pct"] = e_tr_o / tr_close_sig - 1.0
+
+    target_end_sidx = entry_sidx + horizon - 1
+    end_pos = int(np.searchsorted(sidxs, target_end_sidx, side="right"))
+    win = stock_bars.iloc[after_pos:end_pos]
+    if win.empty:
+        return res
+
+    w_sidx = win["session_index"].to_numpy(dtype="int64")
+    w_dates = win["trade_date"].tolist()
+    w_o = win["tr_open"].to_numpy(dtype="float64")
+    w_h = win["tr_high"].to_numpy(dtype="float64")
+    w_l = win["tr_low"].to_numpy(dtype="float64")
+    w_c = win["tr_close"].to_numpy(dtype="float64")
+
+    upper = e_tr_o * (1.0 + pt)
+    lower = e_tr_o * (1.0 + sl)
+
+    res["elapsed_sessions"] = int(min(max_data_sidx, target_end_sidx) - entry_sidx + 1) if max_data_sidx >= entry_sidx else 0
+    res["latest_date"] = w_dates[-1]
+    if np.isfinite(w_c[-1]) and w_c[-1] > 0:
+        res["latest_ret"] = float(w_c[-1] / e_tr_o - 1.0)
+
+    # Exact session-offset checkpoint returns (3/5/10/20 XHKG sessions from entry_sidx).
+    sidx_pos_map = {int(s): i for i, s in enumerate(w_sidx)}
+    for k_days, col in ((3, "ret_3d_fwd"), (5, "ret_5d_fwd"), (10, "ret_10d_fwd"), (20, "ret_20d_fwd")):
+        if k_days <= horizon:
+            p = sidx_pos_map.get(entry_sidx + k_days - 1)
+            if p is not None and np.isfinite(w_c[p]) and w_c[p] > 0:
+                res[col] = float(w_c[p] / e_tr_o - 1.0)
+
+    max_h = -np.inf
+    min_l = np.inf
+    u_any = False
+    bad_bar_seen = False
+    resolved = False
+    for i in range(len(w_sidx)):
+        ok = _bar_is_valid(w_o[i], w_h[i], w_l[i], w_c[i])
+        if not ok:
+            bad_bar_seen = True
+            continue
+        k = int(w_sidx[i] - entry_sidx + 1)
+        if w_h[i] > max_h:
+            max_h = float(w_h[i])
+        if w_l[i] < min_l:
+            min_l = float(w_l[i])
+        hit_up = w_h[i] >= upper
+        hit_dn = w_l[i] <= lower
+        if hit_up:
+            u_any = True
+
+        if not resolved:
+            if k > 1 and w_o[i] >= upper:
+                res["tb_status"] = "complete_upper_hit"
+                res["tb_exit_date"] = w_dates[i]
+                res["tb_exit_ret"] = float(w_o[i] / e_tr_o - 1.0)
+                res["tb_holding_sessions"] = k
+                resolved = True
+            elif k > 1 and w_o[i] <= lower:
+                res["tb_status"] = "complete_lower_hit"
+                res["tb_exit_date"] = w_dates[i]
+                res["tb_exit_ret"] = float(w_o[i] / e_tr_o - 1.0)
+                res["tb_holding_sessions"] = k
+                resolved = True
+            elif hit_up and hit_dn:
+                res["tb_status"] = "complete_ambiguous_same_day"
+                res["tb_exit_date"] = w_dates[i]
+                res["tb_exit_ret"] = sl
+                res["tb_holding_sessions"] = k
+                resolved = True
+            elif hit_up:
+                res["tb_status"] = "complete_upper_hit"
+                res["tb_exit_date"] = w_dates[i]
+                res["tb_exit_ret"] = pt
+                res["tb_holding_sessions"] = k
+                resolved = True
+            elif hit_dn:
+                res["tb_status"] = "complete_lower_hit"
+                res["tb_exit_date"] = w_dates[i]
+                res["tb_exit_ret"] = sl
+                res["tb_holding_sessions"] = k
+                resolved = True
+
+    res["upper_hit_any_so_far"] = u_any
+    if np.isfinite(max_h):
+        res["mfe_so_far"] = float(max_h / e_tr_o - 1.0)
+    if np.isfinite(min_l):
+        res["mae_so_far"] = float(min_l / e_tr_o - 1.0)
+
+    if resolved:
+        return res
+
+    if max_data_sidx < target_end_sidx:
+        res["tb_status"] = "open"
+        return res
+
+    # Window has matured up to target_end_sidx without hitting barriers.
+    internal_gap = (
+        (len(w_sidx) > 1 and bool((np.diff(w_sidx) > max_entry_session_gap).any()))
+        or ((int(w_sidx[0]) - entry_sidx) > max_entry_session_gap)
+        or ((target_end_sidx - int(w_sidx[-1])) > max_entry_session_gap)
+    )
+    if internal_gap:
+        res["tb_status"] = STATUS_GAP_WINDOW
+    elif bad_bar_seen:
+        res["tb_status"] = STATUS_BAD_FUTURE
+    elif len(w_sidx) < horizon:
+        res["tb_status"] = STATUS_INCOMPLETE
+    else:
+        res["tb_status"] = "complete_timeout"
+        res["tb_exit_date"] = w_dates[-1]
+        res["tb_exit_ret"] = float(w_c[-1] / e_tr_o - 1.0)
+        res["tb_holding_sessions"] = horizon
+    return res
+
+
+def _summarize_paper_ledger(ledger: pd.DataFrame, rules: tuple[str, ...]) -> pd.DataFrame:
+    if ledger.empty:
+        return pd.DataFrame()
+    slices: list[tuple[str, pd.DataFrame]] = [("ALL_TRACKED_FRESH", ledger[~ledger["in_cooldown_10s"].map(_parse_bool)])]
+    slices.append(("ALL_TRACKED_INCL_COOLDOWN", ledger))
+    for rn in rules:
+        sub = ledger[ledger["rules_triggered"].fillna("").astype(str).apply(lambda s: rn in s.split("|"))]
+        slices.append((f"{rn}_FRESH", sub[~sub["in_cooldown_10s"].map(_parse_bool)]))
+        slices.append((f"{rn}_INCL_COOLDOWN", sub))
+
+    rows: list[dict] = []
+    for label, df in slices:
+        if df.empty:
+            continue
+        tb = df["tb_status"].fillna("").astype(str)
+        closed = tb.isin(["complete_upper_hit", "complete_lower_hit", "complete_ambiguous_same_day", "complete_timeout"])
+        u = int((tb == "complete_upper_hit").sum())
+        dn = int((tb == "complete_lower_hit").sum())
+        amb = int((tb == "complete_ambiguous_same_day").sum())
+        tout = int((tb == "complete_timeout").sum())
+        c_n = int(closed.sum())
+        gap_s = pd.to_numeric(df["entry_gap_pct"], errors="coerce")
+        exit_r = pd.to_numeric(df.loc[closed, "tb_exit_ret"], errors="coerce")
+        open_r = pd.to_numeric(df.loc[tb == "open", "latest_ret"], errors="coerce")
+        rows.append({
+            "slice": label,
+            "total_rows": int(len(df)),
+            "pending_entry": int((tb == "pending_entry").sum()),
+            "open_count": int((tb == "open").sum()),
+            "closed_complete_count": c_n,
+            "incomplete_or_gap": int(len(df) - c_n - (tb == "open").sum() - (tb == "pending_entry").sum()),
+            "upper_hit_count": u,
+            "lower_hit_count": dn,
+            "ambiguous_count": amb,
+            "timeout_count": tout,
+            "closed_u_over_ul": (u / (u + dn)) if (u + dn) > 0 else np.nan,
+            "closed_gross_ret_mean": float(exit_r.mean()) if exit_r.notna().any() else np.nan,
+            "closed_gross_ret_median": float(exit_r.median()) if exit_r.notna().any() else np.nan,
+            "open_unrealized_ret_mean": float(open_r.mean()) if open_r.notna().any() else np.nan,
+            "avg_entry_gap_pct": float(gap_s.mean()) if gap_s.notna().any() else np.nan,
+        })
+    return pd.DataFrame(rows)
+
+
+def update_paper_track(
+    bundle_dir: str | Path,
+    *,
+    ledger_path: str | Path = "reports/daily_monitor/paper_track_ledger.csv",
+    as_of: date | None = None,
+    backfill_sessions: int = 0,
+    lookback_calendar_days: int = 200,
+    rules: tuple[str, ...] = DEFAULT_TRACKED_RULES,
+    profit_take: float = 0.30,
+    stop_loss: float = -0.15,
+    horizon: int = 20,
+    cooldown_sessions: int = 10,
+    max_entry_session_gap: int = 5,
+    record_mode: str = "live_recorded",
+    _precomputed_panel: pd.DataFrame | None = None,
+) -> dict:
+    """Append daily candidates to an idempotent CSV ledger and backfill forward outcomes."""
+    bdir, _ = validate_bundle_dir(bundle_dir)
+    lpath = Path(ledger_path)
+    out_dir = lpath.parent
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    bundle_max = _bundle_max_date(bdir)
+    target_date = min(as_of, bundle_max) if as_of is not None else bundle_max
+
+    cal_df = pd.read_parquet(bdir / "trading_calendar.parquet")
+    cal_df = cal_df[cal_df["exchange"] == "XHKG"].sort_values("session_index")
+    cal_df["trade_date"] = pd.to_datetime(cal_df["trade_date"]).dt.date
+    date_to_sidx = dict(zip(cal_df["trade_date"], cal_df["session_index"].astype(int)))
+
+    valid_rules = tuple(r for r in rules if r in ALL_RULE_COLS)
+    if not valid_rules:
+        raise ValueError(f"No valid rule names in {rules}; expected subset of {ALL_RULE_COLS}")
+
+    if _precomputed_panel is not None and backfill_sessions <= 0:
+        panel = _precomputed_panel
+    else:
+        extra_cal = int(backfill_sessions * 1.8) + 180 if backfill_sessions > 0 else lookback_calendar_days
+        min_td = target_date - timedelta(days=max(lookback_calendar_days, extra_cal))
+        panel, _ = _compute_tail_panel(bdir, target_date=target_date, min_trade_date=min_td)
+
+    if lpath.exists() and lpath.stat().st_size > 0:
+        existing = pd.read_csv(lpath, dtype={"stock_code": str})
+        existing["signal_date"] = pd.to_datetime(existing["signal_date"]).dt.date
+        existing["stock_code"] = existing["stock_code"].astype(str).str.zfill(5)
+    else:
+        existing = pd.DataFrame(columns=list(LEDGER_COLUMNS))
+
+    # Build lookup of existing keys (preserve live_recorded rows over seeded_replay).
+    existing_keys = set(zip(existing["signal_date"].tolist(), existing["stock_code"].tolist())) if not existing.empty else set()
+    # Track last fresh signal sidx per stock_code for cooldown flagging.
+    last_fresh_sidx: dict[str, int] = {}
+    if not existing.empty:
+        for _, er in existing.sort_values(["stock_code", "signal_date"]).iterrows():
+            sd = er["signal_date"]
+            sc = er["stock_code"]
+            s_i = date_to_sidx.get(sd)
+            if s_i is not None and not _parse_bool(er.get("in_cooldown_10s", False)):
+                prev = last_fresh_sidx.get(sc, -10**9)
+                if s_i > prev:
+                    last_fresh_sidx[sc] = s_i
+
+    new_rows: list[dict] = []
+    if not panel.empty:
+        if backfill_sessions > 0:
+            uniq_dates = sorted(panel["trade_date"].unique().tolist())
+            target_dates = set(uniq_dates[-backfill_sessions:])
+            eff_mode = "seeded_replay"
+        else:
+            target_dates = {panel["trade_date"].max()}
+            eff_mode = record_mode
+
+        cand_mask = np.zeros(len(panel), dtype=bool)
+        for rn in valid_rules:
+            cand_mask |= panel[rn].to_numpy(dtype=bool)
+        sub = panel[panel["trade_date"].isin(target_dates) & cand_mask].sort_values(["stock_code", "trade_date"])
+
+        for _, pr in sub.iterrows():
+            sd = pr["trade_date"]
+            sc = str(pr["stock_code"]).zfill(5)
+            if (sd, sc) in existing_keys:
+                continue
+            s_i = int(pr["session_index"])
+            prev_f = last_fresh_sidx.get(sc, -10**9)
+            in_cd = (s_i - prev_f) < cooldown_sessions
+            if not in_cd:
+                last_fresh_sidx[sc] = s_i
+            triggered = "|".join(rn for rn in valid_rules if bool(pr[rn]))
+            new_rows.append({
+                "signal_date": sd,
+                "stock_code": sc,
+                "board": pr.get("board"),
+                "record_mode": eff_mode,
+                "rules_triggered": triggered,
+                "in_cooldown_10s": bool(in_cd),
+                "ignition_rank": pr.get("ignition_rank"),
+                "ignition_rank_score": pr.get("ignition_rank_score"),
+                "raw_close_sig": pr.get("raw_close"),
+                "tr_close_sig": pr.get("tr_close"),
+                "board_lot_notional": pr.get("board_lot_notional"),
+                "amount_sig": pr.get("amount"),
+                "vr20_mean": pr.get("vr20_mean"),
+                "vr40_mean": pr.get("vr40_mean"),
+                "ret_5d_sig": pr.get("ret_5d"),
+                "rv_20_prev": pr.get("rv_20_prev"),
+                "range_20_prev": pr.get("range_20_prev"),
+                "persist_amt_5d": pr.get("persist_amt_5d"),
+                "close_pos": pr.get("close_pos"),
+                "ca_prev_5s": bool(pr.get("ca_prev_5s", False)),
+                "is_post_resume": bool(pr.get("is_post_resume", False)),
+                "mkt_breadth_above_ma20": pr.get("mkt_breadth_above_ma20"),
+                "regime_on_dual": _parse_bool(pr.get("regime_on_dual", False)),
+                "profit_take": float(profit_take),
+                "stop_loss": float(stop_loss),
+                "horizon": int(horizon),
+            })
+
+    combined = pd.concat([existing, pd.DataFrame(new_rows)], ignore_index=True) if new_rows else existing.copy()
+    if combined.empty:
+        combined = pd.DataFrame(columns=list(LEDGER_COLUMNS))
+        _atomic_write_csv(combined, lpath)
+        return {
+            "ledger_path": str(lpath),
+            "as_of": str(target_date),
+            "added_rows": 0,
+            "total_rows": 0,
+            "open_rows": 0,
+            "closed_rows": 0,
+        }
+
+    # Backfill realized forward outcomes across all ledger rows up to target_date.
+    min_sig = min(combined["signal_date"])
+    codes_needed = combined["stock_code"].astype(str).unique().tolist()
+    bars_by_code, d_to_s, _, eff_max_date = _load_forward_bars(bdir, codes_needed, min_sig, target_date)
+
+    updated_records = []
+    for rec in combined.to_dict(orient="records"):
+        fwd = _evaluate_ledger_row_forward(
+            rec, bars_by_code.get(str(rec["stock_code"]).zfill(5)),
+            d_to_s, eff_max_date, max_entry_session_gap=max_entry_session_gap,
+        )
+        rec.update(fwd)
+        updated_records.append(rec)
+
+    out_df = pd.DataFrame(updated_records)
+    for c in LEDGER_COLUMNS:
+        if c not in out_df.columns:
+            out_df[c] = np.nan
+    out_df = out_df[list(LEDGER_COLUMNS)].sort_values(["signal_date", "stock_code"], ascending=[False, True]).reset_index(drop=True)
+    _atomic_write_csv(out_df, lpath)
+
+    sum_df = _summarize_paper_ledger(out_df, valid_rules)
+    sum_csv = out_dir / "paper_track_summary.csv"
+    _atomic_write_csv(sum_df, sum_csv)
+
+    def _fmt_pct(v: object, signed: bool = False) -> str:
+        if v is None or pd.isna(v):
+            return "—"
+        return f"{float(v)*100:+.2f}%" if signed else f"{float(v)*100:.2f}%"
+
+    md_lines = [
+        f"# 模拟盘前向跟踪台账汇总（截至 `{target_date}`）",
+        "",
+        f"- 台账文件：`{lpath.name}` | 总记录：**{len(out_df):,}** | 本次新增：**{len(new_rows):,}**",
+        "- 口径说明：T+1 开盘入场、纯毛收益（无交易成本/滑点），开盘跳空穿障按实际开盘价结算；`seeded_replay` 为历史回放预热，`live_recorded` 为真实每日追加。",
+        "",
+        "| 分组 | 总数 | 待入场 | 持仓中 | 已完结 | 暴涨 | 止损 | 超时 | u/(u+l) | 完结毛均 | 完结中位 | 在仓浮盈 | 平均开盘跳空 |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for _, sr in sum_df.iterrows():
+        md_lines.append(
+            f"| `{sr['slice']}` | {int(sr['total_rows'])} | {int(sr['pending_entry'])} | {int(sr['open_count'])} "
+            f"| {int(sr['closed_complete_count'])} | {int(sr['upper_hit_count'])} | {int(sr['lower_hit_count'])} "
+            f"| {int(sr['timeout_count'])} | {_fmt_pct(sr['closed_u_over_ul'])} "
+            f"| {_fmt_pct(sr['closed_gross_ret_mean'], True)} | {_fmt_pct(sr['closed_gross_ret_median'], True)} "
+            f"| {_fmt_pct(sr['open_unrealized_ret_mean'], True)} | {_fmt_pct(sr['avg_entry_gap_pct'], True)} |"
+        )
+    sum_md = out_dir / "paper_track_summary.md"
+    sum_md.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+
+    tb_s = out_df["tb_status"].astype(str)
+    return {
+        "ledger_path": str(lpath),
+        "summary_csv": str(sum_csv),
+        "summary_md": str(sum_md),
+        "as_of": str(target_date),
+        "added_rows": len(new_rows),
+        "total_rows": int(len(out_df)),
+        "open_rows": int((tb_s == "open").sum()),
+        "closed_rows": int(tb_s.isin(["complete_upper_hit", "complete_lower_hit", "complete_ambiguous_same_day", "complete_timeout"]).sum()),
+    }
+
+
+def run_daily_scan(
+    bundle_dir: str | Path,
+    *,
+    output_dir: str | Path = "reports/daily_monitor",
+    as_of: date | None = None,
+    lookback_calendar_days: int = 180,
+    update_ledger: bool = False,
+    ledger_path: str | Path | None = None,
+    tracked_rules: tuple[str, ...] = DEFAULT_TRACKED_RULES,
+    profit_take: float = 0.30,
+    stop_loss: float = -0.15,
+    horizon: int = 20,
+    ca_proximity_sessions: int = 5,
+) -> dict:
+    """Fast tail-window daily candidate scan (runs in ~1–2s on full HK universe)."""
+    bdir, manifest = validate_bundle_dir(bundle_dir)
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    bundle_max = _bundle_max_date(bdir)
+    target_date = min(as_of, bundle_max) if as_of is not None else bundle_max
+    min_td = target_date - timedelta(days=int(lookback_calendar_days))
+
+    panel, regime_daily = _compute_tail_panel(
+        bdir,
+        target_date=target_date,
+        min_trade_date=min_td,
+        ca_proximity_sessions=ca_proximity_sessions,
+    )
+    if panel.empty:
+        raise ValueError(f"No rows available up to {target_date} in {bdir}")
+
+    latest_date = panel["trade_date"].max()
+    latest = panel[panel["trade_date"] == latest_date].copy()
+    cand_cols = (
+        "C_PVB_20D", "D_A2I_RNG30_P2", "F_PVB_40D_CLEAN",
+        "G_HYBRID_FRESH_IGNITION", "H_SURGE_SCORE_V2_TOP20",
+        "I_IGNITION_RANK_TOP5", "J_IGNITION_RANK_TOP10",
+    )
+    cand_any = np.zeros(len(latest), dtype=bool)
+    for cc in cand_cols:
+        cand_any |= latest[cc].to_numpy(dtype=bool)
+
+    keep_cols = [
+        "stock_code", "trade_date", "board", "raw_close", "board_lot_notional", "amount",
+        "active_days_20", "win_cov_20_status", "vr20_mean", "vr20_med", "vr40_mean", "ar20_med",
+        "ret_5d", "ret_20d", "rv_20_prev", "close_pos", "breakout_10", "breakout_20", "breakout_40",
+        "range_20_prev", "persist_amt_5d", "ca_prev_5s", "is_post_resume",
+        "mkt_breadth_pos20", "mkt_breadth_above_ma20", "regime_ew_ma60", "regime_on_dual",
+        "surge_score", "surge_rank", "score_valid_components", "score_is_complete",
+        "surge_score_v2", "score_v2_is_complete",
+        "ignition_rank_score", "ignition_rank", "ignition_score_is_complete",
+        *ALL_RULE_COLS,
+    ]
+    cands = latest.loc[cand_any, keep_cols].sort_values(
+        ["G_HYBRID_FRESH_IGNITION", "I_IGNITION_RANK_TOP5", "F_PVB_40D_CLEAN", "D_A2I_RNG30_P2", "ignition_rank_score", "surge_score"],
+        ascending=[False, False, False, False, False, False],
+        na_position="last",
+    ).reset_index(drop=True)
+
+    latest_csv = out_dir / "daily_scan_latest.csv"
+    dated_csv = out_dir / f"daily_scan_{latest_date.isoformat()}.csv"
+    _atomic_write_csv(cands, latest_csv)
+    _atomic_write_csv(cands, dated_csv)
+
+    reg_str = "n/a"
+    if not regime_daily.empty:
+        lr = regime_daily.iloc[-1]
+        b_s = f"{lr['mkt_breadth_above_ma20']*100:.1f}%" if pd.notna(lr["mkt_breadth_above_ma20"]) else "n/a"
+        reg_str = f"站上MA20宽度={b_s} | 等权趋势>MA60={bool(lr['regime_ew_ma60'])} | 双重开关(regime_on_dual)={bool(lr['regime_on_dual'])}"
+
+    def _short_tbl(df: pd.DataFrame) -> list[str]:
+        if df.empty:
+            return ["_无触发标的。_"]
+        lines = [
+            "| 代码 | 规则 | 收盘(HKD) | 一手(HKD) | 成交额(万) | VR20 | VR40 | 5日涨跌 | rv20 | 振幅20 | 持续5日 | 池内排/分 | 因果警示 |",
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+        ]
+        for _, r in df.iterrows():
+            rtags = ",".join([lbl for lbl, col in (("G", "G_HYBRID_FRESH_IGNITION"), ("I5", "I_IGNITION_RANK_TOP5"), ("F", "F_PVB_40D_CLEAN"), ("D", "D_A2I_RNG30_P2")) if bool(r[col])])
+            warns = []
+            if bool(r["ca_prev_5s"]):
+                warns.append("近5日CA")
+            if bool(r["is_post_resume"]):
+                warns.append("复牌首日")
+            if pd.notna(r["ret_5d"]) and float(r["ret_5d"]) > 0.35:
+                warns.append("5日过热")
+            if pd.notna(r["rv_20_prev"]) and float(r["rv_20_prev"]) >= 0.06:
+                warns.append("高波>=6%")
+            def _safe_num(val: object, fmt: str) -> str:
+                return fmt.format(float(val)) if pd.notna(val) else "—"
+
+            ig_s = f"#{int(r['ignition_rank'])}/{float(r['ignition_rank_score']):.2f}" if pd.notna(r["ignition_rank"]) else "—"
+            vr40_s = f"{float(r['vr40_mean']):.2f}x" if pd.notna(r["vr40_mean"]) else "—"
+            lot_s = f"{float(r['board_lot_notional']):,.0f}" if pd.notna(r["board_lot_notional"]) else "—"
+            amt_s = f"{float(r['amount'])/1e4:,.0f}" if pd.notna(r["amount"]) else "—"
+            ret5_s = _safe_num(float(r["ret_5d"]) * 100 if pd.notna(r["ret_5d"]) else np.nan, "{:+.1f}%")
+            rv20_s = _safe_num(float(r["rv_20_prev"]) * 100 if pd.notna(r["rv_20_prev"]) else np.nan, "{:.1f}%")
+            rng20_s = _safe_num(float(r["range_20_prev"]) * 100 if pd.notna(r["range_20_prev"]) else np.nan, "{:.1f}%")
+            p5_s = str(int(r["persist_amt_5d"])) if pd.notna(r["persist_amt_5d"]) else "—"
+            lines.append(
+                f"| `{r['stock_code']}` | {rtags} | {_safe_num(r['raw_close'], '{:.3f}')} | {lot_s} "
+                f"| {amt_s} | {_safe_num(r['vr20_mean'], '{:.2f}x')} | {vr40_s} "
+                f"| {ret5_s} | {rv20_s} | {rng20_s} | {p5_s} | {ig_s} | {','.join(warns) or '清洁'} |"
+            )
+        return lines
+
+    g_sub = cands[cands["G_HYBRID_FRESH_IGNITION"]]
+    i_sub = cands[cands["I_IGNITION_RANK_TOP5"]]
+    f_sub = cands[cands["F_PVB_40D_CLEAN"] & (~cands["G_HYBRID_FRESH_IGNITION"]) & (~cands["I_IGNITION_RANK_TOP5"])]
+
+    md_lines = [
+        f"# 每日收盘后离线扫描摘要（`{latest_date}`）",
+        "",
+        f"- Study schema：`{STUDY_SCHEMA_VERSION}` | 数据包：`{bdir.name}` (`{manifest.get('policy_version')}`)",
+        f"- 市场状态（严格因果）：{reg_str}",
+        f"- 当日触发统计：`G={len(g_sub)}` | `I_TOP5={len(i_sub)}` | `F_PVB_40D_CLEAN={int(cands['F_PVB_40D_CLEAN'].sum())}` | `D={int(cands['D_A2I_RNG30_P2'].sum())}` | 全池=`{len(cands)}`",
+        "",
+        "## 一线主推：`G_HYBRID_FRESH_IGNITION`",
+        "",
+        *_short_tbl(g_sub),
+        "",
+        "## 池内排序头部：`I_IGNITION_RANK_TOP5`（仅在 `F_CALM_POOL` 内排序）",
+        "",
+        *_short_tbl(i_sub),
+        "",
+        "## 二线备选：`F_PVB_40D_CLEAN`（未入选 G/I5）",
+        "",
+        *_short_tbl(f_sub),
+        "",
+        "## 次日开盘前 5 条人工核查红线（仅研究监控，非投资建议）",
+        "",
+        "1. 排查 `ca_prev_5s` 与港交所公告（供股/合股/配售/业绩雷）。",
+        "2. 次日竞价相对昨收大幅高开（如 > +5%~8%）时谨慎放弃，避免破坏盈亏比。",
+        "3. 核查买卖盘口一档价差与成交活跃度。",
+        "4. 按 `board_lot_notional` 控制单票仓位分散度。",
+        "5. 预设 `-15%` 止损线与 20 个交易日超时复盘纪律。",
+    ]
+    latest_md = out_dir / "daily_scan_latest.md"
+    latest_md.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+
+    result = {
+        "scan_date": str(latest_date),
+        "latest_csv": str(latest_csv),
+        "dated_csv": str(dated_csv),
+        "latest_md": str(latest_md),
+        "candidates_total": int(len(cands)),
+        "g_count": int(len(g_sub)),
+        "i_top5_count": int(len(i_sub)),
+        "f_count": int(cands["F_PVB_40D_CLEAN"].sum()),
+        "regime_summary": reg_str,
+    }
+    if update_ledger:
+        lp = Path(ledger_path) if ledger_path is not None else (out_dir / "paper_track_ledger.csv")
+        l_res = update_paper_track(
+            bdir,
+            ledger_path=lp,
+            as_of=latest_date,
+            backfill_sessions=0,
+            lookback_calendar_days=lookback_calendar_days,
+            rules=tracked_rules,
+            profit_take=profit_take,
+            stop_loss=stop_loss,
+            horizon=horizon,
+            _precomputed_panel=panel,
+        )
+        result["paper_track"] = l_res
+    LOG.info("Completed fast daily scan: %s", result)
+    return result
