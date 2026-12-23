@@ -31,6 +31,7 @@ from .labels.mfe_mae import build_labels, price_basis_label
 from .labels.triple_barrier import build_triple_barrier_labels
 from .providers.base import RateLimitError
 from .research.event_study import run_event_study, write_event_study_report
+from .research.surge_study import run_surge_study
 from .storage.duckdb_store import DuckDBStore, normalize_policy_version
 
 
@@ -234,6 +235,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="Minimum observed-bar ratio required for labels entering event study (default from config: 1.0)",
     )
     study.add_argument("--dry-run", action="store_true")
+
+    surge = sub.add_parser(
+        "surge-study",
+        help="Run Phase 2A-3 gross upside-surge research suite (VAS/PVB/A2I/SurgeScore + Walk-Forward) on a v1.0.0 Parquet bundle",
+    )
+    surge.add_argument("--bundle", required=True, help="Path to exported v1.0.0 data product bundle dir")
+    surge.add_argument("--output-dir", default="reports/phase2a3_surge_study", help="Directory for CSV/Markdown outputs")
+    surge.add_argument("--horizons", default="10,20,30", help="Comma-separated Triple-Barrier horizons")
+    surge.add_argument("--primary-horizon", type=int, default=20)
+    surge.add_argument("--profit-take", type=float, default=0.30)
+    surge.add_argument("--stop-loss", type=float, default=-0.15)
+    surge.add_argument("--cooldown", type=int, default=10)
+    surge.add_argument("--ca-proximity-sessions", type=int, default=5)
+    surge.add_argument("--n-splits", type=int, default=4)
+    surge.add_argument("--min-train-sessions", type=int, default=250)
+    surge.add_argument("--test-sessions", type=int, default=120)
+    surge.add_argument("--embargo-sessions", type=int, default=20)
+    surge.add_argument("--save-features", action="store_true", help="Also write surge_features.parquet (ZSTD)")
 
     scan = sub.add_parser("scan", help="Export latest rule-based volume/price candidates")
     scan.add_argument("--source", choices=SOURCE_CHOICES, default=None)
@@ -887,6 +906,28 @@ def _run(args: argparse.Namespace) -> int:
             f"Wrote {csv_path} and {md_path}; configurations={len(result)} "
             f"(policy={policy_version or 'n/a'}, min_window_coverage={min_window_coverage:.2f}, calendar={calendar_source})"
         )
+        return 0
+
+    if args.command == "surge-study":
+        horizons = tuple(int(x.strip()) for x in args.horizons.split(",") if x.strip())
+        if not horizons or any(h <= 0 for h in horizons):
+            raise SystemExit("--horizons must be comma-separated positive integers")
+        summary = run_surge_study(
+            args.bundle,
+            output_dir=args.output_dir,
+            horizons=horizons,
+            primary_horizon=args.primary_horizon,
+            profit_take=args.profit_take,
+            stop_loss=args.stop_loss,
+            cooldown_sessions=args.cooldown,
+            ca_proximity_sessions=args.ca_proximity_sessions,
+            n_splits=args.n_splits,
+            min_train_sessions=args.min_train_sessions,
+            test_sessions=args.test_sessions,
+            embargo_sessions=args.embargo_sessions,
+            save_features=args.save_features,
+        )
+        print(summary)
         return 0
 
     if args.command == "scan":
