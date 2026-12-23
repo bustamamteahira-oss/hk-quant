@@ -204,8 +204,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Compute Triple-Barrier labels only for classified ordinary/ordinary_candidate securities",
     )
     tb.add_argument("--horizons", default=None)
-    tb.add_argument("--profit-take", type=float, default=0.30, help="Gross upside surge threshold (e.g. 0.30 for +30%)")
-    tb.add_argument("--stop-loss", type=float, default=-0.15, help="Gross downside stop threshold (e.g. -0.15 for -15%)")
+    tb.add_argument("--profit-take", type=float, default=0.30, help="Gross upside surge threshold (e.g. 0.30 for +30%%)")
+    tb.add_argument("--stop-loss", type=float, default=-0.15, help="Gross downside stop threshold (e.g. -0.15 for -15%%)")
     tb.add_argument("--max-entry-session-gap", type=int, default=None)
     tb.add_argument("--min-window-coverage", type=float, default=None)
     tb.add_argument("--dry-run", action="store_true")

@@ -184,3 +184,12 @@ def test_surge_study_end_to_end_on_parquet_bundle(tmp_path):
     assert not wf.empty
     assert (wf["embargo_applied"] == False).all()  # noqa: E712
     assert (wf["excluded_immature_count"] > 0).all()
+
+
+def test_cli_format_help_all_subcommands_py314_safe():
+    parser = build_parser()
+    assert parser.format_help()
+    for action in parser._actions:
+        if hasattr(action, "choices") and isinstance(action.choices, dict):
+            for name, subparser in action.choices.items():
+                assert subparser.format_help(), f"Empty help for subcommand {name}"
