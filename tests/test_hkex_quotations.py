@@ -182,3 +182,44 @@ def test_hkex_quotations_preserves_raw_bytes_sha256_and_versions_force_revision(
             "SELECT stock_name FROM hkex_official_quotes WHERE stock_code = '08007'"
         )
         assert "REV3" in latest_q.iloc[0]["stock_name"]
+
+
+def test_parse_hkex_sales_records_strips_name_and_excludes_direct_prefixes():
+    html = """
+<html><body>
+<pre><font size='1'>
+                                  <a name = "quotations">QUOTATIONS</a>
+  3435 HSCMS 7-10Y UST  HKD   72.70    72.60    72.70                4,780
+                              72.60    72.54    72.62              347,498
+ 54595 UB#HSI  RP2910G  HKD    0.184    0.165    0.17              610,000
+                               0.165    0.163    0.17              103,700
+  1001 DIRECT ONLY      HKD    1.00     1.01     1.02                5,000
+                               1.00     0.99     1.00                5,000
+</font></pre>
+<pre><font size='1'>
+                            <a name = "sales_all">SALES RECORDS FOR ALL STOCKS</a>
+CODE  NAME OF STOCK    SALES RECORD
+ 3435 HSCMS 7-10Y UST  < P100-71.00 U500-71.50 >[ Y200-71.80 4,680-72.70
+                       D50-72.00 C100-72.90 ]
+54595 UB#HSI  RP2910G  < P1,000-0.180 >[ ]/-//[ 610,000-0.17 ]< >
+ 1001 DIRECT ONLY      < P100-1.50 U100-1.40 >[ Y100-1.30 X100-1.20 C100-1.10 ]
+</font></pre>
+<a name = "sales_over">SALES RECORDS OVER $500,000</a>
+</body></html>
+"""
+    df = parse_daily_quotation_html(html, date(2026, 12, 22), "main")
+    by_code = {row["stock_code"]: row for row in df.to_dict("records")}
+
+    # Must ignore "7-10" in name and P/U/Y/D/C prefixed prints, picking 72.70.
+    etf = by_code["03435"]
+    assert etf["open"] == 72.70
+    assert etf["odd_lot_volume"] == 50
+
+    # Must ignore P1,000-0.180 pre-opening print and pick 0.17.
+    cbbc = by_code["54595"]
+    assert cbbc["open"] == 0.17
+
+    # When only prefixed direct/auction prints exist, leave open NULL rather than fabricating it.
+    direct_only = by_code["01001"]
+    assert pd.isna(direct_only["open"])
+

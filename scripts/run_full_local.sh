@@ -10,6 +10,7 @@
 #   ./scripts/run_full_local.sh downstream      # 仅重建下游（对账->特征->标签->审计->研究->扫描->校验）
 #   ./scripts/run_full_local.sh status          # 仅查看数据库覆盖与架构不变量校验
 #   ./scripts/run_full_local.sh dryrun          # 仅预演命令（不联网、不修改数据库）
+#   ./scripts/run_full_local.sh deep_audit      # 只读离线深度审计（11项硬不变量+异常CSV+抽检包）
 #
 # 常用环境变量覆盖：
 #   START=2000-01-01 END=2026-12-22 POLICY_VERSION=policy_v1 HORIZONS=10,20,30
@@ -141,10 +142,11 @@ select_stage_menu() {
   5) 重建下游 (downstream) 不联网：对账->特征->标签->审计->研究->扫描->校验
   6) 查看状态 (status)     查看数据库覆盖与 9 项架构不变量校验
   7) 预演命令 (dryrun)     仅检查命令与规模，不联网不改库
-  8) 退出
+  8) 深度体检 (deep_audit) 只读深度审计：11 项硬不变量+异常 CSV+外审抽检包
+  9) 退出
 --------------------------------------------------------------
 EOF
-  printf '请输入选项编号 [1-8]: '
+  printf '请输入选项编号 [1-9]: '
   local choice=""
   IFS= read -r choice || exit 0
   case "${choice}" in
@@ -155,7 +157,8 @@ EOF
     5) STAGE="downstream" ;;
     6) STAGE="status" ;;
     7) STAGE="dryrun" ;;
-    8|q|Q) echo "已退出。"; exit 0 ;;
+    8) STAGE="deep_audit" ;;
+    9|q|Q) echo "已退出。"; exit 0 ;;
     *) echo "无效选项: ${choice}" >&2; exit 1 ;;
   esac
 }
@@ -164,16 +167,16 @@ if [ -z "${STAGE}" ]; then
   if [ "${IS_INTERACTIVE}" -eq 1 ]; then
     select_stage_menu
   else
-    echo "非交互模式下必须传入 STAGE（smoke|batch200|full|hkex_daily|downstream|status|dryrun）。" >&2
+    echo "非交互模式下必须传入 STAGE（smoke|batch200|full|hkex_daily|downstream|status|dryrun|deep_audit）。" >&2
     exit 1
   fi
 fi
 
 case "${STAGE}" in
-  smoke|batch200|full|hkex_daily|downstream|status|dryrun) ;;
+  smoke|batch200|full|hkex_daily|downstream|status|dryrun|deep_audit) ;;
   *)
     echo "不支持的 STAGE: ${STAGE}" >&2
-    echo "可选值: smoke | batch200 | full | hkex_daily | downstream | status | dryrun" >&2
+    echo "可选值: smoke | batch200 | full | hkex_daily | downstream | status | dryrun | deep_audit" >&2
     exit 1
     ;;
 esac
@@ -228,7 +231,7 @@ case "${STAGE}" in
     SKIP_YAHOO="${SKIP_YAHOO:-1}"
     RUN_CHECKS="${RUN_CHECKS:-0}"
     ;;
-  downstream|status|dryrun)
+  downstream|status|dryrun|deep_audit)
     START="${START:-2020-01-01}"
     HKEX_DAYS="${HKEX_DAYS:-65}"
     SKIP_YAHOO="${SKIP_YAHOO:-1}"
@@ -717,6 +720,14 @@ run_stage() {
       verify_architecture "${POLICY_VERSION}" || return 1
       ;;
 
+    deep_audit)
+      local da_args=("${PYTHON_BIN}" "${REPO_ROOT}/scripts/deep_audit_offline.py" --policy-version "${POLICY_VERSION}")
+      if [ -n "${CONFIG_PATH}" ]; then
+        da_args+=(--config "${CONFIG_PATH}")
+      fi
+      run_required "只读离线深度审计 (deep_audit_offline.py)" "${da_args[@]}" || return 1
+      ;;
+
     dryrun)
       run_required "预演 sync-universe" hk sync-universe --source auto --dry-run || return 1
       run_required "预演 sync-hkex-quotations" hk sync-hkex-quotations --start "${HKEX_START}" --end "${END}" --boards main,gem --dry-run || return 1
@@ -835,6 +846,7 @@ log_msg "  1) ${LOG_FILE}"
 log_msg "  2) reports/cross_source_reconciliation_*.md"
 log_msg "  3) reports/data_quality_*.md"
 log_msg "  4) reports/event_study_latest.md"
+log_msg "  5) reports/offline_deep_audit_latest/（运行 deep_audit 后生成）"
 set +u
 WARN_N="${#WARNINGS[@]}"
 if [ "${WARN_N}" -gt 0 ]; then

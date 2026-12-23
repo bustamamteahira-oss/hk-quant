@@ -36,6 +36,14 @@ fi
 if [ "$1" = "-m" ] && [ "$2" = "pip" ]; then
   exit 0
 fi
+if [[ "$1" == *"deep_audit_offline.py" ]]; then
+  if [ "${FAIL_DEEP_AUDIT:-0}" = "1" ]; then
+    echo "simulated deep audit hard failure" >&2
+    exit 2
+  fi
+  echo "ok: deep_audit_offline.py $*"
+  exit 0
+fi
 # verify_architecture heredoc reads stdin and returns 0 (all invariants pass).
 if [ "$1" = "-" ]; then
   cat >/dev/null
@@ -234,3 +242,36 @@ def test_runner_normalizes_preflight_pip_install_failure_to_1(tmp_path):
     assert "最终退出码: 1" in res.stdout
 
 
+def test_runner_deep_audit_stage_normalizes_exit_code(tmp_path):
+    fake_repo = _prepare_stub_repo(tmp_path, include_ruff=True, fail_source="none")
+    ok_env = os.environ.copy()
+    ok_env.update({
+        "STAGE": "deep_audit",
+        "RUN_CHECKS": "0",
+        "USE_CAFFEINATE": "0",
+    })
+    res_ok = subprocess.run(
+        ["bash", str(fake_repo / "scripts" / "run_full_local.sh")],
+        cwd=fake_repo,
+        env=ok_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res_ok.returncode == 0, f"stdout={res_ok.stdout}\nstderr={res_ok.stderr}"
+    assert "ok: deep_audit_offline.py" in res_ok.stdout
+    assert "最终退出码: 0" in res_ok.stdout
+
+    fail_env = ok_env.copy()
+    fail_env["FAIL_DEEP_AUDIT"] = "1"
+    res_fail = subprocess.run(
+        ["bash", str(fake_repo / "scripts" / "run_full_local.sh")],
+        cwd=fake_repo,
+        env=fail_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res_fail.returncode == 1, f"stdout={res_fail.stdout}\nstderr={res_fail.stderr}"
+    assert "运行结束" in res_fail.stdout
+    assert "最终退出码: 1" in res_fail.stdout
