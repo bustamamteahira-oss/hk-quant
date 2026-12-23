@@ -86,6 +86,7 @@ def test_sync_sina_factors_local_dir_offline(tmp_path):
 def test_reconcile_blocks_zero_volume_non_positive_ohlc_fallback_placeholder(tmp_path):
     settings = _settings(tmp_path)
     d_bad = date(2026, 1, 5)
+    d_bad_posvol = date(2026, 1, 8)
     d_hkex = date(2026, 1, 6)
     d_good = date(2026, 1, 7)
 
@@ -101,6 +102,8 @@ def test_reconcile_blocks_zero_volume_non_positive_ohlc_fallback_placeholder(tmp
         sn_bars = pd.DataFrame([
             # Classic Sina placeholder row: O=H=L=0, close>0, volume=0 -> must be blocked.
             {"stock_code": "00864", "trade_date": d_bad, "open": 0.0, "high": 0.0, "low": 0.0, "close": 0.43, "volume": 0, "amount": 0.0, "turnover_rate": None},
+            # Positive-volume Sina glitch row (like 01712 2021-03-31): O=H=L=0, close>0, volume>0 -> must be blocked.
+            {"stock_code": "00864", "trade_date": d_bad_posvol, "open": 0.0, "high": 0.0, "low": 0.0, "close": 1.99, "volume": 1250000, "amount": 2375000.0, "turnover_rate": None},
             # Day where Sina has placeholder, but HKEX official has close>0 and NULL O/H/L (valid nominal day).
             {"stock_code": "00864", "trade_date": d_hkex, "open": 0.0, "high": 0.0, "low": 0.0, "close": 0.43, "volume": 0, "amount": 0.0, "turnover_rate": None},
             # Normal valid day.

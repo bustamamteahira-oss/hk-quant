@@ -10,6 +10,7 @@ import pandas as pd
 from .adjustment import build_adjusted_bars
 from .calendar import HKEXCalendar
 from .config import hong_kong_today, load_settings
+from .data_product import export_data_product
 from .features.price_volume import build_features
 from .ingestion import (
     audit_bars,
@@ -27,6 +28,7 @@ from .ingestion import (
 from .ingestion.common import normalize_source_name, provider_storage_name
 from .ingestion.validation import validate_candidate_codes
 from .labels.mfe_mae import build_labels, price_basis_label
+from .labels.triple_barrier import build_triple_barrier_labels
 from .providers.base import RateLimitError
 from .research.event_study import run_event_study, write_event_study_report
 from .storage.duckdb_store import DuckDBStore, normalize_policy_version
@@ -187,6 +189,37 @@ def build_parser() -> argparse.ArgumentParser:
         help="Minimum observed-bar ratio (window_obs_count / horizon) required for complete label status (default from config: 1.0)",
     )
     labels.add_argument("--dry-run", action="store_true")
+
+    tb = sub.add_parser(
+        "build-triple-barrier",
+        help="Build gross (pre-cost) upside-surge Triple-Barrier labels on fixed XHKG sessions",
+    )
+    tb.add_argument("--source", choices=SOURCE_CHOICES, default=None)
+    tb.add_argument("--adjustment", default="tr_verified", help="Adjustment basis (default: tr_verified)")
+    tb.add_argument("--policy-version", default=None, help="Canonical policy version (canonical source only)")
+    tb.add_argument(
+        "--ordinary-only",
+        action="store_true",
+        help="Compute Triple-Barrier labels only for classified ordinary/ordinary_candidate securities",
+    )
+    tb.add_argument("--horizons", default=None)
+    tb.add_argument("--profit-take", type=float, default=0.30, help="Gross upside surge threshold (e.g. 0.30 for +30%)")
+    tb.add_argument("--stop-loss", type=float, default=-0.15, help="Gross downside stop threshold (e.g. -0.15 for -15%)")
+    tb.add_argument("--max-entry-session-gap", type=int, default=None)
+    tb.add_argument("--min-window-coverage", type=float, default=None)
+    tb.add_argument("--dry-run", action="store_true")
+
+    dp = sub.add_parser(
+        "export-data-product",
+        help="Export a versioned, read-only ZSTD Parquet + manifest.json HK market data product",
+    )
+    dp.add_argument("--output-dir", default="dist/hk_market_data", help="Root export directory")
+    dp.add_argument("--version", default=None, help="Dataset version tag (default: vYYYYMMDD)")
+    dp.add_argument("--policy-version", default="policy_v2", help="Canonical policy version to export")
+    dp.add_argument("--include-all-types", action="store_true", help="Include non-ordinary securities")
+    dp.add_argument("--allow-missing-tr", action="store_true", help="Export even if tr_verified bars are absent")
+    dp.add_argument("--tr-audit-csv", default=None, help="Optional tr_verified audit CSV path")
+    dp.add_argument("--overwrite", action="store_true", help="Overwrite an existing version directory")
 
     study = sub.add_parser("event-study", help="Evaluate volume/price event conditions")
     study.add_argument("--source", choices=SOURCE_CHOICES, default=None)
@@ -635,6 +668,113 @@ def _run(args: argparse.Namespace) -> int:
             f"max_entry_session_gap={max_entry_session_gap}, "
             f"min_window_coverage={min_window_coverage:.2f}, calendar={cal_note})."
         )
+        return 0
+
+    if args.command == "build-triple-barrier":
+        source_name = _provider_name(_selected_source(args, settings))
+        adjustment_type = (args.adjustment or "tr_verified").strip().lower()
+        policy_version = _selected_policy(source_name, args.policy_version)
+        raw_horizons = args.horizons or ",".join(str(value) for value in settings.horizons)
+        try:
+            horizons = tuple(sorted({int(x.strip()) for x in raw_horizons.split(",") if x.strip()}))
+            if not horizons or any(x <= 0 for x in horizons):
+                raise ValueError
+        except ValueError as exc:
+            raise SystemExit("--horizons must contain positive integers, e.g. 10,20,30") from exc
+        if args.profit_take <= 0.0:
+            raise SystemExit("--profit-take must be > 0 (e.g. 0.30 for +30%)")
+        if not (-1.0 < args.stop_loss < 0.0):
+            raise SystemExit("--stop-loss must be in (-1.0, 0.0) (e.g. -0.15 for -15%)")
+        max_entry_session_gap = (
+            args.max_entry_session_gap
+            if args.max_entry_session_gap is not None
+            else getattr(settings, "max_entry_session_gap", 5)
+        )
+        if max_entry_session_gap < 1:
+            raise SystemExit("--max-entry-session-gap must be >= 1")
+        min_window_coverage = (
+            args.min_window_coverage
+            if args.min_window_coverage is not None
+            else getattr(settings, "min_window_coverage", 1.0)
+        )
+        if not (0.0 < min_window_coverage <= 1.0):
+            raise SystemExit("--min-window-coverage must be in (0.0, 1.0]")
+        calendar = HKEXCalendar()
+        with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+            if args.ordinary_only:
+                ord_codes = store.get_universe(include_unknown=False)
+                if not ord_codes:
+                    raise SystemExit("No ordinary/ordinary_candidate securities found in security_master")
+                with store.codes_filter_sql(ord_codes, table_name="_tb_ord_codes") as (code_sql, code_params):
+                    bars = store.query_df(
+                        "SELECT stock_code, trade_date, open, high, low, close, volume "
+                        "FROM daily_bars WHERE source = ? AND adjustment_type = ? "
+                        f"AND COALESCE(policy_version, '') = ? AND {code_sql} ORDER BY stock_code, trade_date",
+                        [source_name, adjustment_type, policy_version, *code_params],
+                    )
+            else:
+                bars = store.query_df(
+                    "SELECT stock_code, trade_date, open, high, low, close, volume "
+                    "FROM daily_bars WHERE source = ? AND adjustment_type = ? "
+                    "AND COALESCE(policy_version, '') = ? ORDER BY stock_code, trade_date",
+                    [source_name, adjustment_type, policy_version],
+                )
+            num_codes = int(bars["stock_code"].nunique()) if not bars.empty else 0
+            if args.dry_run:
+                print(
+                    f"Would compute gross Triple-Barrier labels (horizons={horizons}, "
+                    f"profit_take={args.profit_take:.2%}, stop_loss={args.stop_loss:.2%}, no costs) "
+                    f"for {len(bars):,} bars across {num_codes:,} securities "
+                    f"({source_name}/{adjustment_type}, policy={policy_version or 'n/a'})."
+                )
+                return 0
+            if bars.empty:
+                raise SystemExit(
+                    f"No bars found for {source_name}/{adjustment_type} (policy={policy_version or 'n/a'}); "
+                    "refusing to replace existing triple_barrier_labels slice."
+                )
+            bar_dates = pd.to_datetime(bars["trade_date"], errors="coerce").dt.date.dropna()
+            if not bar_dates.empty:
+                store.save_trading_calendar(calendar.build_calendar_frame(bar_dates.min(), bar_dates.max()))
+            tb_df = build_triple_barrier_labels(
+                bars,
+                horizons=horizons,
+                profit_take=args.profit_take,
+                stop_loss=args.stop_loss,
+                adjustment_type=adjustment_type,
+                calendar=calendar,
+                max_entry_session_gap=max_entry_session_gap,
+                min_window_coverage=min_window_coverage,
+            )
+            total_rows = store.replace_triple_barrier_scope(
+                tb_df,
+                source_name,
+                adjustment_type,
+                policy_version=policy_version,
+                profit_take=args.profit_take,
+                stop_loss=args.stop_loss,
+                horizons=horizons,
+                allow_empty=True,
+            )
+        print(
+            f"Built {total_rows:,} gross Triple-Barrier rows across {num_codes:,} securities "
+            f"({source_name}/{adjustment_type}, policy={policy_version or 'n/a'}, "
+            f"pt={args.profit_take:.2%}, sl={args.stop_loss:.2%}, horizons={horizons}, no costs)."
+        )
+        return 0
+
+    if args.command == "export-data-product":
+        summary = export_data_product(
+            settings,
+            output_dir=args.output_dir,
+            version=args.version,
+            policy_version=args.policy_version,
+            require_tr_verified=not args.allow_missing_tr,
+            ordinary_only=not args.include_all_types,
+            tr_audit_csv=args.tr_audit_csv,
+            overwrite=args.overwrite,
+        )
+        print(summary)
         return 0
 
     if args.command == "event-study":

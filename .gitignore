@@ -9,6 +9,7 @@ __pycache__/
 *.duckdb
 *.duckdb.wal
 data/
+dist/
 reports/*.csv
 reports/*.json
 reports/*.html

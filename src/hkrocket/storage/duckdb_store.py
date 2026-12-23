@@ -518,6 +518,39 @@ class DuckDBStore:
                 window_coverage_ratio DOUBLE, window_coverage_status VARCHAR, policy_version VARCHAR DEFAULT ''
             )
         """)
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS triple_barrier_labels (
+                stock_code VARCHAR NOT NULL,
+                signal_date DATE NOT NULL,
+                horizon INTEGER NOT NULL,
+                profit_take DOUBLE NOT NULL,
+                stop_loss DOUBLE NOT NULL,
+                entry_date DATE,
+                entry_price DOUBLE,
+                exit_date DATE,
+                exit_price DOUBLE,
+                first_touch_date DATE,
+                holding_sessions INTEGER,
+                barrier_outcome VARCHAR NOT NULL,
+                barrier_label INTEGER,
+                upper_hit_any BOOLEAN,
+                is_ambiguous BOOLEAN,
+                gross_return DOUBLE,
+                mfe DOUBLE,
+                mae DOUBLE,
+                label_status VARCHAR NOT NULL,
+                price_basis VARCHAR NOT NULL,
+                window_end_date DATE,
+                window_obs_count INTEGER,
+                window_span_sessions INTEGER,
+                window_mode VARCHAR,
+                window_coverage_ratio DOUBLE,
+                window_coverage_status VARCHAR,
+                source VARCHAR NOT NULL,
+                adjustment_type VARCHAR NOT NULL,
+                policy_version VARCHAR NOT NULL DEFAULT ''
+            )
+        """)
         self._ensure_column("daily_features", "source", "VARCHAR")
         self._ensure_column("daily_features", "adjustment_type", "VARCHAR")
         self._ensure_column("daily_features", "policy_version", "VARCHAR")
@@ -1575,3 +1608,61 @@ class DuckDBStore:
         except Exception:
             self.conn.execute("ROLLBACK")
             raise
+
+    def replace_triple_barrier_scope(
+        self,
+        frame: pd.DataFrame,
+        source: str,
+        adjustment_type: str,
+        *,
+        policy_version: str = "",
+        profit_take: float,
+        stop_loss: float,
+        horizons: tuple[int, ...] | None = None,
+        allow_empty: bool = False,
+    ) -> int:
+        """Transactionally replace one triple_barrier_labels configuration slice."""
+        if frame.empty and not allow_empty:
+            raise ValueError(
+                "replace_triple_barrier_scope refuses empty frame unless allow_empty=True"
+            )
+        norm_adj = (adjustment_type or "raw").strip().lower()
+        norm_policy = normalize_policy_version(source, policy_version)
+        pt = float(profit_take)
+        sl = float(stop_loss)
+        where = (
+            "source = ? AND adjustment_type = ? AND COALESCE(policy_version, '') = ? "
+            "AND ABS(profit_take - ?) < 1e-9 AND ABS(stop_loss - ?) < 1e-9"
+        )
+        params: list = [source, norm_adj, norm_policy, pt, sl]
+        if horizons:
+            h_list = sorted({int(h) for h in horizons})
+            ph = ", ".join(["?"] * len(h_list))
+            where = f"{where} AND horizon IN ({ph})"
+            params.extend(h_list)
+        self.conn.execute("BEGIN TRANSACTION")
+        try:
+            self.conn.execute(f"DELETE FROM triple_barrier_labels WHERE {where}", params)
+            inserted = 0
+            if not frame.empty:
+                data = frame.copy()
+                data["source"] = source
+                data["adjustment_type"] = norm_adj
+                data["policy_version"] = norm_policy
+                data["profit_take"] = pt
+                data["stop_loss"] = sl
+                col_list = ", ".join(data.columns)
+                self.conn.register("_tb_scope_df", data)
+                try:
+                    self.conn.execute(
+                        f"INSERT INTO triple_barrier_labels ({col_list}) SELECT {col_list} FROM _tb_scope_df"
+                    )
+                finally:
+                    self.conn.unregister("_tb_scope_df")
+                inserted = int(len(data))
+            self.conn.execute("COMMIT")
+            return inserted
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise
+

@@ -20,6 +20,7 @@ def _fixtures():
         "mfe": [0.35, 0.10, 0.60],
         "mae": [-0.05, -0.08, -0.12],
         "label_status": ["complete_raw_unadjusted"] * 3,
+        "window_coverage_ratio": [1.0, 1.0, 1.0],
     })
     return dates, features, labels
 
@@ -88,3 +89,14 @@ def test_event_study_filters_sparse_window_coverage():
         horizon=10, min_window_coverage=0.5,
     )
     assert len(res) >= 1
+
+
+def test_event_study_missing_coverage_column_fails_closed():
+    dates, features, labels = _fixtures()
+    legacy = labels.drop(columns=["window_coverage_ratio"])
+    with pytest.raises(ValueError, match="window_coverage_ratio"):
+        run_event_study(
+            features.iloc[[0]], legacy.iloc[[0]], cooldown_sessions=1,
+            session_dates=list(dates), horizon=10,
+        )
+
