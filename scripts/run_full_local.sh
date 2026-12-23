@@ -35,6 +35,7 @@ SKIP_HKEX="${SKIP_HKEX:-0}"
 SKIP_FACTORS="${SKIP_FACTORS:-0}"
 FORCE_INSTALL="${FORCE_INSTALL:-0}"
 ALLOW_UNLISTED="${ALLOW_UNLISTED:-0}"
+ORDINARY_ONLY="${ORDINARY_ONLY:-0}"
 CONFIG_PATH="${CONFIG_PATH:-}"
 CODES_FILE="${CODES_FILE:-}"
 USE_CAFFEINATE="${USE_CAFFEINATE:-1}"
@@ -248,7 +249,7 @@ if [ "${USE_CAFFEINATE}" = "1" ] && [ "${CAFFEINATED:-0}" != "1" ] && command -v
       BATCH_SEED="${BATCH_SEED}" HKEX_DAYS="${HKEX_DAYS}" SKIP_UNIVERSE="${SKIP_UNIVERSE}" \
       SKIP_HKEX="${SKIP_HKEX}" SKIP_FACTORS="${SKIP_FACTORS}" RUN_CHECKS="${RUN_CHECKS}" \
       FORCE_INSTALL="${FORCE_INSTALL}" CODES_FILE="${CODES_FILE}" ALLOW_UNLISTED="${ALLOW_UNLISTED}" \
-      CONFIG_PATH="${CONFIG_PATH}" \
+      ORDINARY_ONLY="${ORDINARY_ONLY}" CONFIG_PATH="${CONFIG_PATH}" \
       caffeinate -i bash "${BASH_SOURCE[0]}" "${STAGE}"
   fi
 fi
@@ -681,6 +682,8 @@ PYEOF
 run_downstream() {
   local manifest="${1:-}"
   local rec_args=(reconcile-bars)
+  local feat_args=(build-features --source canonical --policy-version "${POLICY_VERSION}")
+  local lbl_args=(build-labels --source canonical --policy-version "${POLICY_VERSION}" --horizons "${HORIZONS}")
   local aud_args=(audit-bars --source canonical --policy-version "${POLICY_VERSION}")
   if [ -n "${manifest}" ]; then
     rec_args+=(--codes-file "${manifest}")
@@ -689,15 +692,17 @@ run_downstream() {
       rec_args+=(--allow-unlisted)
       aud_args+=(--allow-unlisted)
     fi
+  elif [ "${ORDINARY_ONLY}" = "1" ]; then
+    rec_args+=(--ordinary-only)
+    feat_args+=(--ordinary-only)
+    lbl_args+=(--ordinary-only)
   fi
   rec_args+=(--start "${START}" --end "${END}" --policy-version "${POLICY_VERSION}" --build-canonical)
   run_required "跨源对账并构建 canonical (${POLICY_VERSION})" hk "${rec_args[@]}" || return 1
 
-  run_required "构建量价特征 (daily_features)" \
-    hk build-features --source canonical --policy-version "${POLICY_VERSION}" || return 1
+  run_required "构建量价特征 (daily_features)" hk "${feat_args[@]}" || return 1
 
-  run_required "构建固定 XHKG 窗口标签 (forward_labels)" \
-    hk build-labels --source canonical --policy-version "${POLICY_VERSION}" --horizons "${HORIZONS}" || return 1
+  run_required "构建固定 XHKG 窗口标签 (forward_labels)" hk "${lbl_args[@]}" || return 1
 
   run_required "数据质量审计 (audit-bars)" hk "${aud_args[@]}" || return 1
 

@@ -275,3 +275,29 @@ def test_runner_deep_audit_stage_normalizes_exit_code(tmp_path):
     assert res_fail.returncode == 1, f"stdout={res_fail.stdout}\nstderr={res_fail.stderr}"
     assert "运行结束" in res_fail.stdout
     assert "最终退出码: 1" in res_fail.stdout
+
+
+def test_runner_downstream_ordinary_only_forwards_flag(tmp_path):
+    fake_repo = _prepare_stub_repo(tmp_path, include_ruff=True, fail_source="none")
+    env = os.environ.copy()
+    env.update({
+        "STAGE": "downstream",
+        "POLICY_VERSION": "policy_v2",
+        "ORDINARY_ONLY": "1",
+        "RUN_CHECKS": "0",
+        "USE_CAFFEINATE": "0",
+    })
+    res = subprocess.run(
+        ["bash", str(fake_repo / "scripts" / "run_full_local.sh")],
+        cwd=fake_repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+    assert "ok: reconcile-bars --ordinary-only --start" in res.stdout
+    assert "--policy-version policy_v2 --build-canonical" in res.stdout
+    assert "ok: build-features --source canonical --policy-version policy_v2 --ordinary-only" in res.stdout
+    assert "ok: build-labels --source canonical --policy-version policy_v2 --horizons 10,20,30 --ordinary-only" in res.stdout
+
