@@ -14,6 +14,7 @@ reports/*.json
 reports/*.html
 reports/*.parquet
 reports/*.md
+reports/offline_deep_audit_*/
 !reports/.gitkeep
 *.log
 .DS_Store
