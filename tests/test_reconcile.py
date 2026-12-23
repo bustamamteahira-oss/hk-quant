@@ -770,3 +770,48 @@ def test_reconcile_and_cli_ordinary_only_excludes_non_ordinary_securities(tmp_pa
         assert store.query_df("SELECT DISTINCT stock_code FROM daily_features WHERE source='canonical' AND policy_version='policy_v2'")["stock_code"].tolist() == ["00700"]
         assert store.query_df("SELECT DISTINCT stock_code FROM forward_labels WHERE source='canonical' AND policy_version='policy_v2'")["stock_code"].tolist() == ["00700"]
 
+
+def test_reconcile_detects_corporate_action_boundary_from_qfq_factor_only(tmp_path):
+    settings = _settings(tmp_path)
+    d_change = date(2026, 12, 1)
+    d_noop = date(2026, 12, 15)
+
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        store.save_universe(
+            pd.DataFrame({
+                "stock_code": ["00700"], "name": ["TENCENT"], "board": ["Main Board"],
+                "instrument_type": ["ordinary_candidate"], "board_lot": pd.Series([100], dtype="Int64"),
+                "currency": ["HKD"],
+            }),
+            date(2026, 12, 21), "hkex_securities_list", "current_survivors_backfill",
+        )
+        # Only qfq_factor exists (no hfq_factor and no Tencent corporate action events).
+        store.save_corporate_actions(pd.DataFrame([
+            {
+                "provider_name": "sina_finance", "stock_code": "00700", "ex_date": d_change,
+                "action_type": "qfq_factor", "split_ratio": 0.5, "cash_dividend": None,
+                "raw_factor": 0.5, "description": "qfq change",
+            },
+            {
+                "provider_name": "sina_finance", "stock_code": "00700", "ex_date": d_noop,
+                "action_type": "qfq_factor", "split_ratio": 1.0, "cash_dividend": None,
+                "raw_factor": 1.0, "description": "qfq unchanged",
+            },
+        ]))
+        tc_bars = pd.DataFrame([
+            {"stock_code": "00700", "trade_date": d_change, "open": 100.0, "high": 102.0, "low": 98.0, "close": 100.0, "volume": 10000, "amount": 1000000.0, "turnover_rate": 0.1},
+            {"stock_code": "00700", "trade_date": d_noop, "open": 100.0, "high": 102.0, "low": 98.0, "close": 100.0, "volume": 10000, "amount": 1000000.0, "turnover_rate": 0.1},
+        ])
+        sn_bars = tc_bars.copy()
+        sn_bars["close"] = 120.0
+        store.save_bars(tc_bars, "tencent_finance", "raw", provider_used="tencent_finance", currency="HKD")
+        store.save_bars(sn_bars, "akshare_sina", "raw", provider_used="akshare_sina", currency="HKD")
+
+    reconcile_bars(settings, stock_codes=["00700"], policy_version="policy_v2", build_canonical=True, report_tag="qfq_ca")
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        aud = store.query_df(
+            "SELECT trade_date, conflict_type FROM cross_source_audit WHERE adjustment_type='raw' ORDER BY trade_date"
+        )
+        aud["trade_date"] = pd.to_datetime(aud["trade_date"]).dt.date
+        assert aud.loc[aud["trade_date"] == d_change, "conflict_type"].iloc[0] == "corporate_action_boundary"
+        assert aud.loc[aud["trade_date"] == d_noop, "conflict_type"].iloc[0] == "price_mismatch"

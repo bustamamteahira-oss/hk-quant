@@ -1522,11 +1522,14 @@ class DuckDBStore:
         adjustment_type: str = "tr_verified",
         source: str = "canonical",
         policy_version: str = "policy_v2",
+        allow_empty: bool = False,
     ) -> int:
         """Transactionally replace one non-raw adjusted slice in ``daily_bars``."""
         norm_adj = (adjustment_type or "").strip().lower()
         if not norm_adj or norm_adj == "raw":
             raise ValueError("replace_adjusted_daily_bars_scope refuses empty or 'raw' adjustment_type")
+        if frame.empty and not allow_empty:
+            raise ValueError("replace_adjusted_daily_bars_scope refuses empty frame unless allow_empty=True")
         norm_policy = normalize_policy_version(source, policy_version)
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         columns = [

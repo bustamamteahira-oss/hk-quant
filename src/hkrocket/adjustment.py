@@ -20,6 +20,7 @@ def compute_tr_verified_bars(
     corporate_actions: pd.DataFrame,
     *,
     factor_end_tol: float = 1e-3,
+    event_date_tol_days: int = 0,
     jump_up: float = 0.50,
     jump_down: float = -0.35,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -35,17 +36,31 @@ def compute_tr_verified_bars(
       ex-date factors change prices without changing share counts; all absolute price, amount,
       board-lot, and liquidity filters MUST read ``adjustment_type='raw'``.
 
+    Event-coverage matching rule:
+    - For every security, each real Tencent corporate action (``split``, ``consolidation``,
+      ``dividend``, or non-buyback ``bonus_or_rights``; legacy ``bonus_or_rights`` containing
+      ``回购`` is excluded) with ``ex_date <= max(trade_date)`` is verified against Sina
+      ``qfq_factor`` dates (**never** ``qfq_anchor``).
+    - Default ``event_date_tol_days=0`` requires exact ``ex_date`` match (56/56 historical
+      Tencent real events matched Sina ``qfq_factor`` at 0 calendar days on the 10-stock pilot).
+      Any unmatched event fails closed with ``missing_sina_factor_for_event``.
+
     Fail-closed per-security statuses:
-    - ``adjusted_qfq``: valid Sina ``qfq`` series covers every bar date (latest factor ≈ 1.0).
+    - ``adjusted_qfq``: valid Sina ``qfq`` series covers every bar date (latest factor ≈ 1.0)
+      AND every real Tencent action with ``ex_date <= max(trade_date)`` matches a Sina ``qfq_factor``.
     - ``no_recorded_events_raw_passthrough``: no Sina ``qfq`` rows AND no real Tencent action events
       (buybacks excluded); passes ``raw`` OHLC through at factor ``1.0``.
-    - ``missing_sina_factor_for_event``: Tencent records a split/consolidation/dividend/bonus_or_rights
-      event, but Sina ``qfq`` factors are missing -> excluded from ``tr_verified``.
+    - ``missing_sina_factor_for_event``: one or more real Tencent corporate actions lack a matching
+      Sina ``qfq_factor`` date (whether Sina ``qfq`` is absent entirely or partially missing)
+      -> excluded from ``tr_verified``.
     - ``missing_pre_event_anchor``: bars exist before the earliest Sina ``qfq`` factor/anchor date
       -> excluded from ``tr_verified`` (never guesses ``1.0``).
     - ``factor_invalid``: non-positive/non-finite factor or latest ``qfq_factor`` deviates from ``1.0``
       by more than ``factor_end_tol`` -> excluded from ``tr_verified``.
     """
+    if event_date_tol_days < 0:
+        raise ValueError("event_date_tol_days must be >= 0")
+
     out_cols = [
         "stock_code", "trade_date", "open", "high", "low", "close",
         "volume", "amount", "turnover_rate", "currency", "provider_used",
@@ -53,8 +68,8 @@ def compute_tr_verified_bars(
     audit_cols = [
         "stock_code", "tr_status", "raw_rows", "adjusted_rows",
         "qfq_factor_rows", "has_anchor", "latest_qfq_factor",
-        "tc_real_action_count", "raw_extreme_jumps", "adj_extreme_jumps",
-        "detail",
+        "tc_real_action_count", "unmatched_tc_event_count",
+        "raw_extreme_jumps", "adj_extreme_jumps", "detail",
     ]
     if raw_bars is None or raw_bars.empty:
         return pd.DataFrame(columns=out_cols), pd.DataFrame(columns=audit_cols)
@@ -64,9 +79,9 @@ def compute_tr_verified_bars(
     bars["trade_date"] = pd.to_datetime(bars["trade_date"]).dt.date
     bars = bars.sort_values(["stock_code", "trade_date"]).reset_index(drop=True)
 
-    # Split corporate actions into Sina qfq (anchor + factor) and real Tencent events.
+    # Split corporate actions into Sina qfq (anchor + factor) and real Tencent event dates.
     qfq_by_code: dict[str, pd.DataFrame] = {}
-    tc_real_counts: dict[str, int] = {}
+    tc_real_dates_by_code: dict[str, list] = {}
     if corporate_actions is not None and not corporate_actions.empty:
         ca = corporate_actions.copy()
         ca["stock_code"] = ca["stock_code"].map(normalize_stock_code)
@@ -85,7 +100,11 @@ def compute_tr_verified_bars(
                     .reset_index(drop=True)
                 )
 
-        desc_series = ca["description"].fillna("").astype(str) if "description" in ca.columns else pd.Series("", index=ca.index)
+        desc_series = (
+            ca["description"].fillna("").astype(str)
+            if "description" in ca.columns
+            else pd.Series("", index=ca.index)
+        )
         is_legacy_buyback = (ca["action_type"] == "bonus_or_rights") & desc_series.str.contains("回购")
         tc_real = ca[
             (ca["provider_name"] == "tencent_finance")
@@ -93,10 +112,22 @@ def compute_tr_verified_bars(
             & (~is_legacy_buyback)
         ]
         if not tc_real.empty:
-            tc_real_counts = {
-                str(k): int(v)
-                for k, v in tc_real.groupby("stock_code").size().items()
-            }
+            for code, grp in tc_real.groupby("stock_code", sort=False):
+                tc_real_dates_by_code[str(code)] = sorted(set(grp["ex_date"].tolist()))
+
+    def _unmatched_events(tc_dates: list, qfq_factor_dates: list) -> list:
+        if not tc_dates:
+            return []
+        if not qfq_factor_dates:
+            return list(tc_dates)
+        if event_date_tol_days == 0:
+            qset = set(qfq_factor_dates)
+            return [d for d in tc_dates if d not in qset]
+        return [
+            d
+            for d in tc_dates
+            if not any(abs((qd - d).days) <= event_date_tol_days for qd in qfq_factor_dates)
+        ]
 
     def _count_extreme_jumps(close_series: pd.Series) -> int:
         c = pd.to_numeric(close_series, errors="coerce").to_numpy(dtype="float64")
@@ -117,12 +148,15 @@ def compute_tr_verified_bars(
         code_str = str(code)
         grp = grp.sort_values("trade_date").reset_index(drop=True)
         raw_rows_n = len(grp)
+        bar_max_date = grp["trade_date"].iloc[-1]
         raw_jumps = _count_extreme_jumps(grp["close"])
-        tc_action_n = tc_real_counts.get(code_str, 0)
+        tc_dates_in_scope = [d for d in tc_real_dates_by_code.get(code_str, []) if d <= bar_max_date]
+        tc_action_n = len(tc_dates_in_scope)
         qfq = qfq_by_code.get(code_str)
 
         if qfq is None or qfq.empty:
             if tc_action_n > 0:
+                sample = ",".join(d.isoformat() for d in tc_dates_in_scope[:5])
                 audit_rows.append({
                     "stock_code": code_str,
                     "tr_status": "missing_sina_factor_for_event",
@@ -132,9 +166,13 @@ def compute_tr_verified_bars(
                     "has_anchor": False,
                     "latest_qfq_factor": None,
                     "tc_real_action_count": tc_action_n,
+                    "unmatched_tc_event_count": tc_action_n,
                     "raw_extreme_jumps": raw_jumps,
                     "adj_extreme_jumps": None,
-                    "detail": f"tencent has {tc_action_n} real corporate actions but Sina qfq is absent",
+                    "detail": (
+                        f"tencent has {tc_action_n} real corporate actions (<= {bar_max_date}) "
+                        f"but Sina qfq is absent (sample: {sample})"
+                    ),
                 })
                 continue
             out = grp.copy()
@@ -151,6 +189,7 @@ def compute_tr_verified_bars(
                 "has_anchor": False,
                 "latest_qfq_factor": 1.0,
                 "tc_real_action_count": 0,
+                "unmatched_tc_event_count": 0,
                 "raw_extreme_jumps": raw_jumps,
                 "adj_extreme_jumps": raw_jumps,
                 "detail": "no Sina qfq or Tencent real corporate action events",
@@ -160,11 +199,33 @@ def compute_tr_verified_bars(
         factors_num = pd.to_numeric(qfq["raw_factor"], errors="coerce")
         has_anchor = bool((qfq["action_type"] == "qfq_anchor").any())
         non_anchor = qfq[qfq["action_type"] == "qfq_factor"]
+        qfq_factor_dates = non_anchor["ex_date"].tolist() if not non_anchor.empty else []
+        unmatched = _unmatched_events(tc_dates_in_scope, qfq_factor_dates)
         latest_qfq = (
             float(pd.to_numeric(non_anchor["raw_factor"], errors="coerce").iloc[-1])
             if not non_anchor.empty
             else float(factors_num.iloc[-1])
         )
+        if unmatched:
+            sample = ",".join(d.isoformat() for d in unmatched[:5])
+            audit_rows.append({
+                "stock_code": code_str,
+                "tr_status": "missing_sina_factor_for_event",
+                "raw_rows": raw_rows_n,
+                "adjusted_rows": 0,
+                "qfq_factor_rows": int(len(qfq)),
+                "has_anchor": has_anchor,
+                "latest_qfq_factor": latest_qfq if np.isfinite(latest_qfq) else None,
+                "tc_real_action_count": tc_action_n,
+                "unmatched_tc_event_count": len(unmatched),
+                "raw_extreme_jumps": raw_jumps,
+                "adj_extreme_jumps": None,
+                "detail": (
+                    f"{len(unmatched)}/{tc_action_n} real Tencent corporate actions (<= {bar_max_date}) "
+                    f"lack Sina qfq_factor match within +/-{event_date_tol_days}d (sample: {sample})"
+                ),
+            })
+            continue
         if factors_num.isna().any() or not np.isfinite(factors_num).all() or (factors_num <= 0).any():
             audit_rows.append({
                 "stock_code": code_str,
@@ -175,6 +236,7 @@ def compute_tr_verified_bars(
                 "has_anchor": has_anchor,
                 "latest_qfq_factor": latest_qfq if np.isfinite(latest_qfq) else None,
                 "tc_real_action_count": tc_action_n,
+                "unmatched_tc_event_count": 0,
                 "raw_extreme_jumps": raw_jumps,
                 "adj_extreme_jumps": None,
                 "detail": "non-positive or non-finite Sina qfq raw_factor",
@@ -190,6 +252,7 @@ def compute_tr_verified_bars(
                 "has_anchor": has_anchor,
                 "latest_qfq_factor": latest_qfq,
                 "tc_real_action_count": tc_action_n,
+                "unmatched_tc_event_count": 0,
                 "raw_extreme_jumps": raw_jumps,
                 "adj_extreme_jumps": None,
                 "detail": f"latest qfq_factor={latest_qfq} deviates from 1.0 by > {factor_end_tol}",
@@ -215,6 +278,7 @@ def compute_tr_verified_bars(
                 "has_anchor": has_anchor,
                 "latest_qfq_factor": latest_qfq,
                 "tc_real_action_count": tc_action_n,
+                "unmatched_tc_event_count": 0,
                 "raw_extreme_jumps": raw_jumps,
                 "adj_extreme_jumps": None,
                 "detail": f"{missing_pre} bars predate earliest Sina qfq date {qfq['ex_date'].iloc[0]}",
@@ -238,6 +302,7 @@ def compute_tr_verified_bars(
             "has_anchor": has_anchor,
             "latest_qfq_factor": latest_qfq,
             "tc_real_action_count": tc_action_n,
+            "unmatched_tc_event_count": 0,
             "raw_extreme_jumps": raw_jumps,
             "adj_extreme_jumps": adj_jumps,
             "detail": "",
@@ -254,6 +319,7 @@ def build_adjusted_bars(
     policy_version: str = "policy_v2",
     target_adjustment: str = "tr_verified",
     ordinary_only: bool = False,
+    event_date_tol_days: int = 0,
     dry_run: bool = False,
     report_tag: str | None = None,
 ) -> dict:
@@ -262,6 +328,8 @@ def build_adjusted_bars(
     norm_target = (target_adjustment or "tr_verified").strip().lower()
     if norm_target in {"raw", "hfq"}:
         raise ValueError(f"target_adjustment cannot be {norm_target!r} (tr_verified uses pure multiplicative qfq only)")
+    if event_date_tol_days < 0:
+        raise ValueError("event_date_tol_days must be >= 0")
 
     with DuckDBStore(settings.db_path, settings.raw_dir) as store:
         if ordinary_only:
@@ -298,17 +366,28 @@ def build_adjusted_bars(
                 "dry_run": True,
                 "policy_version": norm_policy,
                 "target_adjustment": norm_target,
+                "event_date_tol_days": event_date_tol_days,
                 "raw_rows": int(len(raw_bars)),
                 "raw_securities": secs,
                 "corporate_action_rows": int(len(ca)),
             }
 
-        adjusted_df, audit_df = compute_tr_verified_bars(raw_bars, ca)
+        if raw_bars.empty:
+            raise ValueError(
+                f"No canonical/raw bars found for policy_version={norm_policy!r}"
+                f"{' (ordinary_only=True)' if ordinary_only else ''}; "
+                f"refusing to replace existing {norm_target!r} slice."
+            )
+
+        adjusted_df, audit_df = compute_tr_verified_bars(
+            raw_bars, ca, event_date_tol_days=event_date_tol_days
+        )
         saved_rows = store.replace_adjusted_daily_bars_scope(
             adjusted_df,
             adjustment_type=norm_target,
             source="canonical",
             policy_version=norm_policy,
+            allow_empty=True,
         )
 
     settings.reports_dir.mkdir(parents=True, exist_ok=True)
@@ -332,6 +411,10 @@ def build_adjusted_bars(
         f"- Source policy version: `{norm_policy}`",
         "- Adjustment basis: pure multiplicative Sina `qfq` (`P_adj = P_raw * f`); additive `hfq` is NEVER used.",
         "- Volume & amount: kept unadjusted (`raw` shares / `raw` HKD); absolute price/liquidity filters MUST read `raw`.",
+        (
+            f"- Event coverage rule: every real Tencent corporate action with `ex_date <= max(trade_date)` "
+            f"must match a Sina `qfq_factor` date (never `qfq_anchor`) within `+/-{event_date_tol_days}` calendar day(s)."
+        ),
         f"- Raw input rows: **{len(raw_bars):,}** across **{int(raw_bars['stock_code'].nunique()) if not raw_bars.empty else 0:,}** securities",
         f"- Saved `{norm_target}` rows: **{saved_rows:,}** across **{int((audit_df['adjusted_rows'] > 0).sum()) if not audit_df.empty else 0:,}** securities",
         f"- Extreme jumps (included securities): raw **{raw_jumps_included:,}** → `{norm_target}` **{adj_jumps_included:,}** (all raw={raw_jumps_total:,})",
@@ -349,6 +432,7 @@ def build_adjusted_bars(
     summary = {
         "policy_version": norm_policy,
         "target_adjustment": norm_target,
+        "event_date_tol_days": event_date_tol_days,
         "raw_rows": int(len(raw_bars)),
         "saved_rows": int(saved_rows),
         "securities_total": int(len(audit_df)),

@@ -153,6 +153,120 @@ def test_build_adjusted_bars_replaces_stale_scope_without_touching_raw(tmp_path)
         assert adj_df["stock_code"].tolist() == ["00002"]
 
 
+def test_tr_verified_partial_missing_sina_factor_fails_closed():
+    d1, d2, d3 = date(2025, 1, 2), date(2025, 3, 10), date(2025, 6, 2)
+    raw_bars = pd.DataFrame([
+        # 00010: Sina has ONLY 1900-01-01 qfq_anchor f=1.0, Tencent has dividend on d1 -> fail-closed
+        {"stock_code": "00010", "trade_date": d1, "open": 10.0, "high": 10.0, "low": 10.0, "close": 10.0, "volume": 100, "amount": 1000.0, "turnover_rate": 0.1, "currency": "HKD"},
+        # 00011: Sina covers d1 & d3, misses Tencent dividend on d2 -> fail-closed
+        {"stock_code": "00011", "trade_date": d1, "open": 10.0, "high": 10.0, "low": 10.0, "close": 10.0, "volume": 100, "amount": 1000.0, "turnover_rate": 0.1, "currency": "HKD"},
+        {"stock_code": "00011", "trade_date": d2, "open": 9.8, "high": 9.8, "low": 9.8, "close": 9.8, "volume": 100, "amount": 980.0, "turnover_rate": 0.1, "currency": "HKD"},
+        {"stock_code": "00011", "trade_date": d3, "open": 9.5, "high": 9.5, "low": 9.5, "close": 9.5, "volume": 100, "amount": 950.0, "turnover_rate": 0.1, "currency": "HKD"},
+        # 00012: Sina covers d1 (in scope), Tencent also has future dividend after bar_max (d3) -> adjusted_qfq
+        {"stock_code": "00012", "trade_date": d1, "open": 5.0, "high": 5.0, "low": 5.0, "close": 5.0, "volume": 100, "amount": 500.0, "turnover_rate": 0.1, "currency": "HKD"},
+        {"stock_code": "00012", "trade_date": d2, "open": 5.0, "high": 5.0, "low": 5.0, "close": 5.0, "volume": 100, "amount": 500.0, "turnover_rate": 0.1, "currency": "HKD"},
+        # 00013: 1-day date offset between Tencent d2 and Sina d2+1d
+        {"stock_code": "00013", "trade_date": d1, "open": 6.0, "high": 6.0, "low": 6.0, "close": 6.0, "volume": 100, "amount": 600.0, "turnover_rate": 0.1, "currency": "HKD"},
+        {"stock_code": "00013", "trade_date": d3, "open": 6.0, "high": 6.0, "low": 6.0, "close": 6.0, "volume": 100, "amount": 600.0, "turnover_rate": 0.1, "currency": "HKD"},
+    ])
+    ca = pd.DataFrame([
+        # 00010
+        {"provider_name": "sina_finance", "stock_code": "00010", "ex_date": date(1900, 1, 1), "action_type": "qfq_anchor", "split_ratio": None, "raw_factor": 1.0, "description": "anchor"},
+        {"provider_name": "tencent_finance", "stock_code": "00010", "ex_date": d1, "action_type": "dividend", "split_ratio": None, "raw_factor": None, "description": "派息"},
+        # 00011
+        {"provider_name": "sina_finance", "stock_code": "00011", "ex_date": date(1900, 1, 1), "action_type": "qfq_anchor", "split_ratio": None, "raw_factor": 0.90, "description": "anchor"},
+        {"provider_name": "sina_finance", "stock_code": "00011", "ex_date": d1, "action_type": "qfq_factor", "split_ratio": 0.95 / 0.90, "raw_factor": 0.95, "description": "d1"},
+        {"provider_name": "sina_finance", "stock_code": "00011", "ex_date": d3, "action_type": "qfq_factor", "split_ratio": 1.0 / 0.95, "raw_factor": 1.0, "description": "d3"},
+        {"provider_name": "tencent_finance", "stock_code": "00011", "ex_date": d1, "action_type": "dividend", "split_ratio": None, "raw_factor": None, "description": "d1"},
+        {"provider_name": "tencent_finance", "stock_code": "00011", "ex_date": d2, "action_type": "dividend", "split_ratio": None, "raw_factor": None, "description": "d2 missing"},
+        {"provider_name": "tencent_finance", "stock_code": "00011", "ex_date": d3, "action_type": "dividend", "split_ratio": None, "raw_factor": None, "description": "d3"},
+        # 00012
+        {"provider_name": "sina_finance", "stock_code": "00012", "ex_date": date(1900, 1, 1), "action_type": "qfq_anchor", "split_ratio": None, "raw_factor": 0.95, "description": "anchor"},
+        {"provider_name": "sina_finance", "stock_code": "00012", "ex_date": d1, "action_type": "qfq_factor", "split_ratio": 1.0 / 0.95, "raw_factor": 1.0, "description": "d1"},
+        {"provider_name": "tencent_finance", "stock_code": "00012", "ex_date": d1, "action_type": "dividend", "split_ratio": None, "raw_factor": None, "description": "d1"},
+        {"provider_name": "tencent_finance", "stock_code": "00012", "ex_date": d3, "action_type": "dividend", "split_ratio": None, "raw_factor": None, "description": "future"},
+        # 00013
+        {"provider_name": "sina_finance", "stock_code": "00013", "ex_date": date(1900, 1, 1), "action_type": "qfq_anchor", "split_ratio": None, "raw_factor": 0.95, "description": "anchor"},
+        {"provider_name": "sina_finance", "stock_code": "00013", "ex_date": date(2025, 3, 11), "action_type": "qfq_factor", "split_ratio": 1.0 / 0.95, "raw_factor": 1.0, "description": "d2+1"},
+        {"provider_name": "tencent_finance", "stock_code": "00013", "ex_date": d2, "action_type": "dividend", "split_ratio": None, "raw_factor": None, "description": "d2"},
+    ])
+    adj0, audit0 = compute_tr_verified_bars(raw_bars, ca)
+    st0 = dict(zip(audit0["stock_code"], audit0["tr_status"]))
+    unm0 = dict(zip(audit0["stock_code"], audit0["unmatched_tc_event_count"]))
+    assert st0 == {
+        "00010": "missing_sina_factor_for_event",
+        "00011": "missing_sina_factor_for_event",
+        "00012": "adjusted_qfq",
+        "00013": "missing_sina_factor_for_event",
+    }
+    assert unm0 == {"00010": 1, "00011": 1, "00012": 0, "00013": 1}
+    assert adj0["stock_code"].unique().tolist() == ["00012"]
+    d11_detail = audit0.loc[audit0["stock_code"] == "00011", "detail"].iloc[0]
+    assert "2025-03-10" in d11_detail
+
+    # Explicit +/-1d tolerance allows 00013 while still rejecting 00010 & 00011.
+    adj1, audit1 = compute_tr_verified_bars(raw_bars, ca, event_date_tol_days=1)
+    st1 = dict(zip(audit1["stock_code"], audit1["tr_status"]))
+    assert st1["00013"] == "adjusted_qfq"
+    assert st1["00010"] == "missing_sina_factor_for_event"
+    assert st1["00011"] == "missing_sina_factor_for_event"
+    assert sorted(adj1["stock_code"].unique().tolist()) == ["00012", "00013"]
+
+
+def test_build_adjusted_bars_empty_raw_input_preserves_existing_slice(tmp_path):
+    settings = _settings(tmp_path)
+    d1 = date(2025, 1, 2)
+    seeded = pd.DataFrame([
+        {
+            "stock_code": "00002", "trade_date": d1,
+            "open": 5.0, "high": 5.0, "low": 5.0, "close": 5.0,
+            "volume": 1000, "amount": 5000.0, "turnover_rate": 0.1,
+            "currency": "HKD", "provider_used": "tr_verified_qfq",
+        }
+    ])
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        assert store.replace_adjusted_daily_bars_scope(
+            seeded, adjustment_type="tr_verified", source="canonical", policy_version="policy_v2"
+        ) == 1
+        # Direct empty replacement without allow_empty=True must fail and preserve existing rows.
+        with pytest.raises(ValueError, match="refuses empty frame"):
+            store.replace_adjusted_daily_bars_scope(
+                pd.DataFrame(), adjustment_type="tr_verified", source="canonical", policy_version="policy_v2"
+            )
+
+    # build_adjusted_bars with NO canonical/raw rows must refuse and preserve existing tr_verified rows.
+    with pytest.raises(ValueError, match="No canonical/raw bars found"):
+        build_adjusted_bars(settings, policy_version="policy_v2", target_adjustment="tr_verified")
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        kept = store.query_df(
+            "SELECT stock_code FROM daily_bars WHERE source='canonical' AND adjustment_type='tr_verified' AND policy_version='policy_v2'"
+        )
+        assert kept["stock_code"].tolist() == ["00002"]
+
+        # When raw_bars IS present but all securities fail closed, stale tr_verified rows must be purged.
+        store.save_bars(
+            pd.DataFrame([{
+                "stock_code": "00002", "trade_date": d1, "open": 5.0, "high": 5.0, "low": 5.0,
+                "close": 5.0, "volume": 1000, "amount": 5000.0, "turnover_rate": 0.1,
+            }]),
+            "canonical", "raw", provider_used="tencent_finance", currency="HKD", policy_version="policy_v2",
+        )
+        store.save_corporate_actions(pd.DataFrame([{
+            "provider_name": "tencent_finance", "stock_code": "00002", "ex_date": d1,
+            "action_type": "dividend", "split_ratio": None, "cash_dividend": None,
+            "raw_factor": None, "description": "missing sina factor",
+        }]))
+
+    res = build_adjusted_bars(settings, policy_version="policy_v2", target_adjustment="tr_verified", report_tag="purge")
+    assert res["saved_rows"] == 0
+    assert res["status_counts"] == {"missing_sina_factor_for_event": 1}
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        after = store.query_df(
+            "SELECT stock_code FROM daily_bars WHERE source='canonical' AND adjustment_type='tr_verified' AND policy_version='policy_v2'"
+        )
+        assert after.empty
+
+
 def test_cli_build_adjusted_bars_and_downstream_tr_verified(tmp_path, monkeypatch):
     monkeypatch.setenv("HKROCKET_DATA_DIR", str(tmp_path))
     monkeypatch.delenv("HKROCKET_DB_PATH", raising=False)

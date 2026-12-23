@@ -499,9 +499,9 @@ def reconcile_bars(
                     hkex_map[(rec["stock_code"], rec["trade_date"])] = rec
 
             ca_where = (
-                f"{meta_code_sql} AND action_type IN ('split', 'consolidation', 'dividend', 'bonus_or_rights', 'hfq_factor')"
+                f"{meta_code_sql} AND action_type IN ('split', 'consolidation', 'dividend', 'bonus_or_rights', 'hfq_factor', 'qfq_factor')"
                 if meta_code_sql is not None
-                else "action_type IN ('split', 'consolidation', 'dividend', 'bonus_or_rights', 'hfq_factor')"
+                else "action_type IN ('split', 'consolidation', 'dividend', 'bonus_or_rights', 'hfq_factor', 'qfq_factor')"
             )
             ca = store.query_df(
                 f"""
@@ -515,10 +515,14 @@ def reconcile_bars(
         if not ca.empty:
             ca["ex_date"] = pd.to_datetime(ca["ex_date"]).dt.date
             for rec in ca.itertuples(index=False):
-                # Ignore factor anchor rows with no ratio change.
-                if rec.action_type == "hfq_factor" and rec.split_ratio is not None:
-                    if abs(float(rec.split_ratio) - 1.0) < 1e-6:
-                        continue
+                # Ignore factor rows with no ratio change (step_ratio == 1.0).
+                if (
+                    rec.action_type in ("hfq_factor", "qfq_factor")
+                    and rec.split_ratio is not None
+                    and not pd.isna(rec.split_ratio)
+                    and abs(float(rec.split_ratio) - 1.0) < 1e-6
+                ):
+                    continue
                 action_dates_map.setdefault(rec.stock_code, set()).add(rec.ex_date)
 
         audit_records: list[dict] = []
