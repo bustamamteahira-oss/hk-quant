@@ -109,6 +109,10 @@
     selectedCodes: new Set(),
     watchPreset: "all",
     watchSource: "daily_scan_latest.csv",
+    watchSort: { key: "default", dir: "desc" },
+    fundamentals: {},
+    fundLoading: false,
+    fundAttempted: new Set(),
     gridFilters: {},
     activeJobId: null,
     inspectedJobId: null,
@@ -316,11 +320,19 @@
   }
 
   // XSS-safe table builder (always escapes non-custom HTML values).
-  function tableHtml(rows, cols, emptyMsg = "暂无数据") {
+  function tableHtml(rows, cols, emptyMsg = "暂无数据", sortState = null) {
     if (!rows || !rows.length) {
       return `<div class="empty-note">${esc(emptyMsg)}</div>`;
     }
-    const head = cols.map((c) => `<th>${esc(c.label)}</th>`).join("");
+    const head = cols.map((c) => {
+      if (c.sortable) {
+        const sk = c.sortKey || c.key;
+        const active = sortState && sortState.key === sk;
+        const ind = active ? (sortState.dir === "asc" ? "▲" : "▼") : "↕";
+        return `<th class="sortable" data-sort-key="${esc(sk)}" title="点击排序">${esc(c.label)}<span class="sort-ind ${active ? "active" : ""}">${ind}</span></th>`;
+      }
+      return `<th>${esc(c.label)}</th>`;
+    }).join("");
     const body = rows.map((r) => {
       const tds = cols.map((c) => {
         if (c.render) return `<td>${c.render(r[c.key], r)}</td>`;
@@ -776,6 +788,7 @@
     $("backendModeLabel").textContent = state.backendOnline ? "在线 API" : "离线静态";
     $("opsOfflineWarn").classList.toggle("hidden", state.backendOnline);
     $("quickScanBtn").classList.toggle("hidden", !state.backendOnline);
+    $("refreshFundamentalsBtn")?.classList.toggle("hidden", !state.backendOnline);
     $("backfill40Btn").classList.toggle("hidden", !state.backendOnline);
     $("notesSyncTag").textContent = state.backendOnline ? "备注自动同步至本地 JSON" : "备注保存在浏览器 localStorage";
     document.querySelectorAll("[data-job]").forEach((btn) => {
@@ -827,6 +840,9 @@
         if (ledger) {
           state.notes = ledger.notes || state.notes;
           state.manualObs = ledger.manual_observations || state.manualObs;
+          if (ledger.fundamentals && typeof ledger.fundamentals === "object") {
+            state.fundamentals = { ...state.fundamentals, ...ledger.fundamentals };
+          }
           state.dailyData["paper_track_ledger.csv"] = (ledger.ledger || []).map((r) => parseCsvRowObject(r));
           state.dailyData["paper_track_summary.csv"] = (ledger.summary || []).map((r) => parseCsvRowObject(r));
         }
@@ -883,6 +899,9 @@
       if (bundle.notes && typeof bundle.notes === "object") state.notes = bundle.notes;
       if (bundle.manual_observations && typeof bundle.manual_observations === "object") {
         state.manualObs = bundle.manual_observations;
+      }
+      if (bundle.fundamentals && typeof bundle.fundamentals === "object") {
+        state.fundamentals = { ...state.fundamentals, ...bundle.fundamentals };
       }
       ingestFilesMap(bundle.files || {}, bundle.daily_files || {}, bundle.dir);
     } catch (err) {
@@ -1619,39 +1638,159 @@
     return Number.isFinite(n) ? n : null;
   }
 
+  function xueqiuUrl(code) {
+    return `https://xueqiu.com/S/${encodeURIComponent(String(code || "").padStart(5, "0"))}`;
+  }
+
+  function enrichRowWithFundamentals(r) {
+    const f = state.fundamentals[r.stock_code] || {};
+    return {
+      ...r,
+      name_zh: f.name_zh || null,
+      name_en: f.name_en || null,
+      pe_ttm: isFiniteNum(f.pe_ttm) ? f.pe_ttm : null,
+      pe_static: isFiniteNum(f.pe_static) ? f.pe_static : null,
+      pb: isFiniteNum(f.pb) ? f.pb : null,
+      dividend_yield_pct: isFiniteNum(f.dividend_yield_pct) ? f.dividend_yield_pct : null,
+      dps_hkd: isFiniteNum(f.dps_hkd) ? f.dps_hkd : null,
+      market_cap_hkd_yi: isFiniteNum(f.market_cap_hkd_yi) ? f.market_cap_hkd_yi : null,
+      week52_high: isFiniteNum(f.week52_high) ? f.week52_high : null,
+      week52_low: isFiniteNum(f.week52_low) ? f.week52_low : null,
+      quote_time: f.quote_time || null,
+      xueqiu_url: f.xueqiu_url || xueqiuUrl(r.stock_code),
+    };
+  }
+
+  function xueqiuLinkHtml(code, nameZh) {
+    const label = nameZh || code;
+    return `<a class="stock-link" href="${esc(xueqiuUrl(code))}" target="_blank" rel="noopener noreferrer" title="在雪球打开 ${esc(code)}">${esc(label)}<small>↗</small></a>`;
+  }
+
+  function fmtDivPct(v) {
+    return isFiniteNum(v) ? `${v.toFixed(2)}%` : "—";
+  }
+
+  async function ensureFundamentals(codes, forceRefresh = false) {
+    if (!state.backendOnline || state.fundLoading) return;
+    const uniq = [...new Set((codes || []).filter((c) => /^\d{5}$/.test(c)))];
+    const target = forceRefresh
+      ? uniq
+      : uniq.filter((c) => !state.fundamentals[c] && !state.fundAttempted.has(c));
+    if (!target.length) {
+      if ($("fundStatusText") && !state.fundLoading) $("fundStatusText").textContent = "";
+      return;
+    }
+    state.fundLoading = true;
+    const statusEl = $("fundStatusText");
+    if (statusEl) statusEl.textContent = `正在拉取 ${target.length} 只中文名/估值…`;
+    target.forEach((c) => state.fundAttempted.add(c));
+    try {
+      const resp = await apiGet(`/api/fundamentals?codes=${encodeURIComponent(target.join(","))}&refresh=${forceRefresh ? "1" : "0"}`);
+      if (resp.items && typeof resp.items === "object") {
+        state.fundamentals = { ...state.fundamentals, ...resp.items };
+      }
+      if (resp.warnings && resp.warnings.length) {
+        toast(resp.warnings[0]);
+      } else if (forceRefresh) {
+        toast(`已刷新 ${Object.keys(resp.items || {}).length} 只标的中文名与估值`);
+      }
+      if (statusEl) {
+        statusEl.textContent = resp.stale_fallback ? "估值使用本地缓存" : "";
+      }
+      if (state.activeTab === "watchlist") {
+        renderWatchlist();
+        renderAutoPaper();
+      }
+    } catch (err) {
+      if (statusEl) statusEl.textContent = "估值暂不可用";
+      if (forceRefresh) toast(`估值拉取失败: ${err.message}`);
+    } finally {
+      state.fundLoading = false;
+    }
+  }
+
+  function sortWatchRows(rows) {
+    const { key, dir } = state.watchSort;
+    if (!key || key === "default") {
+      return rows.sort((a, b) => {
+        const pa = candidatePriority(a);
+        const pb = candidatePriority(b);
+        if (pa !== pb) return pa - pb;
+        return (a.ignition_rank ?? 999) - (b.ignition_rank ?? 999) || (b.amount ?? 0) - (a.amount ?? 0);
+      });
+    }
+    const mult = dir === "asc" ? 1 : -1;
+    return rows.sort((a, b) => {
+      const va = a[key];
+      const vb = b[key];
+      const aOk = isFiniteNum(va) || (typeof va === "string" && va.length > 0);
+      const bOk = isFiniteNum(vb) || (typeof vb === "string" && vb.length > 0);
+      // Always sink nulls/blanks to the bottom regardless of sort direction.
+      if (!aOk && !bOk) return candidatePriority(a) - candidatePriority(b);
+      if (!aOk) return 1;
+      if (!bOk) return -1;
+      if (isFiniteNum(va) && isFiniteNum(vb)) {
+        if (va !== vb) return (va - vb) * mult;
+      } else {
+        const cmp = String(va).localeCompare(String(vb), "zh-CN");
+        if (cmp !== 0) return cmp * mult;
+      }
+      return candidatePriority(a) - candidatePriority(b);
+    });
+  }
+
   function renderWatchlist() {
-    const all = getCandidateRows();
+    const rawAll = getCandidateRows();
+    const all = rawAll.map(enrichRowWithFundamentals);
     const dt = all[0]?.trade_date || "—";
     $("watchFreshness").textContent = all.length
       ? `${sourceLabel(state.watchSource)} · ${all.length} 条记录 · 截至 ${dt}`
       : `当前数据源暂无记录：${sourceLabel(state.watchSource)}`;
 
-    const q = ($("searchCode")?.value || "").trim();
+    // Lazily fetch missing Chinese names & valuation snapshots when online.
+    if (state.backendOnline && rawAll.length) {
+      const ledgerCodes = (state.dailyData["paper_track_ledger.csv"] || []).map((r) => r.stock_code);
+      ensureFundamentals([...rawAll.map((r) => r.stock_code), ...ledgerCodes], false);
+    }
+
+    const q = ($("searchCode")?.value || "").trim().toLowerCase();
     const board = $("boardFilter")?.value || "";
     const minAmount = parseOptionalFilterNum("minAmount");
     const minVr = parseOptionalFilterNum("minVr");
     const minPersist = parseOptionalFilterNum("minPersist");
+    const maxRv20Pct = parseOptionalFilterNum("maxRv20");
+    const minDivYield = parseOptionalFilterNum("minDivYield");
+    const maxPe = parseOptionalFilterNum("maxPe");
+    const maxPb = parseOptionalFilterNum("maxPb");
+    const minMcap = parseOptionalFilterNum("minMcap");
+    const maxMcap = parseOptionalFilterNum("maxMcap");
     const maxLot = parseOptionalFilterNum("maxLot");
     const hideWarn = Boolean($("hideWarnings")?.checked);
+    const onlyProf = Boolean($("onlyProfitable")?.checked);
 
-    const filtered = all.filter((r) => {
+    const filtered = sortWatchRows(all.filter((r) => {
       if (state.watchPreset === "clean" && hasAnyWarning(r)) return false;
       if (state.watchPreset !== "all" && state.watchPreset !== "clean" && r[state.watchPreset] !== true) return false;
-      if (q && !String(r.stock_code || "").includes(q)) return false;
+      if (q) {
+        const hay = `${r.stock_code || ""} ${r.name_zh || ""} ${r.name_en || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
       if (board && r.board !== board) return false;
       // Null-safe filtering: blank filter never drops null metric rows.
       if (minAmount !== null && !(isFiniteNum(r.amount) && r.amount >= minAmount)) return false;
       if (minVr !== null && !(isFiniteNum(r.vr20_mean) && r.vr20_mean >= minVr)) return false;
       if (minPersist !== null && !(isFiniteNum(r.persist_amt_5d) && r.persist_amt_5d >= minPersist)) return false;
+      if (maxRv20Pct !== null && !(isFiniteNum(r.rv_20_prev) && r.rv_20_prev * 100 <= maxRv20Pct)) return false;
+      if (minDivYield !== null && !(isFiniteNum(r.dividend_yield_pct) && r.dividend_yield_pct >= minDivYield)) return false;
+      if (maxPe !== null && !(isFiniteNum(r.pe_ttm) && r.pe_ttm > 0 && r.pe_ttm <= maxPe)) return false;
+      if (maxPb !== null && !(isFiniteNum(r.pb) && r.pb > 0 && r.pb <= maxPb)) return false;
+      if (minMcap !== null && !(isFiniteNum(r.market_cap_hkd_yi) && r.market_cap_hkd_yi >= minMcap)) return false;
+      if (maxMcap !== null && !(isFiniteNum(r.market_cap_hkd_yi) && r.market_cap_hkd_yi <= maxMcap)) return false;
       if (maxLot !== null && !(isFiniteNum(r.board_lot_notional) && r.board_lot_notional <= maxLot)) return false;
+      if (onlyProf && !(isFiniteNum(r.pe_ttm) && r.pe_ttm > 0)) return false;
       if (hideWarn && hasAnyWarning(r)) return false;
       return true;
-    }).sort((a, b) => {
-      const pa = candidatePriority(a);
-      const pb = candidatePriority(b);
-      if (pa !== pb) return pa - pb;
-      return (a.ignition_rank ?? 999) - (b.ignition_rank ?? 999) || (b.amount ?? 0) - (a.amount ?? 0);
-    });
+    }));
 
     $("watchCount").textContent = `${filtered.length} / ${all.length} 个候选`;
 
@@ -1665,7 +1804,14 @@
       {
         key: "stock_code",
         label: "代码",
+        sortable: true,
         render: (v) => `<button class="mini-btn" data-detail="${esc(v)}">${esc(v)}</button>`,
+      },
+      {
+        key: "name_zh",
+        label: "名称(雪球)",
+        sortable: true,
+        render: (v, r) => xueqiuLinkHtml(r.stock_code, v),
       },
       {
         key: "G_HYBRID_FRESH_IGNITION",
@@ -1678,24 +1824,39 @@
           return pills || `<span class="muted">评分/其他</span>`;
         },
       },
-      { key: "ignition_rank", label: "池内序", type: "int" },
-      { key: "raw_close", label: "收盘(raw)", type: "num2" },
-      { key: "amount", label: "成交额", type: "hkd" },
-      { key: "board_lot_notional", label: "一手金额", type: "hkd" },
-      { key: "vr20_mean", label: "VR20", type: "num2" },
-      { key: "ar20_med", label: "AR20", type: "num2" },
-      { key: "vr40_mean", label: "VR40", type: "num2" },
-      { key: "persist_amt_5d", label: "5日放量天", type: "int" },
-      { key: "rv_20_prev", label: "RV20", type: "pct" },
-      { key: "ret_5d", label: "5日涨", type: "spct" },
+      { key: "ignition_rank", label: "池内序", type: "int", sortable: true },
+      { key: "dividend_yield_pct", label: "股息率", sortable: true, render: (v) => `<span class="${isFiniteNum(v) && v >= 4 ? "pos" : ""}">${esc(fmtDivPct(v))}</span>` },
+      { key: "pe_ttm", label: "PE(TTM)", type: "num2", sortable: true, cls: (v) => isFiniteNum(v) && v < 0 ? "neg" : "" },
+      { key: "pb", label: "PB", type: "num2", sortable: true },
+      { key: "market_cap_hkd_yi", label: "市值(亿)", type: "num2", sortable: true },
+      { key: "raw_close", label: "收盘(raw)", type: "num2", sortable: true },
+      { key: "amount", label: "成交额", type: "hkd", sortable: true },
+      { key: "board_lot_notional", label: "一手金额", type: "hkd", sortable: true },
+      { key: "vr20_mean", label: "VR20", type: "num2", sortable: true },
+      { key: "persist_amt_5d", label: "5日放量天", type: "int", sortable: true },
+      { key: "rv_20_prev", label: "RV20", type: "pct", sortable: true },
+      { key: "ret_5d", label: "5日涨", type: "spct", sortable: true },
       { key: "ca_prev_5s", label: "风险提示(因果)", render: (_, r) => warningBadges(r) },
       {
         key: "stock_code",
         label: "备注",
         render: (v) => `<input class="note-input" data-note-key="${esc(v)}" value="${esc(state.notes[v] || "")}" placeholder="添加观察备注">`,
       },
-    ], "无符合条件的候选记录（若刚完成同步可点击「秒级刷新扫描」）");
+    ], "无符合条件的候选记录（若刚完成同步可点击「秒级刷新扫描」）", state.watchSort);
 
+    host.querySelectorAll("th.sortable").forEach((th) => {
+      th.addEventListener("click", () => {
+        const sk = th.dataset.sortKey;
+        if (state.watchSort.key === sk) {
+          if (state.watchSort.dir === "desc") state.watchSort.dir = "asc";
+          else state.watchSort = { key: "default", dir: "desc" };
+        } else {
+          const ascDefault = sk === "pe_ttm" || sk === "pb" || sk === "ignition_rank" || sk === "rv_20_prev" || sk === "stock_code" || sk === "name_zh";
+          state.watchSort = { key: sk, dir: ascDefault ? "asc" : "desc" };
+        }
+        renderWatchlist();
+      });
+    });
     host.querySelectorAll(".row-check").forEach((cb) => {
       cb.addEventListener("change", () => {
         if (cb.checked) state.selectedCodes.add(cb.dataset.code);
@@ -1714,8 +1875,15 @@
   }
 
   function openCandidateModal(r) {
-    $("candidateTitle").textContent = `${r.stock_code} · ${r.trade_date || ""} (${r.board || ""})`;
+    const titleName = r.name_zh ? ` ${r.name_zh}` : "";
+    $("candidateTitle").textContent = `${r.stock_code}${titleName} · ${r.trade_date || ""} (${r.board || ""})`;
     const items = [
+      ["雪球主页", xueqiuLinkHtml(r.stock_code, r.name_zh || "打开雪球"), true],
+      ["PE(TTM) / PE(静)", `${fmtVal(r.pe_ttm, "num2")} / ${fmtVal(r.pe_static, "num2")}`],
+      ["PB 市净率", fmtVal(r.pb, "num2")],
+      ["股息率 / 每股派息", `${fmtDivPct(r.dividend_yield_pct)} / ${fmtVal(r.dps_hkd, "num2")}`],
+      ["市值(亿HKD)", fmtVal(r.market_cap_hkd_yi, "num2")],
+      ["52周高 / 低", `${fmtVal(r.week52_high, "num2")} / ${fmtVal(r.week52_low, "num2")}`],
       ["原始收盘价", fmtVal(r.raw_close, "num2")],
       ["成交额 HKD", fmtVal(r.amount, "hkd")],
       ["一手金额", fmtVal(r.board_lot_notional, "hkd")],
@@ -1727,12 +1895,9 @@
       ["5日放量天数(≥1.5x中位)", fmtVal(r.persist_amt_5d, "int")],
       ["收盘位置 close_pos", fmtVal(r.close_pos, "num2")],
       ["池内排名 / 分数", `${fmtVal(r.ignition_rank, "int")} / ${fmtVal(r.ignition_rank_score, "num4")}`],
-      ["因果风险 ca_prev_5s", fmtVal(r.ca_prev_5s, "bool")],
-      ["复牌首日", fmtVal(r.is_post_resume, "bool")],
-      ["市场宽度(MA20)", fmtVal(r.mkt_breadth_above_ma20, "pct")],
-      ["市场状态 dual", fmtVal(r.regime_on_dual, "bool")],
+      ["因果风险 / 估值时间", `${fmtVal(r.ca_prev_5s, "bool")} · ${r.quote_time || "—"}`],
     ];
-    $("candidateDetail").innerHTML = `<div class="detail-grid">${items.map(([k, v]) => `<div class="detail-item"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join("")}</div>`;
+    $("candidateDetail").innerHTML = `<div class="detail-grid">${items.map(([k, v, rawHtml]) => `<div class="detail-item"><span>${esc(k)}</span><b>${rawHtml ? v : esc(v)}</b></div>`).join("")}</div>`;
     $("candidateDialog").showModal();
   }
 
@@ -1771,7 +1936,7 @@
     const recent = [...led].sort((a, b) => String(b.signal_date || "").localeCompare(String(a.signal_date || ""))).slice(0, 80);
     $("autoPaperTable").innerHTML = tableHtml(recent, [
       { key: "signal_date", label: "信号日" },
-      { key: "stock_code", label: "代码", render: (v) => `<span class="table-code">${esc(v)}</span>` },
+      { key: "stock_code", label: "代码 / 名称(雪球)", render: (v) => `<span class="table-code">${esc(v)}</span> ${xueqiuLinkHtml(v, state.fundamentals[v]?.name_zh || "雪球")}` },
       { key: "record_mode", label: "模式" },
       { key: "rules_triggered", label: "触发规则" },
       { key: "entry_date", label: "入场日" },
@@ -2070,21 +2235,30 @@
         renderWatchlist();
       });
     });
-    ["searchCode", "boardFilter", "minAmount", "minVr", "minPersist", "maxLot", "hideWarnings"].forEach((id) => {
+    ["searchCode", "boardFilter", "minAmount", "minVr", "minPersist", "maxRv20", "minDivYield", "maxPe", "maxPb", "minMcap", "maxMcap", "maxLot", "hideWarnings", "onlyProfitable"].forEach((id) => {
       $(id)?.addEventListener("input", renderWatchlist);
       $(id)?.addEventListener("change", renderWatchlist);
     });
     $("resetFilters")?.addEventListener("click", () => {
-      ["searchCode", "boardFilter", "minAmount", "minVr", "minPersist", "maxLot"].forEach((id) => { if ($(id)) $(id).value = ""; });
+      ["searchCode", "boardFilter", "minAmount", "minVr", "minPersist", "maxRv20", "minDivYield", "maxPe", "maxPb", "minMcap", "maxMcap", "maxLot"].forEach((id) => { if ($(id)) $(id).value = ""; });
       if ($("hideWarnings")) $("hideWarnings").checked = false;
+      if ($("onlyProfitable")) $("onlyProfitable").checked = false;
       state.watchPreset = "all";
+      state.watchSort = { key: "default", dir: "desc" };
       $("watchChips")?.querySelectorAll(".chip").forEach((x) => x.classList.toggle("active", x.dataset.preset === "all"));
       renderWatchlist();
     });
+    $("refreshFundamentalsBtn")?.addEventListener("click", () => {
+      const codes = [
+        ...getCandidateRows().map((r) => r.stock_code),
+        ...(state.dailyData["paper_track_ledger.csv"] || []).map((r) => r.stock_code),
+      ];
+      ensureFundamentals(codes, true);
+    });
     $("exportSelected")?.addEventListener("click", () => {
-      const rows = getCandidateRows().filter((r) => state.selectedCodes.has(r.stock_code));
+      const rows = getCandidateRows().filter((r) => state.selectedCodes.has(r.stock_code)).map(enrichRowWithFundamentals);
       if (!rows.length) { toast("请先勾选候选股"); return; }
-      const cols = ["stock_code", "trade_date", "board", "raw_close", "amount", "vr20_mean", "ar20_med", "persist_amt_5d", "rv_20_prev", "ca_prev_5s", "G_HYBRID_FRESH_IGNITION", "I_IGNITION_RANK_TOP5", "F_PVB_40D_CLEAN"];
+      const cols = ["stock_code", "name_zh", "trade_date", "board", "raw_close", "amount", "pe_ttm", "pb", "dividend_yield_pct", "market_cap_hkd_yi", "vr20_mean", "ar20_med", "persist_amt_5d", "rv_20_prev", "ca_prev_5s", "G_HYBRID_FRESH_IGNITION", "I_IGNITION_RANK_TOP5", "F_PVB_40D_CLEAN", "xueqiu_url"];
       downloadCsv("selected_candidates.csv", cols, rows);
     });
     $("addSelectedPaper")?.addEventListener("click", async () => {

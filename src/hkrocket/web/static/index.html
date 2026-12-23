@@ -326,8 +326,9 @@
           </div>
           <div class="offline-notice">
             <span class="pulse-dot"></span>
-            <div><strong id="watchFreshness">尚未载入每日候选文件</strong><small>收盘后离线扫描 · 非实时行情 · T 日信号假设 T+1 开盘观察</small></div>
+            <div><strong id="watchFreshness">尚未载入每日候选文件</strong><small>收盘后离线扫描 · 非实时行情 · 点击名称跳转雪球主页（估值来自腾讯行情快照，非历史点时回测因子）</small></div>
             <div class="toolbar-spacer"></div>
+            <button class="btn btn-quiet hidden" id="refreshFundamentalsBtn" title="从腾讯行情刷新候选股中文名、PE、PB、股息率与市值">刷新中文名/估值</button>
             <button class="btn btn-secondary hidden" id="quickScanBtn">⚡ 秒级刷新扫描 + 更新台账</button>
             <select id="candidateSource">
               <option value="daily_scan_latest.csv">每日监控 scan (优先)</option>
@@ -345,24 +346,32 @@
           </div>
           <div class="filter-panel panel">
             <div class="filter-grid">
-              <label>代码搜索<input id="searchCode" type="search" placeholder="如 00517"></label>
+              <label>代码 / 名称<input id="searchCode" type="search" placeholder="如 00517 / 中远"></label>
               <label>上市板块<select id="boardFilter"><option value="">全部板块</option><option value="Main Board">Main Board</option><option value="GEM">GEM</option></select></label>
               <label>最低成交额 HKD<input id="minAmount" type="number" min="0" step="100000" placeholder="如 1000000"></label>
               <label>最低 VR20<input id="minVr" type="number" min="0" step="0.1" placeholder="如 2"></label>
               <label>5日放量天数(≥1.5x中位)<input id="minPersist" type="number" min="0" max="5" step="1" placeholder="0–5"></label>
+              <label>最高 RV20 (%)<input id="maxRv20" type="number" min="0" step="0.5" placeholder="如 6"></label>
+              <label>最低股息率 (%)<input id="minDivYield" type="number" min="0" step="0.5" placeholder="如 3"></label>
+              <label>最高 PE(TTM)<input id="maxPe" type="number" min="0" step="1" placeholder="如 20"></label>
+              <label>最高 PB<input id="maxPb" type="number" min="0" step="0.1" placeholder="如 2"></label>
+              <label>最低市值(亿HKD)<input id="minMcap" type="number" min="0" step="1" placeholder="可选"></label>
+              <label>最高市值(亿HKD)<input id="maxMcap" type="number" min="0" step="10" placeholder="可选"></label>
               <label>一手金额上限 HKD<input id="maxLot" type="number" min="0" step="1000" placeholder="可选"></label>
             </div>
             <div class="filter-actions">
               <label class="check-label"><input id="hideWarnings" type="checkbox"> 仅显示无风险警示</label>
+              <label class="check-label"><input id="onlyProfitable" type="checkbox"> 仅盈利 (PE&gt;0)</label>
               <button class="btn btn-quiet" id="resetFilters">重置筛选</button>
               <span class="toolbar-spacer"></span>
+              <span id="fundStatusText" class="muted small"></span>
               <span id="watchCount" class="muted small">0 个候选</span>
               <button class="btn btn-primary" id="exportSelected">导出勾选 CSV</button>
               <button class="btn btn-secondary" id="addSelectedPaper">加入本地手工跟踪</button>
             </div>
           </div>
           <article class="panel table-panel watch-table-panel">
-            <div class="panel-head"><div><h2>候选列表</h2><p>默认优先级：G → I5 → F → D；注：G 本身不硬滤 rv20&lt;6%，需结合风险提示核查（仅用因果字段 ca_prev_5s）</p></div><span class="tag" id="notesSyncTag">备注保存在本地</span></div>
+            <div class="panel-head"><div><h2>候选列表（点击列头排序 · 点击名称跳雪球）</h2><p>默认优先级：G → I5 → F → D；注：G 本身不硬滤 rv20&lt;6%，可上方填最高 RV20=6；风险徽章仅用因果字段 ca_prev_5s</p></div><span class="tag" id="notesSyncTag">备注保存在本地</span></div>
             <div class="table-scroll" id="watchTable"></div>
           </article>
 
