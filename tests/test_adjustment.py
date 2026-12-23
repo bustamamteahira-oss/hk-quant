@@ -328,3 +328,60 @@ def test_cli_build_adjusted_bars_and_downstream_tr_verified(tmp_path, monkeypatc
             "WHERE source='canonical' AND adjustment_type='tr_verified' AND policy_version='policy_v2'"
         ).iloc[0, 0]
         assert abs(float(mfe_max) - 0.05) < 1e-6
+
+
+def test_tr_verified_tol_days_enforces_one_to_one_and_excludes_future_qfq():
+    d1 = date(2025, 3, 10)
+    d2 = date(2025, 3, 11)
+    d3 = date(2025, 3, 12)
+    raw_bars = pd.DataFrame([
+        # 00020: two Tencent events (d1, d3) vs ONE Sina qfq_factor (d2) within +/-1d -> 1-to-1 MUST leave 1 unmatched
+        {"stock_code": "00020", "trade_date": d1, "open": 10.0, "high": 10.0, "low": 10.0, "close": 10.0, "volume": 100, "amount": 1000.0, "turnover_rate": 0.1, "currency": "HKD"},
+        {"stock_code": "00020", "trade_date": d3, "open": 10.0, "high": 10.0, "low": 10.0, "close": 10.0, "volume": 100, "amount": 1000.0, "turnover_rate": 0.1, "currency": "HKD"},
+        # 00021: bar_max is d2, Tencent event is d2, only Sina qfq_factor is d3 (> bar_max!) -> MUST NOT match
+        {"stock_code": "00021", "trade_date": d1, "open": 5.0, "high": 5.0, "low": 5.0, "close": 5.0, "volume": 100, "amount": 500.0, "turnover_rate": 0.1, "currency": "HKD"},
+        {"stock_code": "00021", "trade_date": d2, "open": 5.0, "high": 5.0, "low": 5.0, "close": 5.0, "volume": 100, "amount": 500.0, "turnover_rate": 0.1, "currency": "HKD"},
+    ])
+    ca = pd.DataFrame([
+        {"provider_name": "sina_finance", "stock_code": "00020", "ex_date": date(1900, 1, 1), "action_type": "qfq_anchor", "split_ratio": None, "raw_factor": 0.9, "description": "a"},
+        {"provider_name": "sina_finance", "stock_code": "00020", "ex_date": d2, "action_type": "qfq_factor", "split_ratio": 1.0 / 0.9, "raw_factor": 1.0, "description": "single"},
+        {"provider_name": "tencent_finance", "stock_code": "00020", "ex_date": d1, "action_type": "dividend", "split_ratio": None, "raw_factor": None, "description": "e1"},
+        {"provider_name": "tencent_finance", "stock_code": "00020", "ex_date": d3, "action_type": "dividend", "split_ratio": None, "raw_factor": None, "description": "e2"},
+        {"provider_name": "sina_finance", "stock_code": "00021", "ex_date": date(1900, 1, 1), "action_type": "qfq_anchor", "split_ratio": None, "raw_factor": 0.9, "description": "a"},
+        {"provider_name": "sina_finance", "stock_code": "00021", "ex_date": d3, "action_type": "qfq_factor", "split_ratio": 1.0 / 0.9, "raw_factor": 1.0, "description": "future"},
+        {"provider_name": "tencent_finance", "stock_code": "00021", "ex_date": d2, "action_type": "dividend", "split_ratio": None, "raw_factor": None, "description": "in_scope"},
+    ])
+    adj, audit = compute_tr_verified_bars(raw_bars, ca, event_date_tol_days=1)
+    assert adj.empty
+    assert dict(zip(audit["stock_code"], audit["tr_status"])) == {
+        "00020": "missing_sina_factor_for_event",
+        "00021": "missing_sina_factor_for_event",
+    }
+    assert dict(zip(audit["stock_code"], audit["unmatched_tc_event_count"])) == {
+        "00020": 1,
+        "00021": 1,
+    }
+
+
+def test_tr_verified_quarantines_stale_raw_on_ex_date_like_02473():
+    # Exact reproduction of 02473 2024-12-05 3-for-1 split where raw carried stale close=14.26 at vol=0.
+    raw_bars = pd.DataFrame([
+        {"stock_code": "02473", "trade_date": date(2024, 12, 4), "open": 14.26, "high": 14.50, "low": 14.00, "close": 14.26, "volume": 395000, "amount": 5600000.0, "turnover_rate": 0.2, "currency": "HKD"},
+        {"stock_code": "02473", "trade_date": date(2024, 12, 5), "open": 14.26, "high": 14.26, "low": 14.26, "close": 14.26, "volume": 0, "amount": 0.0, "turnover_rate": 0.0, "currency": "HKD"},
+        {"stock_code": "02473", "trade_date": date(2024, 12, 6), "open": 4.90, "high": 4.90, "low": 4.90, "close": 4.90, "volume": 0, "amount": 0.0, "turnover_rate": 0.0, "currency": "HKD"},
+        # 01536 active ex-rights day (huge volume, close changed 0.465 -> 0.505) must NOT be quarantined.
+        {"stock_code": "01536", "trade_date": date(2026, 9, 15), "open": 0.72, "high": 0.93, "low": 0.44, "close": 0.465, "volume": 79770000, "amount": 47159000.0, "turnover_rate": 10.0, "currency": "HKD"},
+        {"stock_code": "01536", "trade_date": date(2026, 9, 16), "open": 0.46, "high": 0.55, "low": 0.45, "close": 0.505, "volume": 91194000, "amount": 45000000.0, "turnover_rate": 11.0, "currency": "HKD"},
+    ])
+    ca = pd.DataFrame([
+        {"provider_name": "sina_finance", "stock_code": "02473", "ex_date": date(1900, 1, 1), "action_type": "qfq_anchor", "split_ratio": None, "raw_factor": 1.0 / 3.0, "description": "a"},
+        {"provider_name": "sina_finance", "stock_code": "02473", "ex_date": date(2024, 12, 5), "action_type": "qfq_factor", "split_ratio": 3.0, "raw_factor": 1.0, "description": "split"},
+        {"provider_name": "sina_finance", "stock_code": "01536", "ex_date": date(1900, 1, 1), "action_type": "qfq_anchor", "split_ratio": None, "raw_factor": 0.41129, "description": "a"},
+        {"provider_name": "sina_finance", "stock_code": "01536", "ex_date": date(2026, 9, 16), "action_type": "qfq_factor", "split_ratio": 1.0 / 0.41129, "raw_factor": 1.0, "description": "rights"},
+    ])
+    adj, audit = compute_tr_verified_bars(raw_bars, ca)
+    st = dict(zip(audit["stock_code"], audit["tr_status"]))
+    assert st == {"02473": "stale_raw_on_ex_date", "01536": "adjusted_qfq"}
+    assert "2024-12-05" in audit.loc[audit["stock_code"] == "02473", "detail"].iloc[0]
+    assert adj["stock_code"].unique().tolist() == ["01536"]
+

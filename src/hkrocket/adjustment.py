@@ -39,20 +39,25 @@ def compute_tr_verified_bars(
     Event-coverage matching rule:
     - For every security, each real Tencent corporate action (``split``, ``consolidation``,
       ``dividend``, or non-buyback ``bonus_or_rights``; legacy ``bonus_or_rights`` containing
-      ``回购`` is excluded) with ``ex_date <= max(trade_date)`` is verified against Sina
-      ``qfq_factor`` dates (**never** ``qfq_anchor``).
+      ``回购`` is excluded) with ``ex_date <= max(trade_date)`` is verified **1-to-1** against
+      Sina ``qfq_factor`` dates ``<= max(trade_date)`` (**never** ``qfq_anchor``).
     - Default ``event_date_tol_days=0`` requires exact ``ex_date`` match (56/56 historical
       Tencent real events matched Sina ``qfq_factor`` at 0 calendar days on the 10-stock pilot).
       Any unmatched event fails closed with ``missing_sina_factor_for_event``.
 
     Fail-closed per-security statuses:
-    - ``adjusted_qfq``: valid Sina ``qfq`` series covers every bar date (latest factor ≈ 1.0)
-      AND every real Tencent action with ``ex_date <= max(trade_date)`` matches a Sina ``qfq_factor``.
+    - ``adjusted_qfq``: valid Sina ``qfq`` series covers every bar date (latest factor ≈ 1.0),
+      every real Tencent action with ``ex_date <= max(trade_date)`` matches 1-to-1 to a Sina
+      ``qfq_factor`` ``<= max(trade_date)``, and no large ex-date step sits on a stale
+      ``volume=0`` unchanged ``raw`` close.
     - ``no_recorded_events_raw_passthrough``: no Sina ``qfq`` rows AND no real Tencent action events
       (buybacks excluded); passes ``raw`` OHLC through at factor ``1.0``.
     - ``missing_sina_factor_for_event``: one or more real Tencent corporate actions lack a matching
       Sina ``qfq_factor`` date (whether Sina ``qfq`` is absent entirely or partially missing)
       -> excluded from ``tr_verified``.
+    - ``stale_raw_on_ex_date``: a large ``qfq`` step (>=25%) lands on a ``volume=0`` bar whose
+      ``raw`` close did not update from the prior bar (e.g. ``02473`` 2024-12-05 split day)
+      -> excluded from ``tr_verified`` to prevent synthetic spikes.
     - ``missing_pre_event_anchor``: bars exist before the earliest Sina ``qfq`` factor/anchor date
       -> excluded from ``tr_verified`` (never guesses ``1.0``).
     - ``factor_invalid``: non-positive/non-finite factor or latest ``qfq_factor`` deviates from ``1.0``
@@ -115,19 +120,53 @@ def compute_tr_verified_bars(
             for code, grp in tc_real.groupby("stock_code", sort=False):
                 tc_real_dates_by_code[str(code)] = sorted(set(grp["ex_date"].tolist()))
 
-    def _unmatched_events(tc_dates: list, qfq_factor_dates: list) -> list:
+    def _unmatched_events(tc_dates: list, qfq_factor_dates: list, max_date) -> list:
+        """Match sorted Tencent event dates 1-to-1 against Sina qfq_factor dates <= max_date."""
         if not tc_dates:
             return []
-        if not qfq_factor_dates:
+        eligible_q = sorted(set(qd for qd in qfq_factor_dates if qd <= max_date))
+        if not eligible_q:
             return list(tc_dates)
         if event_date_tol_days == 0:
-            qset = set(qfq_factor_dates)
+            qset = set(eligible_q)
             return [d for d in tc_dates if d not in qset]
-        return [
-            d
-            for d in tc_dates
-            if not any(abs((qd - d).days) <= event_date_tol_days for qd in qfq_factor_dates)
-        ]
+        # Greedy sorted two-pointer 1-to-1 matching within +/- event_date_tol_days.
+        unmatched_out: list = []
+        qi = 0
+        nq = len(eligible_q)
+        for d in sorted(tc_dates):
+            while qi < nq and (d - eligible_q[qi]).days > event_date_tol_days:
+                qi += 1
+            if qi < nq and abs((eligible_q[qi] - d).days) <= event_date_tol_days:
+                qi += 1
+            else:
+                unmatched_out.append(d)
+        return unmatched_out
+
+    def _find_stale_ex_dates(
+        dates_seq: pd.Series, raw_close: pd.Series, raw_vol: pd.Series, mult_arr: np.ndarray, step_thresh: float = 0.25
+    ) -> list:
+        """Detect dates where qfq factor jumps >= step_thresh yet raw close stays flat at volume=0."""
+        n = len(mult_arr)
+        if n < 2:
+            return []
+        closes = pd.to_numeric(raw_close, errors="coerce").to_numpy(dtype="float64")
+        vols = pd.to_numeric(raw_vol, errors="coerce").to_numpy(dtype="float64")
+        d_vals = dates_seq.tolist()
+        stale_dates = []
+        for idx in range(1, n):
+            f_prev, f_curr = mult_arr[idx - 1], mult_arr[idx]
+            if not (np.isfinite(f_prev) and np.isfinite(f_curr) and f_prev > 0 and f_curr > 0):
+                continue
+            if abs(f_curr / f_prev - 1.0) < step_thresh:
+                continue
+            c_prev, c_curr = closes[idx - 1], closes[idx]
+            v_curr = vols[idx]
+            if not (np.isfinite(c_prev) and np.isfinite(c_curr) and c_prev > 0 and c_curr > 0):
+                continue
+            if np.isfinite(v_curr) and v_curr == 0 and abs(c_curr / c_prev - 1.0) <= 1e-4:
+                stale_dates.append(d_vals[idx])
+        return stale_dates
 
     def _count_extreme_jumps(close_series: pd.Series) -> int:
         c = pd.to_numeric(close_series, errors="coerce").to_numpy(dtype="float64")
@@ -200,7 +239,7 @@ def compute_tr_verified_bars(
         has_anchor = bool((qfq["action_type"] == "qfq_anchor").any())
         non_anchor = qfq[qfq["action_type"] == "qfq_factor"]
         qfq_factor_dates = non_anchor["ex_date"].tolist() if not non_anchor.empty else []
-        unmatched = _unmatched_events(tc_dates_in_scope, qfq_factor_dates)
+        unmatched = _unmatched_events(tc_dates_in_scope, qfq_factor_dates, bar_max_date)
         latest_qfq = (
             float(pd.to_numeric(non_anchor["raw_factor"], errors="coerce").iloc[-1])
             if not non_anchor.empty
@@ -222,7 +261,7 @@ def compute_tr_verified_bars(
                 "adj_extreme_jumps": None,
                 "detail": (
                     f"{len(unmatched)}/{tc_action_n} real Tencent corporate actions (<= {bar_max_date}) "
-                    f"lack Sina qfq_factor match within +/-{event_date_tol_days}d (sample: {sample})"
+                    f"lack 1-to-1 Sina qfq_factor match (<= bar_max) within +/-{event_date_tol_days}d (sample: {sample})"
                 ),
             })
             continue
@@ -286,6 +325,28 @@ def compute_tr_verified_bars(
             continue
 
         mult = merged["_qfq_factor"].to_numpy(dtype="float64")
+        stale_ex = _find_stale_ex_dates(merged["trade_date"], merged["close"], merged["volume"], mult)
+        if stale_ex:
+            sample = ",".join(d.isoformat() for d in stale_ex[:5])
+            audit_rows.append({
+                "stock_code": code_str,
+                "tr_status": "stale_raw_on_ex_date",
+                "raw_rows": raw_rows_n,
+                "adjusted_rows": 0,
+                "qfq_factor_rows": int(len(qfq)),
+                "has_anchor": has_anchor,
+                "latest_qfq_factor": latest_qfq,
+                "tc_real_action_count": tc_action_n,
+                "unmatched_tc_event_count": 0,
+                "raw_extreme_jumps": raw_jumps,
+                "adj_extreme_jumps": None,
+                "detail": (
+                    f"{len(stale_ex)} ex-date bar(s) have large qfq step (>=25%) with volume=0 "
+                    f"and unchanged stale raw close (sample: {sample})"
+                ),
+            })
+            continue
+
         for col in ("open", "high", "low", "close"):
             merged[col] = pd.to_numeric(merged[col], errors="coerce").to_numpy(dtype="float64") * mult
         merged["provider_used"] = "tr_verified_qfq"

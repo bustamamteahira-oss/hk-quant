@@ -768,18 +768,17 @@ def reconcile_bars(
 
                 if primary_row is None:
                     # Fallback to any remaining provider with a positive close,
-                    # excluding zero-volume placeholder rows with non-positive O/H/L
-                    # (e.g. akshare_sina O=H=L=0, close>0, volume=0).
+                    # excluding rows with explicitly present non-positive O/H/L
+                    # (e.g. akshare_sina O=H=L=0, close>0 regardless of volume).
                     for candidate in providers:
                         rec = by_provider[candidate]
                         if (_safe_float(rec.get("close")) or 0) <= 0:
                             continue
-                        vol_f = _safe_float(rec.get("volume"))
-                        is_zero_vol_placeholder = (vol_f is not None and vol_f == 0) and any(
+                        has_non_positive_ohl = any(
                             (val := _safe_float(rec.get(col))) is not None and val <= 0
                             for col in ("open", "high", "low")
                         )
-                        if is_zero_vol_placeholder:
+                        if has_non_positive_ohl:
                             continue
                         primary_name = candidate
                         primary_row = rec

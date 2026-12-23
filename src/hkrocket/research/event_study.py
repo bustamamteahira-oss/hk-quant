@@ -44,9 +44,12 @@ def run_event_study(
     features["trade_date"] = pd.to_datetime(features["trade_date"]).dt.date
     labels["signal_date"] = pd.to_datetime(labels["signal_date"]).dt.date
     eligible_mask = (labels["horizon"] == horizon) & (labels["label_status"] == complete_status)
-    if "window_coverage_ratio" in labels.columns:
-        cov = pd.to_numeric(labels["window_coverage_ratio"], errors="coerce").fillna(0.0)
-        eligible_mask = eligible_mask & (cov >= float(min_window_coverage))
+    if "window_coverage_ratio" not in labels.columns:
+        raise ValueError(
+            "labels DataFrame is missing required 'window_coverage_ratio' column for coverage gating"
+        )
+    cov = pd.to_numeric(labels["window_coverage_ratio"], errors="coerce").fillna(0.0)
+    eligible_mask = eligible_mask & (cov >= float(min_window_coverage))
     eligible_labels = labels[eligible_mask]
     data = features.merge(
         eligible_labels,
