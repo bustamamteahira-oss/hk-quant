@@ -558,3 +558,127 @@ def test_reconcile_excludes_non_session_dates_from_canonical(tmp_path):
         ).dt.date.tolist()
         assert canon_dates == [date(2026, 12, 21)]
         assert daily_dates == [date(2026, 12, 21)]
+
+
+def test_policy_v2_prefers_tencent_on_price_mismatch_and_preserves_policy_v1(tmp_path):
+    settings = _settings(tmp_path)
+    d_shifted = date(2021, 4, 27)
+    d_inrange = date(2021, 3, 26)
+    d_nominal = date(2021, 6, 1)
+    d_hkex = date(2026, 12, 14)
+
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        store.save_universe(
+            pd.DataFrame({
+                "stock_code": ["08191", "08402"],
+                "name": ["HONG WEI ASIA", "PLATEAU TL"],
+                "board": ["GEM", "GEM"],
+                "instrument_type": ["ordinary_candidate", "ordinary_candidate"],
+                "board_lot": pd.Series([6000, 5000], dtype="Int64"),
+                "currency": ["HKD", "HKD"],
+            }),
+            date(2026, 12, 21), "hkex_securities_list", "current_survivors_backfill",
+        )
+        tc_bars = pd.DataFrame([
+            # 08191 2021-04-27: Tencent valid O=H=L=C=0.199; Sina stale close=0.167 outside H/L.
+            {"stock_code": "08191", "trade_date": d_shifted, "open": 0.199, "high": 0.199, "low": 0.199, "close": 0.199, "volume": 12000, "amount": 2400.0, "turnover_rate": 0.1},
+            # 08402 2021-03-26: Tencent close=1.79; Sina close=1.37 (both inside [1.37, 1.79]).
+            {"stock_code": "08402", "trade_date": d_inrange, "open": 1.39, "high": 1.79, "low": 1.37, "close": 1.79, "volume": 4145000, "amount": 6349800.0, "turnover_rate": 1.0},
+            # Genuine nominal close outside H/L where BOTH providers agree on close=0.125.
+            {"stock_code": "08191", "trade_date": d_nominal, "open": 0.132, "high": 0.132, "low": 0.125, "close": 0.125, "volume": 20000, "amount": 2600.0, "turnover_rate": 0.1},
+            # Day with complete HKEX official quote AND price_mismatch between Sina and Tencent.
+            {"stock_code": "08402", "trade_date": d_hkex, "open": 1.00, "high": 1.05, "low": 0.95, "close": 1.02, "volume": 10000, "amount": 10000.0, "turnover_rate": 0.1},
+        ])
+        sn_bars = pd.DataFrame([
+            {"stock_code": "08191", "trade_date": d_shifted, "open": 0.199, "high": 0.199, "low": 0.199, "close": 0.167, "volume": 12000, "amount": 2388.0, "turnover_rate": None},
+            {"stock_code": "08402", "trade_date": d_inrange, "open": 1.39, "high": 1.79, "low": 1.37, "close": 1.37, "volume": 4145000, "amount": 6349810.0, "turnover_rate": None},
+            {"stock_code": "08191", "trade_date": d_nominal, "open": 0.132, "high": 0.132, "low": 0.130, "close": 0.125, "volume": 20000, "amount": 2620.0, "turnover_rate": None},
+            {"stock_code": "08402", "trade_date": d_hkex, "open": 1.00, "high": 1.05, "low": 0.95, "close": 0.90, "volume": 10000, "amount": 9900.0, "turnover_rate": None},
+        ])
+        hk_bars = pd.DataFrame([
+            {"stock_code": "08402", "trade_date": d_hkex, "open": 1.00, "high": 1.06, "low": 0.95, "close": 1.03, "volume": 10000, "amount": 10100.0, "turnover_rate": None},
+        ])
+        store.save_bars(tc_bars, "tencent_finance", "raw", provider_used="tencent_finance", currency="HKD")
+        store.save_bars(sn_bars, "akshare_sina", "raw", provider_used="akshare_sina", currency="HKD")
+        store.save_bars(hk_bars, "hkex_daily_quotations", "raw", provider_used="hkex_daily_quotations", currency="HKD")
+
+    reconcile_bars(settings, policy_version="policy_v1", build_canonical=True, report_tag="v1")
+    reconcile_bars(settings, policy_version="policy_v2", build_canonical=True, report_tag="v2")
+
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        c = store.query_df(
+            "SELECT policy_version, stock_code, trade_date, primary_provider, close, selection_reason "
+            "FROM canonical_daily_bars ORDER BY policy_version, stock_code, trade_date"
+        )
+        c["trade_date"] = pd.to_datetime(c["trade_date"]).dt.date
+
+        def pick(pv, code, td):
+            return c[(c["policy_version"] == pv) & (c["stock_code"] == code) & (c["trade_date"] == td)].iloc[0]
+
+        # policy_v1 remains unchanged (still selects akshare_sina).
+        assert pick("policy_v1", "08191", d_shifted)["primary_provider"] == "akshare_sina"
+        assert pick("policy_v1", "08402", d_inrange)["primary_provider"] == "akshare_sina"
+
+        # policy_v2 selects valid Tencent OHLC on both price_mismatch rows.
+        r1 = pick("policy_v2", "08191", d_shifted)
+        assert r1["primary_provider"] == "tencent_finance"
+        assert abs(r1["close"] - 0.199) < 1e-9
+        assert r1["selection_reason"] == "policy_v2:price_mismatch_prefer_tencent_finance"
+
+        r2 = pick("policy_v2", "08402", d_inrange)
+        assert r2["primary_provider"] == "tencent_finance"
+        assert abs(r2["close"] - 1.79) < 1e-9
+
+        # policy_v2 still preserves Sina's executed [low, high] when close agrees (nominal_close_vs_trade_range).
+        r3 = pick("policy_v2", "08191", d_nominal)
+        assert r3["primary_provider"] == "akshare_sina"
+
+        # policy_v2 still prefers complete HKEX official quote #1 even during price_mismatch.
+        r4 = pick("policy_v2", "08402", d_hkex)
+        assert r4["primary_provider"] == "hkex_daily_quotations"
+        assert abs(r4["close"] - 1.03) < 1e-9
+
+
+def test_reconcile_and_cli_ordinary_only_excludes_non_ordinary_securities(tmp_path, monkeypatch):
+    from hkrocket.cli import _run, build_parser
+
+    settings = _settings(tmp_path)
+    monkeypatch.setenv("HKROCKET_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("HKROCKET_DB_PATH", raising=False)
+    monkeypatch.delenv("HKROCKET_RAW_DIR", raising=False)
+    monkeypatch.delenv("HKROCKET_REPORTS_DIR", raising=False)
+
+    td = date(2026, 12, 14)
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        store.save_universe(
+            pd.DataFrame({
+                "stock_code": ["00700", "12345", "04338", "02977", "00080"],
+                "name": ["TENCENT", "WARRANT", "MICROSOFT-T", "CIL GROUP-4K", "CAI CORP"],
+                "board": ["Main Board", "Main Board", "Trading Only Securities", "Main Board", "Investment Companies"],
+                "instrument_type": ["ordinary_candidate", "warrant_or_cbbc", "trading_only", "temporary_counter", "investment_company"],
+                "board_lot": pd.Series([100, 10000, 10, 4000, 1000], dtype="Int64"),
+                "currency": ["HKD"] * 5,
+            }),
+            date(2026, 12, 21), "hkex_securities_list", "current_survivors_backfill",
+        )
+        bars = pd.DataFrame([
+            {
+                "stock_code": code, "trade_date": td,
+                "open": 10.0, "high": 10.5, "low": 9.8, "close": 10.2,
+                "volume": 10000, "amount": 102000.0, "turnover_rate": 0.1,
+            }
+            for code in ["00700", "12345", "04338", "02977", "00080"]
+        ])
+        store.save_bars(bars, "tencent_finance", "raw", provider_used="tencent_finance", currency="HKD")
+
+    parser = build_parser()
+    assert _run(parser.parse_args(["reconcile-bars", "--policy-version", "policy_v2", "--build-canonical", "--ordinary-only"])) == 0
+    assert _run(parser.parse_args(["build-features", "--source", "canonical", "--policy-version", "policy_v2", "--ordinary-only"])) == 0
+    assert _run(parser.parse_args(["build-labels", "--source", "canonical", "--policy-version", "policy_v2", "--ordinary-only", "--horizons", "10"])) == 0
+
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        assert store.query_df("SELECT DISTINCT stock_code FROM canonical_daily_bars WHERE policy_version='policy_v2'")["stock_code"].tolist() == ["00700"]
+        assert store.query_df("SELECT DISTINCT stock_code FROM daily_bars WHERE source='canonical' AND policy_version='policy_v2'")["stock_code"].tolist() == ["00700"]
+        assert store.query_df("SELECT DISTINCT stock_code FROM daily_features WHERE source='canonical' AND policy_version='policy_v2'")["stock_code"].tolist() == ["00700"]
+        assert store.query_df("SELECT DISTINCT stock_code FROM forward_labels WHERE source='canonical' AND policy_version='policy_v2'")["stock_code"].tolist() == ["00700"]
+

@@ -32,9 +32,12 @@ LOG = logging.getLogger(__name__)
 def _null_code_filter():
     yield None, []
 
-# Priority order for canonical daily bar selection (policy_v1).
+# Priority order for canonical daily bar selection.
 # Board-lot active days prefer official HKEX quotations (when open/high/low are
 # all present from sales records), then exact-HKD Sina, then Tencent, then Yahoo.
+# In policy_v2, when close disagrees (conflict_type='price_mismatch') without
+# complete HKEX official data, prefer Tencent OHLC because Sina exhibited
+# stale/shifted closes across 2021-03..2021-05 (1,728 outside own H/L vs 0).
 _CANONICAL_PRIMARY_ORDER = (
     "hkex_daily_quotations",
     "akshare_sina",
@@ -47,6 +50,27 @@ _AMOUNT_PROVIDER_ORDER = (
     "tencent_finance",
     "tickflow_free",
 )
+
+
+def _iter_provider_groups(pbars: pd.DataFrame):
+    """Yield ``(stock_code, trade_date, by_provider)`` from SQL-sorted bars without pandas groupby slicing."""
+    cols = list(pbars.columns)
+    code_idx = cols.index("stock_code")
+    date_idx = cols.index("trade_date")
+    prov_idx = cols.index("provider_name")
+    col_lists = [pbars[col].tolist() for col in cols]
+    cur_key: tuple[str, date] | None = None
+    by_provider: dict[str, dict] = {}
+    for row_vals in zip(*col_lists):
+        key = (row_vals[code_idx], row_vals[date_idx])
+        if key != cur_key:
+            if cur_key is not None:
+                yield cur_key[0], cur_key[1], by_provider
+            cur_key = key
+            by_provider = {}
+        by_provider[row_vals[prov_idx]] = dict(zip(cols, row_vals))
+    if cur_key is not None:
+        yield cur_key[0], cur_key[1], by_provider
 
 
 def _mirror_hkex_quotes_to_provider_bars(
@@ -311,11 +335,14 @@ def reconcile_bars(
     price_rel_tol: float = 0.005,
     amount_rel_tol: float = 0.02,
     build_canonical: bool = False,
+    ordinary_only: bool = False,
     report_tag: str | None = None,
 ) -> dict:
     """Reconcile append-only provider_daily_bars against HKEX official quotes and corporate actions."""
     norm_adj = (adjustment_type or "raw").strip().lower()
     norm_policy = (policy_version or "policy_v1").strip() or "policy_v1"
+    if ordinary_only and stock_codes is not None:
+        raise ValueError("ordinary_only cannot be combined with stock_codes")
     requested_codes: list[str] | None = None
     if stock_codes is not None:
         requested_codes = sorted({normalize_stock_code(c) for c in stock_codes})
@@ -324,6 +351,10 @@ def reconcile_bars(
 
     calendar = HKEXCalendar()
     with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        if ordinary_only:
+            requested_codes = store.get_universe(include_unknown=False)
+            if not requested_codes:
+                raise ValueError("No ordinary/ordinary_candidate securities found in security_master")
         with store.codes_filter_sql(requested_codes, table_name="_rec_req_codes") if requested_codes is not None else _null_code_filter() as (req_code_sql, req_code_params):
             filters = ["adjustment_type = ?"]
             params: list[object] = [norm_adj]
@@ -443,10 +474,7 @@ def reconcile_bars(
         skipped_non_hkd = 0
         skipped_non_session = 0
 
-        for (code, tdate), grp in pbars.groupby(["stock_code", "trade_date"], sort=True):
-            by_provider: dict[str, dict] = {
-                rec["provider_name"]: rec for rec in grp.to_dict("records")
-            }
+        for code, tdate, by_provider in _iter_provider_groups(pbars):
             providers = sorted(by_provider)
             official = hkex_map.get((code, tdate))
             official_suspended = bool(official["suspended"]) if official is not None else None
@@ -455,8 +483,8 @@ def reconcile_bars(
             sec_ccy = sec_currency_map.get(code)
             currencies = {
                 str(c).strip().upper()
-                for c in grp["currency"].dropna().tolist()
-                if str(c).strip()
+                for rec in by_provider.values()
+                if (c := rec.get("currency")) is not None and not pd.isna(c) and str(c).strip()
             }
             if official is not None and official.get("currency") and not pd.isna(official.get("currency")):
                 off_ccy = str(official["currency"]).strip().upper()
@@ -651,23 +679,36 @@ def reconcile_bars(
                 primary_name = None
                 primary_row = None
                 selection_reason = ""
-                for candidate in _CANONICAL_PRIMARY_ORDER:
-                    rec = by_provider.get(candidate)
-                    if rec is None:
-                        continue
-                    if candidate == "hkex_daily_quotations":
-                        # Only pick HKEX as OHLC primary when true open/high/low exist
+                if norm_policy == "policy_v2" and conflict_type == "price_mismatch":
+                    hk_rec = by_provider.get("hkex_daily_quotations")
+                    tc_rec = by_provider.get("tencent_finance")
+                    if hk_rec is not None and (_is_valid_ohlc_row(hk_rec) or _is_nominal_outside_hl(hk_rec)):
+                        primary_name = "hkex_daily_quotations"
+                        primary_row = hk_rec
+                        selection_reason = f"{norm_policy}:hkex_official_complete_ohlc"
+                    elif tc_rec is not None and _is_valid_ohlc_row(tc_rec):
+                        primary_name = "tencent_finance"
+                        primary_row = tc_rec
+                        selection_reason = f"{norm_policy}:price_mismatch_prefer_tencent_finance"
+
+                if primary_row is None:
+                    for candidate in _CANONICAL_PRIMARY_ORDER:
+                        rec = by_provider.get(candidate)
+                        if rec is None:
+                            continue
+                        if candidate == "hkex_daily_quotations":
+                            # Only pick HKEX as OHLC primary when true open/high/low exist
+                            if _is_valid_ohlc_row(rec) or _is_nominal_outside_hl(rec):
+                                primary_name = candidate
+                                primary_row = rec
+                                selection_reason = f"{norm_policy}:hkex_official_complete_ohlc"
+                                break
+                            continue
                         if _is_valid_ohlc_row(rec) or _is_nominal_outside_hl(rec):
                             primary_name = candidate
                             primary_row = rec
-                            selection_reason = f"{norm_policy}:hkex_official_complete_ohlc"
+                            selection_reason = f"{norm_policy}:priority_{candidate}"
                             break
-                        continue
-                    if _is_valid_ohlc_row(rec) or _is_nominal_outside_hl(rec):
-                        primary_name = candidate
-                        primary_row = rec
-                        selection_reason = f"{norm_policy}:priority_{candidate}"
-                        break
 
                 if primary_row is None:
                     # Fallback to any remaining provider with a positive close.

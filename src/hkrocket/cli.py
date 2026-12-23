@@ -124,17 +124,32 @@ def build_parser() -> argparse.ArgumentParser:
     reconcile.add_argument("--end", type=_date, default=None)
     reconcile.add_argument("--build-canonical", action="store_true")
     reconcile.add_argument("--policy-version", default="policy_v1", help="Canonical policy version tag")
+    reconcile.add_argument(
+        "--ordinary-only",
+        action="store_true",
+        help="Reconcile only classified ordinary/ordinary_candidate securities",
+    )
     reconcile.add_argument("--allow-unlisted", action="store_true")
     reconcile.add_argument("--dry-run", action="store_true")
 
     features = sub.add_parser("build-features", help="Build price/volume features")
     features.add_argument("--source", choices=SOURCE_CHOICES, default=None)
     features.add_argument("--policy-version", default=None, help="Canonical policy version (canonical source only)")
+    features.add_argument(
+        "--ordinary-only",
+        action="store_true",
+        help="Compute features only for classified ordinary/ordinary_candidate securities",
+    )
     features.add_argument("--dry-run", action="store_true")
 
     labels = sub.add_parser("build-labels", help="Build forward MFE/MAE labels")
     labels.add_argument("--source", choices=SOURCE_CHOICES, default=None)
     labels.add_argument("--policy-version", default=None, help="Canonical policy version (canonical source only)")
+    labels.add_argument(
+        "--ordinary-only",
+        action="store_true",
+        help="Compute labels only for classified ordinary/ordinary_candidate securities",
+    )
     labels.add_argument("--horizons", default=None)
     labels.add_argument(
         "--max-entry-session-gap",
@@ -279,6 +294,8 @@ def _run(args: argparse.Namespace) -> int:
         return 0 if summary["failed"] == 0 else 2
 
     if args.command == "reconcile-bars":
+        if args.ordinary_only and args.codes_file:
+            raise SystemExit("--ordinary-only cannot be combined with --codes-file")
         stock_codes = None
         report_tag = None
         if args.codes_file:
@@ -289,8 +306,18 @@ def _run(args: argparse.Namespace) -> int:
                 )
             report_tag = Path(args.codes_file).stem
         if args.dry_run:
-            scope = f"{len(stock_codes)} manifest securities" if stock_codes else "all ingested securities"
-            print(f"Would reconcile provider_daily_bars for {scope} (build_canonical={args.build_canonical}).")
+            if stock_codes is not None:
+                scope = f"{len(stock_codes)} manifest securities"
+            elif args.ordinary_only:
+                with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+                    ord_n = len(store.get_universe(include_unknown=False))
+                scope = f"{ord_n:,} ordinary/ordinary_candidate securities (--ordinary-only)"
+            else:
+                scope = "all ingested securities"
+            print(
+                f"Would reconcile provider_daily_bars for {scope} "
+                f"(build_canonical={args.build_canonical}, policy={args.policy_version})."
+            )
             return 0
         summary = reconcile_bars(
             settings,
@@ -300,6 +327,7 @@ def _run(args: argparse.Namespace) -> int:
             adjustment_type=settings.adjustment or "raw",
             policy_version=args.policy_version,
             build_canonical=args.build_canonical,
+            ordinary_only=args.ordinary_only,
             report_tag=report_tag,
         )
         print(summary)
@@ -427,17 +455,29 @@ def _run(args: argparse.Namespace) -> int:
         adjustment_type = settings.adjustment or "raw"
         policy_version = _selected_policy(source_name, args.policy_version)
         with DuckDBStore(settings.db_path, settings.raw_dir) as store:
-            bars = store.query_df(
-                "SELECT stock_code, trade_date, open, high, low, close, volume, amount, turnover_rate "
-                "FROM daily_bars WHERE source = ? AND adjustment_type = ? "
-                "AND COALESCE(policy_version, '') = ? ORDER BY stock_code, trade_date",
-                [source_name, adjustment_type, policy_version],
-            )
+            if args.ordinary_only:
+                ord_codes = store.get_universe(include_unknown=False)
+                if not ord_codes:
+                    raise SystemExit("No ordinary/ordinary_candidate securities found in security_master")
+                with store.codes_filter_sql(ord_codes, table_name="_feat_ord_codes") as (code_sql, code_params):
+                    bars = store.query_df(
+                        "SELECT stock_code, trade_date, open, high, low, close, volume, amount, turnover_rate "
+                        "FROM daily_bars WHERE source = ? AND adjustment_type = ? "
+                        f"AND COALESCE(policy_version, '') = ? AND {code_sql} ORDER BY stock_code, trade_date",
+                        [source_name, adjustment_type, policy_version, *code_params],
+                    )
+            else:
+                bars = store.query_df(
+                    "SELECT stock_code, trade_date, open, high, low, close, volume, amount, turnover_rate "
+                    "FROM daily_bars WHERE source = ? AND adjustment_type = ? "
+                    "AND COALESCE(policy_version, '') = ? ORDER BY stock_code, trade_date",
+                    [source_name, adjustment_type, policy_version],
+                )
             num_codes = int(bars["stock_code"].nunique()) if not bars.empty else 0
             if args.dry_run:
                 print(
                     f"Would compute features for {len(bars):,} bars across {num_codes:,} securities "
-                    f"({source_name}/{adjustment_type}, policy={policy_version or 'n/a'})."
+                    f"({source_name}/{adjustment_type}, policy={policy_version or 'n/a'}, ordinary_only={args.ordinary_only})."
                 )
                 return 0
             if bars.empty:
@@ -485,17 +525,30 @@ def _run(args: argparse.Namespace) -> int:
             raise SystemExit("--min-window-coverage must be in (0.0, 1.0]")
         calendar = HKEXCalendar()
         with DuckDBStore(settings.db_path, settings.raw_dir) as store:
-            bars = store.query_df(
-                "SELECT stock_code, trade_date, open, high, low, close, volume "
-                "FROM daily_bars WHERE source = ? AND adjustment_type = ? "
-                "AND COALESCE(policy_version, '') = ? ORDER BY stock_code, trade_date",
-                [source_name, adjustment_type, policy_version],
-            )
+            if args.ordinary_only:
+                ord_codes = store.get_universe(include_unknown=False)
+                if not ord_codes:
+                    raise SystemExit("No ordinary/ordinary_candidate securities found in security_master")
+                with store.codes_filter_sql(ord_codes, table_name="_lbl_ord_codes") as (code_sql, code_params):
+                    bars = store.query_df(
+                        "SELECT stock_code, trade_date, open, high, low, close, volume "
+                        "FROM daily_bars WHERE source = ? AND adjustment_type = ? "
+                        f"AND COALESCE(policy_version, '') = ? AND {code_sql} ORDER BY stock_code, trade_date",
+                        [source_name, adjustment_type, policy_version, *code_params],
+                    )
+            else:
+                bars = store.query_df(
+                    "SELECT stock_code, trade_date, open, high, low, close, volume "
+                    "FROM daily_bars WHERE source = ? AND adjustment_type = ? "
+                    "AND COALESCE(policy_version, '') = ? ORDER BY stock_code, trade_date",
+                    [source_name, adjustment_type, policy_version],
+                )
             num_codes = int(bars["stock_code"].nunique()) if not bars.empty else 0
             if args.dry_run:
                 print(
                     f"Would compute horizons {horizons} for {len(bars):,} bars across {num_codes:,} "
                     f"securities ({source_name}/{adjustment_type}, policy={policy_version or 'n/a'}, "
+                    f"ordinary_only={args.ordinary_only}, "
                     f"max_entry_session_gap={max_entry_session_gap}, min_window_coverage={min_window_coverage:.2f})."
                 )
                 return 0
