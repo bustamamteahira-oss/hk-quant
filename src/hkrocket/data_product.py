@@ -93,8 +93,9 @@ def export_data_product(
     - ``daily_bars_tr_verified.parquet`` holds pure-multiplicative Sina ``qfq`` OHLC with
       **unadjusted ``raw`` ``volume`` and ``amount``** (never uses additive ``hfq``).
     - No trading costs or fee deductions are baked into any exported table.
-    - Overwrites stage into a fresh sibling temp directory and swap atomically so stale
-      optional files (e.g. an older ``tr_verified_coverage.parquet``) can never linger.
+    - Overwrites stage into a fresh sibling temp directory and swap into place via sibling
+      renames (with rollback from ``.backup.<pid>`` on failure) so stale optional files
+      (e.g. an older ``tr_verified_coverage.parquet``) can never linger.
     """
     norm_policy = (policy_version or "policy_v2").strip() or "policy_v2"
     export_ts = datetime.now(timezone.utc)

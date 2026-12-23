@@ -28,6 +28,7 @@ class WalkForwardFold:
     purged_count: int
     post_test_embargo_window_count: int
     embargo_applied: bool = False
+    excluded_immature_count: int = 0
 
 
 def generate_purged_walk_forward_splits(
@@ -36,6 +37,7 @@ def generate_purged_walk_forward_splits(
     *,
     signal_date_col: str = "signal_date",
     label_end_col: str = "window_end_date",
+    status_col: str = "label_status",
     n_splits: int = 4,
     min_train_sessions: int = 250,
     test_sessions: int = 120,
@@ -47,6 +49,11 @@ def generate_purged_walk_forward_splits(
     Purge & feature-horizon invariants:
     - All features consumed by downstream models MUST use data ``<= signal_date``
       (i.e. ``<= entry_session - 1`` for next-session-open entry).
+    - Tail rows emitted by the labeler with ``label_status == 'insufficient_future_window'``
+      and null ``window_end_date`` are excluded from fold construction (preserving original
+      positional indices in ``samples``) and counted in ``excluded_immature_count`` rather
+      than failing or entering any label denominator. Any other null ``window_end_date``
+      (or null when ``status_col`` is absent) still raises ``ValueError``.
     - For every fold with test window ``[test_start_sidx, test_end_sidx]``, any training row
       whose forward label interval ``[signal_sidx, label_end_sidx]`` overlaps the test window
       (``label_end_sidx >= test_start_sidx``) is **purged** from training.
@@ -74,23 +81,49 @@ def generate_purged_walk_forward_splits(
 
     sig_dates = pd.to_datetime(samples[signal_date_col], errors="coerce").dt.date
     end_dates = pd.to_datetime(samples[label_end_col], errors="coerce").dt.date
-    if sig_dates.isna().any() or end_dates.isna().any():
-        raise ValueError(f"{signal_date_col!r} and {label_end_col!r} must not contain null dates")
+    if sig_dates.isna().any():
+        raise ValueError(f"{signal_date_col!r} must not contain null dates")
 
     missing_sig = set(sig_dates) - set(session_to_idx)
     if missing_sig:
         raise ValueError(f"signal dates missing from session_dates: {sorted(missing_sig)[:5]}")
-    missing_end = set(end_dates) - set(session_to_idx)
+
+    null_end_mask = end_dates.isna().to_numpy(dtype=bool)
+    if null_end_mask.any():
+        if status_col in samples.columns:
+            status_vals = samples[status_col].fillna("").astype(str).to_numpy()
+            immature_mask = null_end_mask & (status_vals == "insufficient_future_window")
+        else:
+            immature_mask = np.zeros(len(samples), dtype=bool)
+        unexpected_null_end = null_end_mask & (~immature_mask)
+        if unexpected_null_end.any():
+            raise ValueError(
+                f"{label_end_col!r} must not contain null dates except rows with "
+                f"{status_col!r} == 'insufficient_future_window' "
+                f"(found {int(unexpected_null_end.sum())} unexpected null row(s))"
+            )
+    else:
+        immature_mask = np.zeros(len(samples), dtype=bool)
+
+    excluded_immature_count = int(immature_mask.sum())
+    eligible_mask = ~immature_mask
+    if not eligible_mask.any():
+        return []
+
+    eligible_end_dates = end_dates[eligible_mask]
+    missing_end = set(eligible_end_dates) - set(session_to_idx)
     if missing_end:
         raise ValueError(f"label end dates missing from session_dates: {sorted(missing_end)[:5]}")
 
     sig_sidx = np.array([session_to_idx[d] for d in sig_dates], dtype="int64")
-    end_sidx = np.array([session_to_idx[d] for d in end_dates], dtype="int64")
-    if (end_sidx < sig_sidx).any():
+    end_sidx = np.full(len(samples), -1, dtype="int64")
+    end_sidx[eligible_mask] = np.array([session_to_idx[d] for d in eligible_end_dates], dtype="int64")
+    if (end_sidx[eligible_mask] < sig_sidx[eligible_mask]).any():
         raise ValueError(f"{label_end_col!r} cannot precede {signal_date_col!r}")
 
-    min_s = int(sig_sidx.min())
-    max_s = int(sig_sidx.max())
+    # Anchor folds on rows with matured/known window_end_date so immature tail rows do not shrink the last fold.
+    min_s = int(sig_sidx[eligible_mask].min())
+    max_s = int(sig_sidx[eligible_mask].max())
     total_span = max_s - min_s + 1
     needed = min_train_sessions + test_sessions * n_splits
     if total_span < needed:
@@ -99,7 +132,7 @@ def generate_purged_walk_forward_splits(
             f"+ {n_splits} * test_sessions={test_sessions} ({needed} required)"
         )
 
-    # Anchor folds backwards from the end of the session span so the newest fold ends at max_s.
+    # Anchor folds backwards from the end of the eligible session span so the newest fold ends at max_s.
     first_test_start = max_s - test_sessions * n_splits + 1
     all_positions = np.arange(len(samples), dtype="int64")
     folds: list[WalkForwardFold] = []
@@ -108,15 +141,15 @@ def generate_purged_walk_forward_splits(
         test_start = first_test_start + fold_id * test_sessions
         test_end = test_start + test_sessions - 1
         train_start = min_s if expanding else max(min_s, test_start - min_train_sessions)
-        raw_train_mask = (sig_sidx >= train_start) & (sig_sidx < test_start)
+        raw_train_mask = eligible_mask & (sig_sidx >= train_start) & (sig_sidx < test_start)
         overlap_mask = raw_train_mask & (end_sidx >= test_start)
         embargo_diag_mask = (
-            (sig_sidx > test_end) & (sig_sidx <= test_end + embargo_sessions)
+            eligible_mask & (sig_sidx > test_end) & (sig_sidx <= test_end + embargo_sessions)
             if embargo_sessions > 0
             else np.zeros(len(samples), dtype=bool)
         )
         train_mask = raw_train_mask & (~overlap_mask)
-        test_mask = (sig_sidx >= test_start) & (sig_sidx <= test_end)
+        test_mask = eligible_mask & (sig_sidx >= test_start) & (sig_sidx <= test_end)
 
         train_idx = all_positions[train_mask]
         test_idx = all_positions[test_mask]
@@ -135,6 +168,7 @@ def generate_purged_walk_forward_splits(
                 purged_count=int(overlap_mask.sum()),
                 post_test_embargo_window_count=int(embargo_diag_mask.sum()),
                 embargo_applied=False,
+                excluded_immature_count=excluded_immature_count,
             )
         )
     return folds
@@ -165,12 +199,13 @@ def evaluate_surge_folds(
     Every outcome rate and median uses the **exact same valid complete-label denominator**
     (``barrier_label`` non-null, and ``label_status`` starting with ``'complete_'`` when
     present). Incomplete/unlabeled triggered signals are tracked separately via
-    ``test_incomplete_count`` and never treated as negative outcomes.
+    ``test_incomplete_count``, and immature tail rows excluded prior to fold creation are
+    reported via ``excluded_immature_count``. Neither is treated as a negative outcome.
     """
     cols = [
         "fold_id", "train_start_date", "train_end_date", "test_start_date", "test_end_date",
         "train_n", "train_valid_label_count", "test_n", "purged_count",
-        "post_test_embargo_window_count", "embargo_applied",
+        "post_test_embargo_window_count", "embargo_applied", "excluded_immature_count",
         "train_baseline_upper_rate",
         "test_signal_count", "test_valid_label_count", "test_incomplete_count",
         "test_valid_label_coverage",
@@ -240,6 +275,7 @@ def evaluate_surge_folds(
             "purged_count": fold.purged_count,
             "post_test_embargo_window_count": fold.post_test_embargo_window_count,
             "embargo_applied": fold.embargo_applied,
+            "excluded_immature_count": fold.excluded_immature_count,
             "train_baseline_upper_rate": base_rate,
             "test_signal_count": sig_n,
             "test_valid_label_count": valid_n,

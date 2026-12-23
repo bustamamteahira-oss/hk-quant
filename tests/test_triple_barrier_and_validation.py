@@ -270,3 +270,78 @@ def test_evaluate_surge_folds_uses_unified_complete_label_denominator():
     )
     assert abs(float(rate_sum) - 1.0) < 1e-9
 
+
+def test_walk_forward_excludes_real_triple_barrier_immature_tail_and_rejects_unexpected_nulls():
+    cal = HKEXCalendar()
+    sessions = cal.sessions_in_range(date(2025, 1, 2), date(2025, 4, 30))[:45]
+    # Monotonic rally every 10th bar so real Triple-Barrier produces both complete and tail immature rows.
+    rows = [
+        (
+            d,
+            1.00,
+            1.35 if i % 10 == 5 else 1.05,
+            0.98,
+            1.02,
+            10000,
+        )
+        for i, d in enumerate(sessions)
+    ]
+    tb = build_triple_barrier_labels(
+        _bars_from_tuples("00001", rows),
+        horizons=(5,),
+        profit_take=0.30,
+        stop_loss=-0.15,
+        adjustment_type="tr_verified",
+        calendar=cal,
+        min_window_coverage=1.0,
+    )
+    immature_rows = tb[tb["window_end_date"].isna()]
+    assert len(immature_rows) == 5
+    assert (immature_rows["label_status"] == "insufficient_future_window").all()
+
+    tb["signal_triggered"] = True
+    # Shuffle slightly to verify positional index alignment after exclusion.
+    tb_shuffled = tb.sample(frac=1.0, random_state=7).reset_index(drop=True)
+
+    folds = generate_purged_walk_forward_splits(
+        tb_shuffled,
+        sessions,
+        n_splits=1,
+        min_train_sessions=25,
+        test_sessions=10,
+        embargo_sessions=3,
+    )
+    assert len(folds) == 1
+    fold = folds[0]
+    assert fold.excluded_immature_count == 5
+    tr = tb_shuffled.iloc[fold.train_indices]
+    te = tb_shuffled.iloc[fold.test_indices]
+    assert tr["window_end_date"].notna().all()
+    assert te["window_end_date"].notna().all()
+    assert (tr["label_status"] != "insufficient_future_window").all()
+    assert (te["label_status"] != "insufficient_future_window").all()
+    assert tr["window_end_date"].max() < fold.test_start_date
+    assert fold.test_end_date == sessions[39]
+    assert len(te) == 10
+
+    metrics = evaluate_surge_folds(tb_shuffled, folds)
+    assert int(metrics.iloc[0]["excluded_immature_count"]) == 5
+    assert int(metrics.iloc[0]["test_signal_count"]) == 10
+    assert int(metrics.iloc[0]["test_valid_label_count"]) == 10
+    assert int(metrics.iloc[0]["test_incomplete_count"]) == 0
+
+    # All-immature input returns [] cleanly.
+    assert generate_purged_walk_forward_splits(immature_rows, sessions, n_splits=1, min_train_sessions=1, test_sessions=1) == []
+
+    # Corrupted null window_end_date on a non-immature row still fails closed.
+    bad_complete = tb_shuffled.copy()
+    first_complete_idx = bad_complete.index[bad_complete["label_status"] == "complete_tr_verified"][0]
+    bad_complete.loc[first_complete_idx, "window_end_date"] = None
+    with pytest.raises(ValueError, match="unexpected null"):
+        generate_purged_walk_forward_splits(bad_complete, sessions, n_splits=1, min_train_sessions=25, test_sessions=10)
+
+    # Missing label_status column cannot prove null window_end_date is immature -> fails closed.
+    with pytest.raises(ValueError, match="unexpected null"):
+        generate_purged_walk_forward_splits(
+            tb_shuffled.drop(columns=["label_status"]), sessions, n_splits=1, min_train_sessions=25, test_sessions=10
+        )
