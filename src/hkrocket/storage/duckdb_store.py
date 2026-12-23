@@ -1514,3 +1514,61 @@ class DuckDBStore:
             self.conn.execute("ROLLBACK")
             raise
         return len(frame)
+
+    def replace_adjusted_daily_bars_scope(
+        self,
+        frame: pd.DataFrame,
+        *,
+        adjustment_type: str = "tr_verified",
+        source: str = "canonical",
+        policy_version: str = "policy_v2",
+    ) -> int:
+        """Transactionally replace one non-raw adjusted slice in ``daily_bars``."""
+        norm_adj = (adjustment_type or "").strip().lower()
+        if not norm_adj or norm_adj == "raw":
+            raise ValueError("replace_adjusted_daily_bars_scope refuses empty or 'raw' adjustment_type")
+        norm_policy = normalize_policy_version(source, policy_version)
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        columns = [
+            "stock_code", "trade_date", "open", "high", "low", "close",
+            "volume", "amount", "turnover_rate", "adjustment_type",
+            "source", "pulled_at", "provider_used", "currency", "policy_version",
+        ]
+        self.conn.execute("BEGIN TRANSACTION")
+        try:
+            self.conn.execute(
+                "DELETE FROM daily_bars WHERE source = ? AND adjustment_type = ? "
+                "AND COALESCE(policy_version, '') = ?",
+                [source, norm_adj, norm_policy],
+            )
+            inserted = 0
+            if not frame.empty:
+                data = frame.copy()
+                data["trade_date"] = pd.to_datetime(data["trade_date"]).dt.date
+                data["adjustment_type"] = norm_adj
+                data["source"] = source
+                data["policy_version"] = norm_policy
+                if "pulled_at" not in data.columns:
+                    data["pulled_at"] = now
+                else:
+                    data["pulled_at"] = data["pulled_at"].fillna(now)
+                if "currency" not in data.columns:
+                    data["currency"] = "HKD"
+                if "provider_used" not in data.columns:
+                    data["provider_used"] = "tr_verified_qfq"
+                data = data.drop_duplicates(["stock_code", "trade_date"], keep="last").reset_index(drop=True)
+                data = data[columns]
+                self.conn.register("_adj_daily_bars_df", data)
+                try:
+                    cols_sql = ", ".join(columns)
+                    self.conn.execute(
+                        f"INSERT INTO daily_bars ({cols_sql}) SELECT {cols_sql} FROM _adj_daily_bars_df"
+                    )
+                finally:
+                    self.conn.unregister("_adj_daily_bars_df")
+                inserted = int(len(data))
+            self.conn.execute("COMMIT")
+            return inserted
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise

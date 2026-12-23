@@ -21,18 +21,106 @@ def _settings(tmp_path):
     )()
 
 
-def test_parse_sina_factor_js_ignores_trailing_comment_and_1900_anchor():
+def test_parse_sina_factor_js_preserves_1900_anchor_and_ignores_trailing_comment():
     raw_js = (
-        'var hk08218hfq={"total":3,"data":['
-        '{"d":"2020-08-03", "f":"0.2", "c":"0"},'
-        '{"d":"2015-07-15", "f":"4", "c":"0"},'
-        '{"d":"1900-01-01", "f":"1", "c":"0"}]}\n'
+        'var hk08218qfq={"total":3,"data":['
+        '{"d":"2020-08-03", "f":"1"},'
+        '{"d":"2015-07-15", "f":"20"},'
+        '{"d":"1900-01-01", "f":"5"}]}\n'
         "/* base64 comment tail */"
     )
-    df = parse_sina_factor_js(raw_js, "08218", kind="hfq")
-    assert len(df) == 2
-    assert df["ex_date"].tolist() == [date(2015, 7, 15), date(2020, 8, 3)]
-    assert abs(df.iloc[1]["split_ratio"] - 0.05) < 1e-9
+    df = parse_sina_factor_js(raw_js, "08218", kind="qfq")
+    assert len(df) == 3
+    assert df["ex_date"].tolist() == [date(1900, 1, 1), date(2015, 7, 15), date(2020, 8, 3)]
+    assert df["action_type"].tolist() == ["qfq_anchor", "qfq_factor", "qfq_factor"]
+    assert pd.isna(df.iloc[0]["split_ratio"])
+    assert abs(df.iloc[1]["split_ratio"] - 4.0) < 1e-9
+    assert abs(df.iloc[2]["split_ratio"] - 0.05) < 1e-9
+
+
+def test_sync_sina_factors_local_dir_offline(tmp_path):
+    from hkrocket.ingestion.reconcile import sync_sina_factors
+
+    settings = _settings(tmp_path)
+    factor_dir = tmp_path / "sina_factors"
+    factor_dir.mkdir(parents=True)
+    (factor_dir / "08218_qfq.js").write_text(
+        'var hk08218qfq={"total":3,"data":['
+        '{"d":"2020-08-03","f":"1"},'
+        '{"d":"2015-07-15","f":"20"},'
+        '{"d":"1900-01-01","f":"5"}]}\n/* tail */',
+        encoding="utf-8",
+    )
+    (factor_dir / "08218_hfq.js").write_text(
+        'var hk08218hfq={"total":2,"data":['
+        '{"d":"2020-08-03","f":"0.2","c":"0"},'
+        '{"d":"1900-01-01","f":"1","c":"0"}]}',
+        encoding="utf-8",
+    )
+    (factor_dir / "00700_qfq.js").write_text(
+        'var hk00700qfq={"total":1,"data":[{"d":"1900-01-01","f":"1"}]}',
+        encoding="utf-8",
+    )
+    (factor_dir / "ignore_me.js").write_text("var x=1;", encoding="utf-8")
+
+    dry = sync_sina_factors(settings, local_dir=factor_dir, dry_run=True)
+    assert dry["files_matched"] == 3 and dry["securities"] == 2
+
+    res = sync_sina_factors(settings, stock_codes=["08218"], local_dir=factor_dir)
+    assert res["mode"] == "local_dir"
+    assert res["securities"] == 1
+    assert res["files_processed"] == 2
+    assert res["events_saved"] == 5
+    assert res["failed"] == 0
+
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        ca = store.query_df(
+            "SELECT stock_code, action_type, raw_factor FROM corporate_action_events ORDER BY stock_code, action_type, ex_date"
+        )
+        assert set(ca["stock_code"]) == {"08218"}
+        assert sorted(ca["action_type"].tolist()) == [
+            "hfq_anchor", "hfq_factor", "qfq_anchor", "qfq_factor", "qfq_factor",
+        ]
+
+
+def test_reconcile_blocks_zero_volume_non_positive_ohlc_fallback_placeholder(tmp_path):
+    settings = _settings(tmp_path)
+    d_bad = date(2026, 1, 5)
+    d_hkex = date(2026, 1, 6)
+    d_good = date(2026, 1, 7)
+
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        store.save_universe(
+            pd.DataFrame({
+                "stock_code": ["00864"], "name": ["WING LEE"], "board": ["Main Board"],
+                "instrument_type": ["ordinary_candidate"], "board_lot": pd.Series([2000], dtype="Int64"),
+                "currency": ["HKD"],
+            }),
+            date(2026, 12, 21), "hkex_securities_list", "current_survivors_backfill",
+        )
+        sn_bars = pd.DataFrame([
+            # Classic Sina placeholder row: O=H=L=0, close>0, volume=0 -> must be blocked.
+            {"stock_code": "00864", "trade_date": d_bad, "open": 0.0, "high": 0.0, "low": 0.0, "close": 0.43, "volume": 0, "amount": 0.0, "turnover_rate": None},
+            # Day where Sina has placeholder, but HKEX official has close>0 and NULL O/H/L (valid nominal day).
+            {"stock_code": "00864", "trade_date": d_hkex, "open": 0.0, "high": 0.0, "low": 0.0, "close": 0.43, "volume": 0, "amount": 0.0, "turnover_rate": None},
+            # Normal valid day.
+            {"stock_code": "00864", "trade_date": d_good, "open": 0.43, "high": 0.45, "low": 0.42, "close": 0.44, "volume": 4000, "amount": 1760.0, "turnover_rate": None},
+        ])
+        hk_bars = pd.DataFrame([
+            {"stock_code": "00864", "trade_date": d_hkex, "open": None, "high": None, "low": None, "close": 0.43, "volume": 0, "amount": 0.0, "turnover_rate": None},
+        ])
+        store.save_bars(sn_bars, "akshare_sina", "raw", provider_used="akshare_sina", currency="HKD")
+        store.save_bars(hk_bars, "hkex_daily_quotations", "raw", provider_used="hkex_daily_quotations", currency="HKD")
+
+    reconcile_bars(settings, stock_codes=["00864"], policy_version="policy_v2", build_canonical=True, report_tag="ph")
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        canon = store.query_df(
+            "SELECT trade_date, primary_provider, close FROM canonical_daily_bars WHERE policy_version='policy_v2' ORDER BY trade_date"
+        )
+        canon["trade_date"] = pd.to_datetime(canon["trade_date"]).dt.date
+        assert canon["trade_date"].tolist() == [d_hkex, d_good]
+        assert canon.iloc[0]["primary_provider"] == "hkex_daily_quotations"
+        assert canon.iloc[1]["primary_provider"] == "akshare_sina"
 
 
 def test_provider_daily_bars_are_immutable_across_providers_and_reconcile_conflicts(tmp_path):
