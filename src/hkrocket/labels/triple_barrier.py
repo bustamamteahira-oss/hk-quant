@@ -59,16 +59,29 @@ def compute_triple_barrier_for_security(
     - Forward window spans strictly ``[entry_session, entry_session + horizon - 1]``.
     - Windows failing coverage (``< min_window_coverage``), session gap, or price validity
       are excluded from ``complete_*`` (``barrier_label=None``, ``gross_return=NaN``).
-    - Outcomes:
-      - ``upper_hit`` (``barrier_label=1``): ``high >= entry * (1 + profit_take)`` strictly first.
-      - ``lower_hit`` (``barrier_label=0``): ``low <= entry * (1 + stop_loss)`` strictly first.
-      - ``ambiguous_same_day`` (``barrier_label=0``, ``is_ambiguous=True``): both barriers
-        touched on the same daily bar (daily OHLC cannot determine intraday ordering;
-        conservatively labeled ``0`` with ``gross_return = stop_loss``).
+    - Outcomes (checked chronologically: **opening gap first**, then intraday range):
+      - Opening gap above upper (``open >= entry * (1 + profit_take)``): definite
+        ``upper_hit`` (``barrier_label=1``, ``is_ambiguous=False``) at actual ``open``
+        (``gross_return = open / entry - 1``), even if the bar later drops below ``stop_loss``.
+      - Opening gap below lower (``open <= entry * (1 + stop_loss)``): definite
+        ``lower_hit`` (``barrier_label=0``, ``is_ambiguous=False``) at actual ``open``
+        (``gross_return = open / entry - 1`` — reflects real gap-through price path rather
+        than clamping to ``stop_loss``; still excludes commissions/taxes/slippage), even if
+        the bar later rallies above ``profit_take``.
+      - Otherwise (``open`` strictly inside ``(lower, upper)``):
+        - ``ambiguous_same_day`` (``barrier_label=0``, ``is_ambiguous=True``): both barriers
+          touched intraday on the same daily bar (conservatively labeled ``0`` with
+          ``gross_return = stop_loss``).
+        - ``upper_hit`` (``barrier_label=1``): ``high >= upper`` only (``gross_return = profit_take``).
+        - ``lower_hit`` (``barrier_label=0``): ``low <= lower`` only (``gross_return = stop_loss``).
       - ``timeout`` (``barrier_label=0``): neither barrier touched within horizon; exits at
         last bar ``close`` in window (``gross_return = close / entry - 1``).
     - ``upper_hit_any`` records whether the upside surge barrier was touched anywhere in the
       window regardless of whether ``stop_loss`` occurred earlier or on the same day.
+    - All features paired with these labels MUST only use data ``<= signal_date``
+      (i.e. ``<= entry_session - 1``) to prevent T0 look-ahead.
+    - Note: ``gross_return`` reflects idealized barrier touch prices (or actual ``open`` on
+      gap-through bars), NOT executable net backtest returns.
     """
     pt = float(profit_take)
     sl = float(stop_loss)
@@ -197,6 +210,7 @@ def compute_triple_barrier_for_security(
 
             win_sidx = sidx_arr[start_p:end_p]
             win_dates = date_values[start_p:end_p]
+            win_opens = opens[start_p:end_p]
             win_highs = highs[start_p:end_p]
             win_lows = lows[start_p:end_p]
             win_closes = closes[start_p:end_p]
@@ -212,9 +226,11 @@ def compute_triple_barrier_for_security(
                     continue
 
             prices_valid = (
-                np.isfinite(win_highs).all()
+                np.isfinite(win_opens).all()
+                and np.isfinite(win_highs).all()
                 and np.isfinite(win_lows).all()
                 and np.isfinite(win_closes).all()
+                and (win_opens > 0).all()
                 and (win_highs > 0).all()
                 and (win_lows > 0).all()
                 and (win_closes > 0).all()
@@ -241,30 +257,47 @@ def compute_triple_barrier_for_security(
             is_ambig_arr[i] = False
 
             if up_idx is not None and (dn_idx is None or up_idx < dn_idx):
+                touch_open = float(win_opens[up_idx])
+                ex_px = max(upper_level, touch_open) if (up_idx > 0 and touch_open >= upper_level) else upper_level
                 outcomes[i] = "upper_hit"
                 barrier_labels[i] = 1.0
                 first_touch_dates[i] = win_dates[up_idx]
                 exit_dates[i] = win_dates[up_idx]
-                exit_prices[i] = upper_level
+                exit_prices[i] = ex_px
                 holding_sessions[i] = float(int(win_sidx[up_idx]) - e_sidx + 1)
-                gross_returns[i] = pt
+                gross_returns[i] = float(ex_px / e_price - 1.0) if ex_px != upper_level else pt
             elif dn_idx is not None and (up_idx is None or dn_idx < up_idx):
+                touch_open = float(win_opens[dn_idx])
+                ex_px = min(lower_level, touch_open) if (dn_idx > 0 and touch_open <= lower_level) else lower_level
                 outcomes[i] = "lower_hit"
                 barrier_labels[i] = 0.0
                 first_touch_dates[i] = win_dates[dn_idx]
                 exit_dates[i] = win_dates[dn_idx]
-                exit_prices[i] = lower_level
+                exit_prices[i] = ex_px
                 holding_sessions[i] = float(int(win_sidx[dn_idx]) - e_sidx + 1)
-                gross_returns[i] = sl
+                gross_returns[i] = float(ex_px / e_price - 1.0) if ex_px != lower_level else sl
             elif up_idx is not None and dn_idx is not None and up_idx == dn_idx:
-                outcomes[i] = "ambiguous_same_day"
-                barrier_labels[i] = 0.0
-                is_ambig_arr[i] = True
+                touch_open = float(win_opens[up_idx])
                 first_touch_dates[i] = win_dates[up_idx]
                 exit_dates[i] = win_dates[up_idx]
-                exit_prices[i] = lower_level
                 holding_sessions[i] = float(int(win_sidx[up_idx]) - e_sidx + 1)
-                gross_returns[i] = sl
+                # Opening gap outside either barrier chronologically precedes intraday range.
+                if up_idx > 0 and touch_open >= upper_level:
+                    outcomes[i] = "upper_hit"
+                    barrier_labels[i] = 1.0
+                    exit_prices[i] = touch_open
+                    gross_returns[i] = float(touch_open / e_price - 1.0)
+                elif up_idx > 0 and touch_open <= lower_level:
+                    outcomes[i] = "lower_hit"
+                    barrier_labels[i] = 0.0
+                    exit_prices[i] = touch_open
+                    gross_returns[i] = float(touch_open / e_price - 1.0)
+                else:
+                    outcomes[i] = "ambiguous_same_day"
+                    barrier_labels[i] = 0.0
+                    is_ambig_arr[i] = True
+                    exit_prices[i] = lower_level
+                    gross_returns[i] = sl
             else:
                 outcomes[i] = "timeout"
                 barrier_labels[i] = 0.0

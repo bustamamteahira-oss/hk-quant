@@ -148,3 +148,125 @@ def test_purged_walk_forward_prevents_label_overlap_and_evaluates_gross_surge():
     assert len(metrics) == 2
     assert (metrics["test_upper_hit_rate"] > metrics["train_baseline_upper_rate"]).all()
     assert (metrics["lift_vs_train_baseline"] > 1.0).all()
+    assert (metrics["embargo_applied"] == False).all()  # noqa: E712
+    assert "post_test_embargo_window_count" in metrics.columns
+
+
+def test_triple_barrier_opening_gap_through_precedes_ambiguous_and_uses_open_price():
+    cal = HKEXCalendar()
+    sessions = cal.sessions_in_range(date(2026, 11, 2), date(2026, 11, 20))
+    # Entry on session[1] at open=1.00; pt=+0.30 (1.30), sl=-0.15 (0.85), horizon=4
+    # A: opens at 0.45 (-55%), rallies intraday to 1.35 (+35%) -> definite lower_hit at 0.45 (NOT ambiguous)
+    gap_dn_rally = [
+        (sessions[0], 1.00, 1.00, 1.00, 1.00, 10000),
+        (sessions[1], 1.00, 1.05, 0.98, 1.02, 10000),
+        (sessions[2], 0.45, 1.35, 0.40, 1.10, 10000),
+        (sessions[3], 1.10, 1.12, 1.05, 1.08, 10000),
+        (sessions[4], 1.08, 1.10, 1.05, 1.07, 10000),
+    ]
+    # B: opens at 1.60 (+60%), drops intraday to 0.80 (-20%) -> definite upper_hit at 1.60 (NOT ambiguous)
+    gap_up_drop = [
+        (sessions[0], 1.00, 1.00, 1.00, 1.00, 10000),
+        (sessions[1], 1.00, 1.05, 0.98, 1.02, 10000),
+        (sessions[2], 1.60, 1.70, 0.80, 0.90, 10000),
+        (sessions[3], 0.90, 0.95, 0.88, 0.92, 10000),
+        (sessions[4], 0.92, 0.95, 0.90, 0.91, 10000),
+    ]
+    # C: opens at 0.45 (-55%), never returns above 0.50 -> lower_hit with actual -0.55 gross_return
+    gap_dn_flat = [
+        (sessions[0], 1.00, 1.00, 1.00, 1.00, 10000),
+        (sessions[1], 1.00, 1.05, 0.98, 1.02, 10000),
+        (sessions[2], 0.45, 0.50, 0.40, 0.48, 10000),
+        (sessions[3], 0.48, 0.50, 0.46, 0.47, 10000),
+        (sessions[4], 0.47, 0.49, 0.45, 0.46, 10000),
+    ]
+    bars = pd.concat([
+        _bars_from_tuples("00001", gap_dn_rally),
+        _bars_from_tuples("00002", gap_up_drop),
+        _bars_from_tuples("00003", gap_dn_flat),
+    ], ignore_index=True)
+
+    tb = build_triple_barrier_labels(
+        bars, horizons=(4,), profit_take=0.30, stop_loss=-0.15,
+        adjustment_type="tr_verified", calendar=cal, min_window_coverage=1.0,
+    )
+    first = tb[tb["signal_date"] == sessions[0]].set_index("stock_code")
+    assert first.loc["00001", "barrier_outcome"] == "lower_hit"
+    assert int(first.loc["00001", "barrier_label"]) == 0
+    assert bool(first.loc["00001", "is_ambiguous"]) is False
+    assert bool(first.loc["00001", "upper_hit_any"]) is True
+    assert abs(float(first.loc["00001", "gross_return"]) - (-0.55)) < 1e-9
+
+    assert first.loc["00002", "barrier_outcome"] == "upper_hit"
+    assert int(first.loc["00002", "barrier_label"]) == 1
+    assert bool(first.loc["00002", "is_ambiguous"]) is False
+    assert abs(float(first.loc["00002", "gross_return"]) - 0.60) < 1e-9
+
+    assert first.loc["00003", "barrier_outcome"] == "lower_hit"
+    assert abs(float(first.loc["00003", "gross_return"]) - (-0.55)) < 1e-9
+
+
+def test_evaluate_surge_folds_uses_unified_complete_label_denominator():
+    cal = HKEXCalendar()
+    sessions = cal.sessions_in_range(date(2025, 1, 2), date(2025, 4, 30))
+    # Train: 20 sessions (10 valid labels, 5 upper_hit -> base_rate=0.5); Test: 5 triggered signals (3 valid, 2 incomplete)
+    rows = []
+    for i in range(40):
+        rows.append({
+            "stock_code": "00001",
+            "signal_date": sessions[i],
+            "window_end_date": sessions[i + 5],
+            "signal_triggered": False,
+            "barrier_label": 1 if i % 2 == 0 else 0,
+            "label_status": "complete_tr_verified",
+            "barrier_outcome": "upper_hit" if i % 2 == 0 else "timeout",
+            "upper_hit_any": i % 2 == 0,
+            "mfe": 0.35 if i % 2 == 0 else 0.05,
+            "mae": -0.05,
+            "holding_sessions": 3,
+        })
+    test_specs = [
+        (1, "complete_tr_verified", "upper_hit", True, 0.40, -0.02, 2),
+        (0, "complete_tr_verified", "lower_hit", True, 0.31, -0.18, 4),
+        (0, "complete_tr_verified", "timeout", False, 0.12, -0.04, 5),
+        (None, "insufficient_future_window", "not_evaluated", None, None, None, None),
+        (None, "incomplete_window_coverage", "not_evaluated", None, None, None, None),
+    ]
+    for k, (lbl, st, outc, uany, mfe, mae, hs) in enumerate(test_specs):
+        rows.append({
+            "stock_code": "00001",
+            "signal_date": sessions[40 + k],
+            "window_end_date": sessions[45 + k],
+            "signal_triggered": True,
+            "barrier_label": lbl,
+            "label_status": st,
+            "barrier_outcome": outc,
+            "upper_hit_any": uany,
+            "mfe": mfe,
+            "mae": mae,
+            "holding_sessions": hs,
+        })
+    df = pd.DataFrame(rows)
+    folds = generate_purged_walk_forward_splits(
+        df, sessions, n_splits=1, min_train_sessions=30, test_sessions=5, embargo_sessions=3,
+    )
+    res = evaluate_surge_folds(df, folds)
+    row = res.iloc[0]
+    assert int(row["test_signal_count"]) == 5
+    assert int(row["test_valid_label_count"]) == 3
+    assert int(row["test_incomplete_count"]) == 2
+    assert abs(float(row["test_valid_label_coverage"]) - 0.6) < 1e-9
+    # Denominator is strictly 3 valid labels for ALL rates:
+    assert abs(float(row["test_upper_hit_rate"]) - 1.0 / 3.0) < 1e-9
+    assert abs(float(row["test_upper_hit_any_rate"]) - 2.0 / 3.0) < 1e-9
+    assert abs(float(row["test_lower_hit_rate"]) - 1.0 / 3.0) < 1e-9
+    assert abs(float(row["test_timeout_rate"]) - 1.0 / 3.0) < 1e-9
+    assert abs(float(row["test_ambiguous_rate"]) - 0.0) < 1e-9
+    rate_sum = (
+        row["test_upper_hit_rate"]
+        + row["test_lower_hit_rate"]
+        + row["test_ambiguous_rate"]
+        + row["test_timeout_rate"]
+    )
+    assert abs(float(rate_sum) - 1.0) < 1e-9
+

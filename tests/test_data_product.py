@@ -149,3 +149,66 @@ def test_cli_build_triple_barrier_and_export_data_product(tmp_path, monkeypatch)
         assert int(tb.iloc[0]["barrier_label"]) == 1
     assert (tmp_path / "dp" / "vtest" / "manifest.json").exists()
     assert (tmp_path / "dp" / "vtest" / "daily_bars_tr_verified.parquet").exists()
+
+
+def test_export_data_product_rejects_traversal_versions(tmp_path):
+    settings = _settings(tmp_path)
+    out_root = tmp_path / "dist" / "hk_market_data"
+    for bad in ("", "   ", ".", "..", "...", "._-"):
+        with pytest.raises(ValueError, match="Invalid data product version tag"):
+            export_data_product(settings, output_dir=out_root, version=bad, overwrite=True)
+    assert not out_root.exists()
+
+
+def test_export_data_product_atomic_overwrite_and_allow_missing_tr_readme(tmp_path):
+    settings = _settings(tmp_path)
+    out_root = tmp_path / "dist" / "hk_market_data"
+    d1 = date(2026, 12, 14)
+    cal = HKEXCalendar()
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        store.save_universe(
+            pd.DataFrame({
+                "stock_code": ["00005"], "name": ["HSBC"], "board": ["Main Board"],
+                "instrument_type": ["ordinary_candidate"], "board_lot": pd.Series([400], dtype="Int64"),
+                "currency": ["HKD"],
+            }),
+            date(2026, 12, 21), "hkex_securities_list", "current_survivors_backfill",
+        )
+        store.save_trading_calendar(cal.build_calendar_frame(d1, d1))
+        store.save_bars(
+            pd.DataFrame([{
+                "stock_code": "00005", "trade_date": d1,
+                "open": 100.0, "high": 102.0, "low": 99.0, "close": 100.0,
+                "volume": 10000, "amount": 1000000.0, "turnover_rate": 0.1,
+            }]),
+            "canonical", "raw", provider_used="tencent_finance", currency="HKD", policy_version="policy_v2",
+        )
+
+    # First export WITH audit CSV creates tr_verified_coverage.parquet.
+    settings.reports_dir.mkdir(parents=True, exist_ok=True)
+    audit_csv = settings.reports_dir / "tr_verified_adjustment_policy_v2.csv"
+    pd.DataFrame([{"stock_code": "00005", "tr_status": "adjusted_qfq", "raw_rows": 1, "adjusted_rows": 1}]).to_csv(
+        audit_csv, index=False
+    )
+    export_data_product(
+        settings, output_dir=out_root, version="vraw", policy_version="policy_v2",
+        require_tr_verified=False,
+    )
+    bundle = out_root / "vraw"
+    assert (bundle / "tr_verified_coverage.parquet").exists()
+    assert not (bundle / "daily_bars_tr_verified.parquet").exists()
+    readme_raw = (bundle / "README.md").read_text(encoding="utf-8")
+    assert "daily_bars_tr_verified.parquet" not in readme_raw
+    manifest_raw = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest_raw["delisting_status_available"] is False
+
+    # Second export with overwrite=True and NO audit CSV must remove stale tr_verified_coverage.parquet.
+    audit_csv.unlink()
+    export_data_product(
+        settings, output_dir=out_root, version="vraw", policy_version="policy_v2",
+        require_tr_verified=False, overwrite=True,
+    )
+    assert not (bundle / "tr_verified_coverage.parquet").exists()
+    manifest_after = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
+    assert "tr_verified_coverage" not in manifest_after["tables"]
+

@@ -9,7 +9,14 @@ import pandas as pd
 
 @dataclass(frozen=True)
 class WalkForwardFold:
-    """A single purged (and optionally embargoed) chronological walk-forward split."""
+    """A single strictly-forward purged chronological walk-forward split.
+
+    Because training rows always precede ``test_start_date``, overlap leakage is eliminated
+    by **purging** all training rows with ``window_end_date >= test_start_date``.
+    ``post_test_embargo_window_count`` is a **diagnostic count** of post-test samples inside
+    ``[test_end_date + 1, test_end_date + embargo_sessions]`` (it is NOT removed from the
+    prior training set, since forward walk-forward does not train on future data).
+    """
 
     fold_id: int
     train_start_date: date
@@ -19,7 +26,8 @@ class WalkForwardFold:
     train_indices: np.ndarray
     test_indices: np.ndarray
     purged_count: int
-    embargoed_count: int
+    post_test_embargo_window_count: int
+    embargo_applied: bool = False
 
 
 def generate_purged_walk_forward_splits(
@@ -34,16 +42,18 @@ def generate_purged_walk_forward_splits(
     embargo_sessions: int = 20,
     expanding: bool = True,
 ) -> list[WalkForwardFold]:
-    """Generate leak-free Purged Walk-Forward splits indexed on XHKG trading sessions.
+    """Generate leak-free strictly-forward Purged Walk-Forward splits on XHKG sessions.
 
-    Purge invariant:
+    Purge & feature-horizon invariants:
+    - All features consumed by downstream models MUST use data ``<= signal_date``
+      (i.e. ``<= entry_session - 1`` for next-session-open entry).
     - For every fold with test window ``[test_start_sidx, test_end_sidx]``, any training row
       whose forward label interval ``[signal_sidx, label_end_sidx]`` overlaps the test window
-      (``label_end_sidx >= test_start_sidx``) is purged from training.
-    - When ``embargo_sessions > 0`` and a caller uses non-contiguous/post-test rows (not
-      possible in strictly forward walk-forward, included for symmetric safety checks), rows
-      with ``test_end_sidx < signal_sidx <= test_end_sidx + embargo_sessions`` are excluded
-      and counted in ``embargoed_count``.
+      (``label_end_sidx >= test_start_sidx``) is **purged** from training.
+    - Because training strictly precedes ``test_start_sidx``, post-test embargo is not needed
+      to prevent leakage into training; ``post_test_embargo_window_count`` reports how many
+      rows fall in the post-test buffer ``(test_end_sidx, test_end_sidx + embargo_sessions]``
+      purely for diagnostic visibility (``embargo_applied=False``).
     """
     if n_splits < 1:
         raise ValueError("n_splits must be >= 1")
@@ -100,7 +110,7 @@ def generate_purged_walk_forward_splits(
         train_start = min_s if expanding else max(min_s, test_start - min_train_sessions)
         raw_train_mask = (sig_sidx >= train_start) & (sig_sidx < test_start)
         overlap_mask = raw_train_mask & (end_sidx >= test_start)
-        embargo_mask = (
+        embargo_diag_mask = (
             (sig_sidx > test_end) & (sig_sidx <= test_end + embargo_sessions)
             if embargo_sessions > 0
             else np.zeros(len(samples), dtype=bool)
@@ -123,10 +133,18 @@ def generate_purged_walk_forward_splits(
                 train_indices=train_idx,
                 test_indices=test_idx,
                 purged_count=int(overlap_mask.sum()),
-                embargoed_count=int(embargo_mask.sum()),
+                post_test_embargo_window_count=int(embargo_diag_mask.sum()),
+                embargo_applied=False,
             )
         )
     return folds
+
+
+def _valid_label_mask(frame: pd.DataFrame, label_col: str, status_col: str) -> pd.Series:
+    lbl_ok = pd.to_numeric(frame[label_col], errors="coerce").notna()
+    if status_col in frame.columns:
+        lbl_ok = lbl_ok & frame[status_col].fillna("").astype(str).str.startswith("complete_")
+    return lbl_ok
 
 
 def evaluate_surge_folds(
@@ -135,17 +153,27 @@ def evaluate_surge_folds(
     *,
     signal_col: str = "signal_triggered",
     label_col: str = "barrier_label",
+    status_col: str = "label_status",
     outcome_col: str = "barrier_outcome",
     upper_any_col: str = "upper_hit_any",
     mfe_col: str = "mfe",
     mae_col: str = "mae",
     holding_col: str = "holding_sessions",
 ) -> pd.DataFrame:
-    """Summarize gross (pre-cost) upside-surge metrics across purged walk-forward folds."""
+    """Summarize gross (pre-cost) upside-surge metrics across purged walk-forward folds.
+
+    Every outcome rate and median uses the **exact same valid complete-label denominator**
+    (``barrier_label`` non-null, and ``label_status`` starting with ``'complete_'`` when
+    present). Incomplete/unlabeled triggered signals are tracked separately via
+    ``test_incomplete_count`` and never treated as negative outcomes.
+    """
     cols = [
         "fold_id", "train_start_date", "train_end_date", "test_start_date", "test_end_date",
-        "train_n", "test_n", "purged_count", "embargoed_count",
-        "train_baseline_upper_rate", "test_event_count",
+        "train_n", "train_valid_label_count", "test_n", "purged_count",
+        "post_test_embargo_window_count", "embargo_applied",
+        "train_baseline_upper_rate",
+        "test_signal_count", "test_valid_label_count", "test_incomplete_count",
+        "test_valid_label_coverage",
         "test_upper_hit_rate", "test_upper_hit_any_rate",
         "test_lower_hit_rate", "test_ambiguous_rate", "test_timeout_rate",
         "lift_vs_train_baseline", "test_mfe_median", "test_mae_median",
@@ -158,34 +186,41 @@ def evaluate_surge_folds(
     for fold in folds:
         tr = samples.iloc[fold.train_indices]
         te = samples.iloc[fold.test_indices]
-        tr_lbl = pd.to_numeric(tr[label_col], errors="coerce").dropna()
+
+        tr_valid = tr[_valid_label_mask(tr, label_col, status_col)]
+        tr_lbl = pd.to_numeric(tr_valid[label_col], errors="coerce")
         base_rate = float(tr_lbl.mean()) if not tr_lbl.empty else np.nan
 
         if signal_col in te.columns:
-            ev = te[te[signal_col].fillna(False).astype(bool)]
+            ev_all = te[te[signal_col].fillna(False).astype(bool)]
         else:
-            ev = te
-        ev_n = int(len(ev))
-        if ev_n > 0:
-            ev_lbl = pd.to_numeric(ev[label_col], errors="coerce").dropna()
-            upper_rate = float(ev_lbl.mean()) if not ev_lbl.empty else np.nan
+            ev_all = te
+        sig_n = int(len(ev_all))
+        ev_valid = ev_all[_valid_label_mask(ev_all, label_col, status_col)]
+        valid_n = int(len(ev_valid))
+        incomp_n = sig_n - valid_n
+        valid_cov = (valid_n / float(sig_n)) if sig_n > 0 else np.nan
+
+        if valid_n > 0:
+            ev_lbl = pd.to_numeric(ev_valid[label_col], errors="coerce")
+            upper_rate = float(ev_lbl.mean())
             upper_any_rate = (
-                float(ev[upper_any_col].fillna(False).astype(bool).mean())
-                if upper_any_col in ev.columns
+                float(ev_valid[upper_any_col].fillna(False).astype(bool).mean())
+                if upper_any_col in ev_valid.columns
                 else np.nan
             )
-            if outcome_col in ev.columns:
-                out_s = ev[outcome_col].astype(str)
+            if outcome_col in ev_valid.columns:
+                out_s = ev_valid[outcome_col].astype(str)
                 lower_rate = float((out_s == "lower_hit").mean())
                 ambig_rate = float((out_s == "ambiguous_same_day").mean())
                 timeout_rate = float((out_s == "timeout").mean())
             else:
                 lower_rate = ambig_rate = timeout_rate = np.nan
-            mfe_med = float(pd.to_numeric(ev[mfe_col], errors="coerce").median()) if mfe_col in ev.columns else np.nan
-            mae_med = float(pd.to_numeric(ev[mae_col], errors="coerce").median()) if mae_col in ev.columns else np.nan
+            mfe_med = float(pd.to_numeric(ev_valid[mfe_col], errors="coerce").median()) if mfe_col in ev_valid.columns else np.nan
+            mae_med = float(pd.to_numeric(ev_valid[mae_col], errors="coerce").median()) if mae_col in ev_valid.columns else np.nan
             hold_med = (
-                float(pd.to_numeric(ev[holding_col], errors="coerce").median())
-                if holding_col in ev.columns
+                float(pd.to_numeric(ev_valid[holding_col], errors="coerce").median())
+                if holding_col in ev_valid.columns
                 else np.nan
             )
             lift = upper_rate / base_rate if (np.isfinite(base_rate) and base_rate > 0 and np.isfinite(upper_rate)) else np.nan
@@ -200,11 +235,16 @@ def evaluate_surge_folds(
             "test_start_date": fold.test_start_date,
             "test_end_date": fold.test_end_date,
             "train_n": int(len(tr)),
+            "train_valid_label_count": int(len(tr_valid)),
             "test_n": int(len(te)),
             "purged_count": fold.purged_count,
-            "embargoed_count": fold.embargoed_count,
+            "post_test_embargo_window_count": fold.post_test_embargo_window_count,
+            "embargo_applied": fold.embargo_applied,
             "train_baseline_upper_rate": base_rate,
-            "test_event_count": ev_n,
+            "test_signal_count": sig_n,
+            "test_valid_label_count": valid_n,
+            "test_incomplete_count": incomp_n,
+            "test_valid_label_coverage": valid_cov,
             "test_upper_hit_rate": upper_rate,
             "test_upper_hit_any_rate": upper_any_rate,
             "test_lower_hit_rate": lower_rate,
