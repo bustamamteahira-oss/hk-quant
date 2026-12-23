@@ -32,6 +32,7 @@ from .labels.triple_barrier import build_triple_barrier_labels
 from .providers.base import RateLimitError
 from .research.daily_monitor import DEFAULT_TRACKED_RULES, run_daily_scan, update_paper_track
 from .research.event_study import run_event_study, write_event_study_report
+from .research.monte_carlo import run_monte_carlo_search
 from .research.surge_study import run_surge_study
 from .storage.duckdb_store import DuckDBStore, normalize_policy_version
 from .web.server import run_server
@@ -293,6 +294,21 @@ def build_parser() -> argparse.ArgumentParser:
     srv.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080)")
     srv.add_argument("--repo-root", default=None, help="Repository root directory (default: cwd)")
     srv.add_argument("--open", action="store_true", help="Open workbench URL in default browser")
+
+    mc = sub.add_parser(
+        "monte-carlo",
+        help="Run 2-stage leak-free Monte Carlo parameter search (signals x exits) with purged 3-way split",
+    )
+    mc.add_argument("--bundle", required=True, help="Exported HK market data bundle directory")
+    mc.add_argument("--output-dir", default="reports/monte_carlo_latest", help="Output directory for MC reports")
+    mc.add_argument("--n-signals", type=int, default=2000, help="Number of random causal entry signal configs")
+    mc.add_argument("--n-exits", type=int, default=50, help="Number of barrier exit configs (default 50 -> 100k pairs)")
+    mc.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed")
+    mc.add_argument("--min-train-signals", type=int, default=150, help="Minimum valid training signals per trial")
+    mc.add_argument("--top-k", type=int, default=200, help="Top candidates promoted to dedup Val/Test check")
+    mc.add_argument("--cooldown", type=int, default=10, help="Causal cooldown sessions for Stage 2 dedup")
+    mc.add_argument("--train-frac", type=float, default=0.60, help="Chronological train split fraction")
+    mc.add_argument("--val-frac", type=float, default=0.20, help="Chronological validation split fraction")
 
     scan = sub.add_parser("scan", help="Export latest rule-based volume/price candidates")
     scan.add_argument("--source", choices=SOURCE_CHOICES, default=None)
@@ -1043,6 +1059,27 @@ def _run(args: argparse.Namespace) -> int:
         path = settings.reports_dir / "daily_candidates_latest.csv"
         candidates.to_csv(path, index=False)
         print(f"Exported {len(candidates):,} candidates to {path}")
+        return 0
+
+    if args.command == "monte-carlo":
+        res = run_monte_carlo_search(
+            args.bundle,
+            output_dir=args.output_dir,
+            n_signals=args.n_signals,
+            n_exits=args.n_exits,
+            seed=args.seed,
+            min_train_signals=args.min_train_signals,
+            top_k=args.top_k,
+            cooldown_sessions=args.cooldown,
+            train_frac=args.train_frac,
+            val_frac=args.val_frac,
+        )
+        print(
+            f"Monte Carlo finished in {res['elapsed_seconds']}s: "
+            f"{res['n_trials_evaluated']:,}/{res['n_trials_total']:,} evaluated, "
+            f"z_bar={res['bonferroni_z_bar']}, robust_discovered={res['robust_discovered_count']}"
+        )
+        print(f"Report: {res['report_md']}")
         return 0
 
     if args.command == "serve":

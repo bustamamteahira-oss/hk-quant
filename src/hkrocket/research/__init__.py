@@ -1,5 +1,6 @@
 from .daily_monitor import DEFAULT_TRACKED_RULES, run_daily_scan, update_paper_track
 from .event_study import run_event_study, write_event_study_report
+from .monte_carlo import run_monte_carlo_search
 from .surge_study import (
     build_unified_surge_features,
     compute_causal_market_regime,
@@ -15,6 +16,7 @@ __all__ = [
     "update_paper_track",
     "run_event_study",
     "write_event_study_report",
+    "run_monte_carlo_search",
     "WalkForwardFold",
     "generate_purged_walk_forward_splits",
     "evaluate_surge_folds",

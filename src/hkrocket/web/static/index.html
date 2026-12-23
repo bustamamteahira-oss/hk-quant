@@ -287,6 +287,18 @@
             <div class="panel-head"><div><h2>Score Top-K 对照（全局 v1 vs v2）</h2><p>不把全局排名 Top-K 当作独立暴涨策略保障</p></div></div>
             <div class="table-scroll" id="scoreTopkTable"></div>
           </article>
+          <article class="panel table-panel">
+            <div class="panel-head">
+              <div><h2>蒙特卡洛 10 万组参数挖掘（反过拟合 3 段净化切分）</h2><p>仅用训练段初筛 + 同障碍随机基准超额 + 多重检验门槛 √(2·ln N)，Top 200 去重后在验证/留出测试段复核</p></div>
+              <select id="mcDirSelect" class="top-select hidden" title="切换 reports/monte_carlo_* 结果"></select>
+            </div>
+            <div class="kpi-grid four" id="mcSummaryKpis"></div>
+            <div class="table-scroll" id="mcTopTable"></div>
+            <div class="grid-2" style="margin-top:12px">
+              <div><h3 style="font-size:11px;margin:0 0 6px">退出障碍前沿（按周期 / 止盈 / 止损）</h3><div class="table-scroll" id="mcFrontierTable"></div></div>
+              <div><h3 style="font-size:11px;margin:0 0 6px">参数边际贡献（全样本 10 万次平均）</h3><div class="table-scroll" id="mcImportanceTable"></div></div>
+            </div>
+          </article>
         </section>
 
         <!-- 06 DATA QUALITY -->
@@ -456,6 +468,17 @@
                     <label>冷却日 <input id="opStudyCd" type="number" min="1" max="60" value="10"></label>
                     <label>输出目录名 <input id="opStudyOut" type="text" placeholder="留空自动按日期新建"></label>
                     <button class="btn btn-primary" data-job="run_surge_study">开始研究运行</button>
+                  </div>
+                </div>
+                <div class="ops-card">
+                  <div><h3>蒙特卡洛 10 万组参数挖掘（信号 × 退出）</h3><p>随机采样 2,000 组入场 × 50 组止盈/止损/周期；严格 60/20/20 净化切分与多重检验门槛，完成后在 Tab 05 查看</p></div>
+                  <div class="ops-form grid">
+                    <label>入场信号数 <input id="opMcSignals" type="number" min="10" max="10000" value="2000"></label>
+                    <label>退出障碍数 <input id="opMcExits" type="number" min="1" max="72" value="50"></label>
+                    <label>训练最少样本 <input id="opMcMinN" type="number" min="10" max="10000" value="150"></label>
+                    <label>随机种子 <input id="opMcSeed" type="number" min="0" max="2000000" value="42"></label>
+                    <label>输出目录名 <input id="opMcOut" type="text" placeholder="留空自动按日期新建"></label>
+                    <button class="btn btn-secondary" data-job="run_monte_carlo">开始 10 万组挖掘</button>
                   </div>
                 </div>
                 <div class="ops-card">

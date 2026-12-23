@@ -137,4 +137,4 @@ pytest
 7. `update-daily` 面向当前股票池，建议收盘后运行，不是实时行情服务。
 8. 事件研究是描述性样本内统计，不是 walk-forward 模型验证。
 
-更多设计与实证见 [免费数据架构说明](docs/FREE_DATA_ARCHITECTURE.md)、[08218 跨源对账案例研究](docs/CASE_STUDY_08218_RECONCILIATION.md)、[验证批次操作说明](docs/VALIDATION_BATCH.md)、[开发规格](docs/DEVELOPMENT_SPEC_v0.1.md)、[数据方法](docs/DATA_METHODOLOGY.md)、[Phase 2A-4 口径变更说明](docs/PHASE2A4_STUDY_CHANGES.md)、[HTML 前端开发规格文档](docs/FRONTEND_HTML_DEV_SPEC.md) 和 [网页工作台说明](docs/WEB_WORKBENCH.md)。
+更多设计与实证见 [免费数据架构说明](docs/FREE_DATA_ARCHITECTURE.md)、[08218 跨源对账案例研究](docs/CASE_STUDY_08218_RECONCILIATION.md)、[验证批次操作说明](docs/VALIDATION_BATCH.md)、[开发规格](docs/DEVELOPMENT_SPEC_v0.1.md)、[数据方法](docs/DATA_METHODOLOGY.md)、[Phase 2A-4 口径变更说明](docs/PHASE2A4_STUDY_CHANGES.md)、[HTML 前端开发规格文档](docs/FRONTEND_HTML_DEV_SPEC.md)、[网页工作台说明](docs/WEB_WORKBENCH.md) 和 [更智能模型路线图](docs/ML_MODEL_ROADMAP.md)。

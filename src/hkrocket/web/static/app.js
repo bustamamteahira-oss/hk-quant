@@ -56,6 +56,9 @@
     "daily_scan_latest.csv",
     "paper_track_ledger.csv",
     "paper_track_summary.csv",
+    "mc_top_strategies.csv",
+    "mc_exit_frontier.csv",
+    "mc_feature_importance.csv",
   ];
 
   const OOS_RULES = [
@@ -83,6 +86,7 @@
     "ca_prev_5s", "near_ca_5s_posthoc", "is_post_resume",
     "score_is_complete", "score_v2_is_complete", "ignition_score_is_complete",
     "regime_breadth_40", "regime_breadth_50", "regime_ew_ma60", "regime_on_dual",
+    "clean_only", "passes_mt_bar", "all_pos_splits",
     "embargo_applied", "is_adaptive", "in_cooldown_10s", "upper_hit_any_so_far",
     ...RULE_ORDER,
   ]);
@@ -94,12 +98,16 @@
     "tr_status", "slice", "evaluation_scope", "score_version", "filter", "vr_mode",
     "config", "selector", "regime_filter", "regime_state", "pool_scope", "record_mode",
     "rules_triggered", "entry_status", "tb_status",
+    "source_tag", "exit_label", "breakout_mode", "regime_filter", "param", "value", "params_json",
   ]);
 
   const state = {
     backendOnline: false,
     workspace: null,
     activeStudyDir: "",
+    activeMcDir: "",
+    mcData: {},
+    mcSummary: null,
     activeTab: "overview",
     data: {},
     dailyData: {},
@@ -820,7 +828,12 @@
       state.workspace = ws;
       updateBackendUi();
       populateStudyDirSelect(ws.study_dirs || []);
+      populateMcDirSelect(ws.mc_dirs || []);
       renderOps();
+      const mcDirs = ws.mc_dirs || [];
+      if (mcDirs.length) {
+        await loadMcDirFromBackend(state.activeMcDir || mcDirs[0].name);
+      }
 
       // Resume polling if a job is currently running.
       if (ws.active_job && ws.active_job.job_id) {
@@ -888,6 +901,43 @@
     ).join("");
     if (state.activeStudyDir && dirs.some((d) => d.name === state.activeStudyDir)) {
       sel.value = state.activeStudyDir;
+    }
+  }
+
+  function populateMcDirSelect(dirs) {
+    const sel = $("mcDirSelect");
+    if (!sel) return;
+    if (!dirs.length) {
+      sel.classList.add("hidden");
+      return;
+    }
+    sel.classList.remove("hidden");
+    sel.innerHTML = dirs.map((d) =>
+      `<option value="${esc(d.name)}">${esc(d.name)} (${fmtInt(d.n_trials_evaluated || d.n_trials_total)} 组)</option>`
+    ).join("");
+    if (state.activeMcDir && dirs.some((d) => d.name === state.activeMcDir)) {
+      sel.value = state.activeMcDir;
+    }
+  }
+
+  async function loadMcDirFromBackend(dirName) {
+    try {
+      const bundle = await apiGet(`/api/study-bundle?dir=${encodeURIComponent(dirName)}`);
+      state.activeMcDir = bundle.dir;
+      if ($("mcDirSelect")) $("mcDirSelect").value = bundle.dir;
+      const files = bundle.files || {};
+      state.mcData = {};
+      ["mc_top_strategies.csv", "mc_exit_frontier.csv", "mc_feature_importance.csv"].forEach((k) => {
+        if (files[k]) state.mcData[k] = parseCsv(files[k]);
+      });
+      try {
+        state.mcSummary = files["mc_summary.json"] ? JSON.parse(files["mc_summary.json"]) : null;
+      } catch {
+        state.mcSummary = null;
+      }
+      if (state.activeTab === "grids") renderMonteCarlo();
+    } catch (err) {
+      toast(`加载蒙特卡洛目录失败: ${err.message}`);
     }
   }
 
@@ -1563,6 +1613,62 @@
       { key: "gross_return_mean", label: "毛均收益", type: "spct", cls: (v) => isFiniteNum(v) ? (v >= 0 ? "pos" : "neg") : "neutral" },
       { key: "lift_vs_baseline", label: "Lift", type: "num2" },
     ]);
+    renderMonteCarlo();
+  }
+
+  function renderMonteCarlo() {
+    const s = state.mcSummary;
+    const topRows = state.mcData["mc_top_strategies.csv"] || state.data["mc_top_strategies.csv"] || [];
+    const frontier = state.mcData["mc_exit_frontier.csv"] || state.data["mc_exit_frontier.csv"] || [];
+    const imp = state.mcData["mc_feature_importance.csv"] || state.data["mc_feature_importance.csv"] || [];
+
+    renderKpis("mcSummaryKpis", [
+      { label: "理论 / 实际评估组合", val: s ? `${fmtInt(s.n_trials_total)} / ${fmtInt(s.n_trials_evaluated)}` : "—", sub: s ? `${fmtInt(s.n_signals)} 信号 × ${fmtInt(s.n_exits)} 退出` : "点击 Tab 08 启动挖掘" },
+      { label: "多重检验 z 门槛", val: s && isFiniteNum(s.bonferroni_z_bar) ? s.bonferroni_z_bar.toFixed(2) : "—", sub: "√(2·ln N) 防偶然碰运气" },
+      { label: "三段同正且过门槛", val: s ? String(s.robust_discovered_count ?? 0) : "—", sub: s ? `耗时 ${s.elapsed_seconds}s · 种子 ${s.seed}` : "训练 / 验证 / 留出测试" },
+      { label: "测试留出段起点", val: s?.test_start_date || "—", sub: s ? `训练至 ${s.train_end_date}` : "严格净化 Purge" },
+    ]);
+
+    $("mcTopTable").innerHTML = tableHtml(topRows.slice(0, 60), [
+      { key: "source_tag", label: "来源", render: (v) => `<span class="badge ${v === "mc_discovered" ? "badge-purple" : "badge-blue"}">${esc(v)}</span>` },
+      { key: "exit_label", label: "退出障碍" },
+      { key: "lookback", label: "回看x", type: "int" },
+      { key: "vr_min", label: "VR≥", type: "num2" },
+      { key: "ar_min", label: "AR≥", type: "num2" },
+      { key: "breakout_mode", label: "突破" },
+      { key: "persist_5d_min", label: "5日≥天", type: "int" },
+      { key: "range_20_max", label: "振幅≤", type: "pct" },
+      { key: "rv20_max", label: "RV20≤", type: "pct" },
+      { key: "regime_filter", label: "状态开关" },
+      { key: "train_n", label: "训n", type: "int" },
+      { key: "train_excess_gross", label: "训超额", type: "spct" },
+      { key: "train_t_stat_excess", label: "训t值", type: "num2" },
+      { key: "passes_mt_bar", label: "过门槛", type: "bool" },
+      { key: "val_n", label: "验n", type: "int" },
+      { key: "val_excess_gross", label: "验超额", type: "spct", cls: (v) => isFiniteNum(v) ? (v > 0 ? "pos" : "neg") : "neutral" },
+      { key: "test_n", label: "测n", type: "int" },
+      { key: "test_excess_gross", label: "测超额", type: "spct", cls: (v) => isFiniteNum(v) ? (v > 0 ? "pos" : "neg") : "neutral" },
+      { key: "test_gross_mean", label: "测毛均", type: "spct", cls: (v) => isFiniteNum(v) ? (v >= 0 ? "pos" : "neg") : "neutral" },
+      { key: "test_u_over_ul", label: "测u/(u+l)比", type: "pct" },
+      { key: "all_pos_splits", label: "三段同正", type: "bool" },
+    ], "尚未运行蒙特卡洛挖掘：请在 Tab 08 点击「开始 10 万组挖掘」或命令行运行 hkrocket monte-carlo");
+
+    $("mcFrontierTable").innerHTML = tableHtml(frontier.slice(0, 20), [
+      { key: "exit_label", label: "障碍" },
+      { key: "horizon", label: "后x日", type: "int" },
+      { key: "screened_signals", label: "覆盖信号", type: "int" },
+      { key: "train_baseline_gross", label: "训基准", type: "spct" },
+      { key: "mean_excess_across_signals", label: "均值超额", type: "spct", cls: (v) => isFiniteNum(v) ? (v > 0 ? "pos" : "neg") : "neutral" },
+      { key: "best_train_excess", label: "最优超额", type: "spct" },
+    ], "等待 mc_exit_frontier.csv");
+
+    $("mcImportanceTable").innerHTML = tableHtml(imp.slice(0, 35), [
+      { key: "param", label: "参数" },
+      { key: "value", label: "取值" },
+      { key: "signal_count", label: "次数", type: "int" },
+      { key: "mean_excess_gross", label: "平均超额", type: "spct", cls: (v) => isFiniteNum(v) ? (v > 0 ? "pos" : "neg") : "neutral" },
+      { key: "positive_signal_rate", label: "超额为正率", type: "pct" },
+    ], "等待 mc_feature_importance.csv");
   }
 
   // Tab 06 Quality
@@ -2105,6 +2211,16 @@
         dataset_version: $("opSyncDataset")?.value?.trim() || "",
       };
     }
+    if (action === "run_monte_carlo") {
+      return {
+        n_signals: $("opMcSignals")?.value || 2000,
+        n_exits: $("opMcExits")?.value || 50,
+        min_train_signals: $("opMcMinN")?.value || 150,
+        seed: $("opMcSeed")?.value || 42,
+        output_dir: $("opMcOut")?.value?.trim() || "",
+        dataset_version: $("opSyncDataset")?.value?.trim() || "",
+      };
+    }
     if (action === "backfill_bars") {
       return {
         source: $("opBfSource")?.value || "tencent",
@@ -2207,6 +2323,9 @@
     });
     $("studyDirSelect")?.addEventListener("change", (ev) => {
       if (ev.target.value) loadStudyDirFromBackend(ev.target.value);
+    });
+    $("mcDirSelect")?.addEventListener("change", (ev) => {
+      if (ev.target.value) loadMcDirFromBackend(ev.target.value);
     });
 
     // Recursive folder drag-and-drop

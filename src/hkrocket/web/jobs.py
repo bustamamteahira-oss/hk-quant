@@ -46,6 +46,7 @@ ACTION_LABELS = {
     "daily_scan_only": "秒级收盘扫描 + 更新纸面跟踪台账",
     "paper_track_backfill": "回放预热纸面跟踪台账",
     "run_surge_study": "运行 Phase 2A-5 全量研究 / 训练评估",
+    "run_monte_carlo": "蒙特卡洛 10 万组参数挖掘（反过拟合 3 段净化）",
     "export_bundle": "重建 tr_verified 并导出 Parquet 数据包",
     "backfill_bars": "历史日 K 回补",
     "sync_universe": "刷新 HKEX 当前证券清单",
@@ -116,6 +117,17 @@ def _new_dated_dataset_version(repo_root: Path) -> str:
 def _new_dated_study_dir(repo_root: Path) -> str:
     reports_root = repo_root / "reports"
     base = f"phase2a5_surge_study_{datetime.now(timezone.utc).strftime('%Y%m%d')}"
+    if not (reports_root / base).exists():
+        return base
+    idx = 2
+    while (reports_root / f"{base}_{idx}").exists():
+        idx += 1
+    return f"{base}_{idx}"
+
+
+def _new_dated_mc_dir(repo_root: Path) -> str:
+    reports_root = repo_root / "reports"
+    base = f"monte_carlo_{datetime.now(timezone.utc).strftime('%Y%m%d')}"
     if not (reports_root / base).exists():
         return base
     idx = 2
@@ -301,6 +313,31 @@ def build_action_steps(
         if bool(p.get("save_features", False)):
             args.append("--save-features")
         return [(f"运行 Phase 2A-5 研究套件 → reports/{out_name}", _cmd(*args))]
+
+    if action == "run_monte_carlo":
+        if not (bundle_dir / "manifest.json").exists():
+            raise ValueError(f"Bundle not found: {ds_ver} (missing manifest.json)")
+        raw_out = str(p.get("output_dir") or "").strip()
+        out_name = validate_safe_name(raw_out, label="output_dir") if raw_out else _new_dated_mc_dir(repo_root)
+        out_dir = _resolve_child_dir(reports_root, out_name, label="output_dir")
+        n_sig = _validate_int(p.get("n_signals"), label="n_signals", lo=10, hi=10000, default=2000)
+        n_ex = _validate_int(p.get("n_exits"), label="n_exits", lo=1, hi=72, default=50)
+        seed = _validate_int(p.get("seed"), label="seed", lo=0, hi=2_000_000, default=42)
+        min_n = _validate_int(p.get("min_train_signals"), label="min_train_signals", lo=10, hi=10000, default=150)
+        tk = _validate_int(p.get("top_k"), label="top_k", lo=10, hi=500, default=200)
+        cd = _validate_int(p.get("cooldown"), label="cooldown", lo=1, hi=60, default=10)
+        args = [
+            "monte-carlo",
+            "--bundle", str(bundle_dir),
+            "--output-dir", str(out_dir),
+            "--n-signals", str(n_sig),
+            "--n-exits", str(n_ex),
+            "--seed", str(seed),
+            "--min-train-signals", str(min_n),
+            "--top-k", str(tk),
+            "--cooldown", str(cd),
+        ]
+        return [(f"运行蒙特卡洛 {n_sig * n_ex:,} 组参数挖掘 → reports/{out_name}", _cmd(*args))]
 
     if action == "daily_sync_and_scan":
         lookback = _validate_int(p.get("lookback_days"), label="lookback_days", lo=1, hi=60, default=10)

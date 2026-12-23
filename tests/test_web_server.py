@@ -105,6 +105,18 @@ def test_build_action_steps_allowlist_and_guards(tmp_path: Path) -> None:
     assert "--horizons" in study_steps[0][1]
     assert "phase2a5_surge_study_" in study_steps[0][0]
 
+    mc_steps = build_action_steps(
+        "run_monte_carlo",
+        {"dataset_version": "v20261223_p2", "n_signals": 2000, "n_exits": 50},
+        repo_root=repo,
+    )
+    assert len(mc_steps) == 1
+    assert "monte-carlo" in mc_steps[0][1]
+    assert "100,000" in mc_steps[0][0]
+    assert "monte_carlo_" in mc_steps[0][0]
+    with pytest.raises(ValueError, match="must be in"):
+        build_action_steps("run_monte_carlo", {"dataset_version": "v20261223_p2", "n_exits": 999}, repo_root=repo)
+
 
 def test_job_manager_single_active_lock_and_logs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     jm = JobManager(tmp_path)
