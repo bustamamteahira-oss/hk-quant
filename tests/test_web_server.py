@@ -265,6 +265,84 @@ def test_http_server_endpoints_and_security(tmp_path: Path) -> None:
             body={"action": "arbitrary_shell", "params": {}},
         )
         assert code == 400
+
+        # Invalid stock code returns 400
+        code, _ = _http_req(f"{base}/api/fundamentals?codes=badcode")
+        assert code == 400
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_tencent_hk_fundamentals_parser_and_api_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from hkrocket.providers.tencent_fundamentals import normalize_hk_codes, parse_tencent_hk_quote_text
+
+    assert normalize_hk_codes(["517", "00517", "00700"]) == ["00517", "00700"]
+    with pytest.raises(ValueError):
+        normalize_hk_codes(["HK00517"])
+
+    # Synthetic 78-field Tencent HK response matching verified indices.
+    f = [""] * 78
+    f[1] = "中远海运国际"
+    f[2] = "00517"
+    f[3] = "7.675"
+    f[30] = "2026/12/23 16:08:14"
+    f[32] = "2.20"
+    f[39] = "14.59"
+    f[44] = "112.5133"
+    f[46] = "COSCO SHIP INTL"
+    f[47] = "8.08"
+    f[48] = "7.750"
+    f[49] = "4.890"
+    f[57] = "14.62"
+    f[58] = "1.40"
+    f[60] = "2000"
+    f[72] = "0.620"
+    f[75] = "HKD"
+    raw = 'v_r_hk00517="' + "~".join(f) + '";\n'
+    parsed = parse_tencent_hk_quote_text(raw, fetched_at="2026-12-23T19:00:00+00:00")
+    item = parsed["00517"]
+    assert item["name_zh"] == "中远海运国际"
+    assert item["pe_ttm"] == pytest.approx(14.62)
+    assert item["pe_static"] == pytest.approx(14.59)
+    assert item["pb"] == pytest.approx(1.40)
+    assert item["dividend_yield_pct"] == pytest.approx(8.08)
+    assert item["market_cap_hkd_yi"] == pytest.approx(112.5133)
+    assert item["board_lot"] == 2000
+    assert item["xueqiu_url"] == "https://xueqiu.com/S/00517"
+
+    # Server caches fetched snapshot and serves from cache on repeat requests.
+    calls = {"n": 0}
+
+    def _fake_fetch(codes: list[str]) -> dict:
+        calls["n"] += 1
+        return {c: {**item, "stock_code": c, "xueqiu_url": f"https://xueqiu.com/S/{c}"} for c in codes}
+
+    monkeypatch.setattr("hkrocket.web.server.fetch_tencent_hk_fundamentals", _fake_fetch)
+    repo = _seed_workspace(tmp_path)
+    httpd, _ = create_server(repo, host="127.0.0.1", port=0)
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        code, body = _http_req(f"http://127.0.0.1:{port}/api/fundamentals?codes=00517")
+        data = json.loads(body)
+        assert code == 200
+        assert data["fetched"] == 1
+        assert data["items"]["00517"]["name_zh"] == "中远海运国际"
+        assert calls["n"] == 1
+
+        # Second call hits TTL cache (0 upstream fetches).
+        code, body = _http_req(f"http://127.0.0.1:{port}/api/fundamentals?codes=00517")
+        data2 = json.loads(body)
+        assert code == 200
+        assert data2["fetched"] == 0
+        assert calls["n"] == 1
+
+        # Force refresh fetches again.
+        code, _ = _http_req(f"http://127.0.0.1:{port}/api/fundamentals?codes=00517&refresh=1")
+        assert code == 200
+        assert calls["n"] == 2
     finally:
         httpd.shutdown()
         httpd.server_close()

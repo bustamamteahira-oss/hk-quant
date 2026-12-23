@@ -16,12 +16,14 @@ from urllib.parse import parse_qs, urlparse
 import duckdb
 import pandas as pd
 
+from ..providers.tencent_fundamentals import fetch_tencent_hk_fundamentals, normalize_hk_codes
 from ..research.surge_study import STUDY_SCHEMA_VERSION
 from .jobs import ACTION_LABELS, JobManager, validate_safe_name
 
 LOG = logging.getLogger(__name__)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+FUNDAMENTALS_CACHE_TTL_SECONDS = 6 * 3600
 
 ALLOWED_STUDY_FILES = frozenset({
     "ablation_abcd.csv",
@@ -286,6 +288,10 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             self._handle_study_bundle(qs)
             return
 
+        if path == "/api/fundamentals":
+            self._handle_fundamentals(qs)
+            return
+
         if path == "/api/paper-ledger":
             daily_dir = self.repo_root / "reports" / "daily_monitor"
             self._send_json(HTTPStatus.OK, {
@@ -294,6 +300,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 "summary_md": (daily_dir / "paper_track_summary.md").read_text(encoding="utf-8") if (daily_dir / "paper_track_summary.md").exists() else "",
                 "notes": _read_json_file(daily_dir / "web_notes.json", {}),
                 "manual_observations": _read_json_file(daily_dir / "manual_observations.json", {}),
+                "fundamentals": _read_json_file(daily_dir / "fundamentals_cache.json", {}),
             })
             return
 
@@ -427,6 +434,64 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             "daily_files": daily_files,
             "notes": _read_json_file(ddir / "web_notes.json", {}),
             "manual_observations": _read_json_file(ddir / "manual_observations.json", {}),
+            "fundamentals": _read_json_file(ddir / "fundamentals_cache.json", {}),
+        })
+
+    def _handle_fundamentals(self, qs: dict[str, list[str]]) -> None:
+        raw_codes = (qs.get("codes") or [""])[0]
+        force_refresh = ((qs.get("refresh") or ["0"])[0]).strip().lower() in ("1", "true", "yes")
+        tokens = [c.strip() for c in raw_codes.split(",") if c.strip()]
+        try:
+            codes = normalize_hk_codes(tokens, max_codes=200)
+        except ValueError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+
+        cache_path = self.repo_root / "reports" / "daily_monitor" / "fundamentals_cache.json"
+        cache_data = _read_json_file(cache_path, {})
+        if not isinstance(cache_data, dict):
+            cache_data = {}
+
+        if not codes:
+            self._send_json(HTTPStatus.OK, {"items": cache_data, "warnings": [], "stale_fallback": False})
+            return
+
+        now_ts = datetime.now(timezone.utc)
+        to_fetch: list[str] = []
+        for code in codes:
+            entry = cache_data.get(code)
+            if force_refresh or not isinstance(entry, dict):
+                to_fetch.append(code)
+                continue
+            fetched_raw = entry.get("fetched_at")
+            try:
+                age = (now_ts - datetime.fromisoformat(str(fetched_raw))).total_seconds()
+            except (TypeError, ValueError):
+                age = FUNDAMENTALS_CACHE_TTL_SECONDS + 1
+            if age > FUNDAMENTALS_CACHE_TTL_SECONDS:
+                to_fetch.append(code)
+
+        warnings: list[str] = []
+        stale_fallback = False
+        if to_fetch:
+            try:
+                fresh = fetch_tencent_hk_fundamentals(to_fetch)
+                cache_data.update(fresh)
+                _atomic_write_json(cache_path, cache_data)
+                missing = [c for c in to_fetch if c not in fresh]
+                if missing:
+                    warnings.append(f"部分标的未返回估值快照: {', '.join(missing[:10])}")
+            except Exception as exc:
+                stale_fallback = True
+                warnings.append(f"实时估值拉取失败，已回退本地缓存: {exc}")
+
+        items = {c: cache_data[c] for c in codes if c in cache_data}
+        self._send_json(HTTPStatus.OK, {
+            "items": items,
+            "requested": len(codes),
+            "fetched": len(to_fetch) if not stale_fallback else 0,
+            "stale_fallback": stale_fallback,
+            "warnings": warnings,
         })
 
     def _serve_static(self, req_path: str) -> None:

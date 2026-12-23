@@ -379,6 +379,16 @@ tbody tr:last-child td { border-bottom: 0; }
   width: 150px; background: var(--surface2); border: 1px solid var(--line);
   padding: 5px 7px; border-radius: 5px; color: var(--text); font: inherit; font-size: 10px;
 }
+.stock-link {
+  color: var(--cyan); text-decoration: none; font-weight: 700; display: inline-flex;
+  align-items: center; gap: 3px;
+}
+.stock-link:hover { text-decoration: underline; color: var(--blue); }
+.stock-link small { font-size: 9px; opacity: 0.72; }
+th.sortable { cursor: pointer; user-select: none; }
+th.sortable:hover { color: var(--text); background: var(--surface2); }
+.sort-ind { margin-left: 3px; font-size: 9px; opacity: 0.65; }
+.sort-ind.active { color: var(--cyan); opacity: 1; }
 .paper-actions { display: flex; gap: 7px; align-items: center; }
 
 /* Tab 8 Ops Center */
