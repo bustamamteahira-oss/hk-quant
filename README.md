@@ -110,6 +110,15 @@ tests/                  单元与集成测试
 - 未完成的未来窗口标记为 `insufficient_future_window`，不误记为负样本。
 - 成交额/成交量历史均线排除当日；3日异动以紧邻但不重叠的此前20日作为基准。
 
+## 网页工作台（免命令行）
+
+```bash
+# macOS 可直接双击根目录 start_workbench.command
+hkrocket serve --host 127.0.0.1 --port 8080 --open
+```
+
+仅绑定 `127.0.0.1`，集成 8 个研究与运维模块（数据拉取、对账复权、Parquet 导出、Phase 2A-5 研究与真嵌套验证、秒级收盘扫描、自动纸面台账与人工盘口观察）。详见 [网页工作台说明](docs/WEB_WORKBENCH.md)。
+
 ## 测试
 
 ```bash
@@ -128,4 +137,4 @@ pytest
 7. `update-daily` 面向当前股票池，建议收盘后运行，不是实时行情服务。
 8. 事件研究是描述性样本内统计，不是 walk-forward 模型验证。
 
-更多设计与实证见 [免费数据架构说明](docs/FREE_DATA_ARCHITECTURE.md)、[08218 跨源对账案例研究](docs/CASE_STUDY_08218_RECONCILIATION.md)、[验证批次操作说明](docs/VALIDATION_BATCH.md)、[开发规格](docs/DEVELOPMENT_SPEC_v0.1.md)、[数据方法](docs/DATA_METHODOLOGY.md)、[Phase 2A-4 口径变更说明](docs/PHASE2A4_STUDY_CHANGES.md) 和 [HTML 前端开发规格文档](docs/FRONTEND_HTML_DEV_SPEC.md)。
+更多设计与实证见 [免费数据架构说明](docs/FREE_DATA_ARCHITECTURE.md)、[08218 跨源对账案例研究](docs/CASE_STUDY_08218_RECONCILIATION.md)、[验证批次操作说明](docs/VALIDATION_BATCH.md)、[开发规格](docs/DEVELOPMENT_SPEC_v0.1.md)、[数据方法](docs/DATA_METHODOLOGY.md)、[Phase 2A-4 口径变更说明](docs/PHASE2A4_STUDY_CHANGES.md)、[HTML 前端开发规格文档](docs/FRONTEND_HTML_DEV_SPEC.md) 和 [网页工作台说明](docs/WEB_WORKBENCH.md)。

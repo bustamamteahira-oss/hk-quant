@@ -34,6 +34,7 @@ from .research.daily_monitor import DEFAULT_TRACKED_RULES, run_daily_scan, updat
 from .research.event_study import run_event_study, write_event_study_report
 from .research.surge_study import run_surge_study
 from .storage.duckdb_store import DuckDBStore, normalize_policy_version
+from .web.server import run_server
 
 
 SOURCE_CHOICES = [
@@ -283,6 +284,15 @@ def build_parser() -> argparse.ArgumentParser:
     ptrack.add_argument("--profit-take", type=float, default=0.30, help="Gross upside barrier (e.g. 0.30 for +30%%)")
     ptrack.add_argument("--stop-loss", type=float, default=-0.15, help="Gross downside barrier (e.g. -0.15 for -15%%)")
     ptrack.add_argument("--horizon", type=int, default=20, help="Forward XHKG session window (default: 20)")
+
+    srv = sub.add_parser(
+        "serve",
+        help="Start integrated local HK Quant Research Workbench (web UI + local REST API + job runner)",
+    )
+    srv.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    srv.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080)")
+    srv.add_argument("--repo-root", default=None, help="Repository root directory (default: cwd)")
+    srv.add_argument("--open", action="store_true", help="Open workbench URL in default browser")
 
     scan = sub.add_parser("scan", help="Export latest rule-based volume/price candidates")
     scan.add_argument("--source", choices=SOURCE_CHOICES, default=None)
@@ -1033,6 +1043,19 @@ def _run(args: argparse.Namespace) -> int:
         path = settings.reports_dir / "daily_candidates_latest.csv"
         candidates.to_csv(path, index=False)
         print(f"Exported {len(candidates):,} candidates to {path}")
+        return 0
+
+    if args.command == "serve":
+        repo_root = Path(args.repo_root).resolve() if args.repo_root else Path.cwd().resolve()
+        cfg_path = Path(args.config).resolve() if args.config else None
+        run_server(
+            repo_root,
+            host=args.host,
+            port=args.port,
+            open_browser=args.open,
+            config_path=cfg_path,
+            db_path=settings.db_path,
+        )
         return 0
 
     if args.command == "status":

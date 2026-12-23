@@ -1,0 +1,489 @@
+from __future__ import annotations
+
+import json
+import logging
+import mimetypes
+import threading
+import webbrowser
+from datetime import datetime, timezone
+from functools import partial
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+import duckdb
+import pandas as pd
+
+from ..research.surge_study import STUDY_SCHEMA_VERSION
+from .jobs import ACTION_LABELS, JobManager, validate_safe_name
+
+LOG = logging.getLogger(__name__)
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+ALLOWED_STUDY_FILES = frozenset({
+    "ablation_abcd.csv",
+    "walk_forward_comparison.csv",
+    "yearly_stability.csv",
+    "rv_20_tier_diagnostics.csv",
+    "liquidity_tier_diagnostics.csv",
+    "parameter_grid_vas.csv",
+    "parameter_grid_pvb.csv",
+    "parameter_grid_a2i.csv",
+    "surge_score_topk.csv",
+    "raw_vs_tr_attribution.csv",
+    "raw_vs_tr_flip_securities.csv",
+    "window_coverage_diagnostics.csv",
+    "tr_verified_status_counts.csv",
+    "latest_candidates_full_market.csv",
+    "latest_signals_preview.csv",
+    "ignition_ranker_comparison.csv",
+    "market_regime_daily.csv",
+    "regime_diagnostics.csv",
+    "barrier_sensitivity.csv",
+    "nested_walk_forward_g.csv",
+    "surge_study_latest.md",
+})
+
+ALLOWED_DAILY_FILES = frozenset({
+    "daily_scan_latest.csv",
+    "daily_scan_latest.md",
+    "paper_track_ledger.csv",
+    "paper_track_summary.csv",
+    "paper_track_summary.md",
+})
+
+MAX_JSON_BODY = 256 * 1024  # 256 KB safety limit
+
+
+def _read_json_file(path: Path, default: Any) -> Any:
+    if not path.exists():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return default
+
+
+def _atomic_write_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def _csv_to_records(path: Path) -> list[dict[str, str]]:
+    if not path.exists() or path.stat().st_size == 0:
+        return []
+    df = pd.read_csv(path, dtype=str, keep_default_na=False)
+    return df.to_dict(orient="records")
+
+
+def _discover_workspace(repo_root: Path, jobs: JobManager, db_path: Path | None = None) -> dict[str, Any]:
+    bundle_root = repo_root / "dist" / "hk_market_data"
+    bundles: list[dict[str, Any]] = []
+    if bundle_root.exists():
+        for p in sorted(bundle_root.iterdir(), reverse=True):
+            mf = p / "manifest.json"
+            if p.is_dir() and mf.exists():
+                info = _read_json_file(mf, {})
+                bundles.append({
+                    "version": p.name,
+                    "policy_version": info.get("policy_version"),
+                    "schema_version": info.get("schema_version"),
+                    "raw_rows": info.get("raw_rows"),
+                    "tr_verified_rows": info.get("tr_verified_rows"),
+                    "created_at": info.get("created_at"),
+                })
+
+    reports_root = repo_root / "reports"
+    study_dirs: list[dict[str, Any]] = []
+    if reports_root.exists():
+        for p in sorted(reports_root.iterdir(), reverse=True):
+            if p.is_dir() and (p / "ablation_abcd.csv").exists():
+                csv_count = sum(1 for f in p.glob("*.csv") if f.name in ALLOWED_STUDY_FILES)
+                mtime = datetime.fromtimestamp(
+                    (p / "ablation_abcd.csv").stat().st_mtime, tz=timezone.utc
+                ).isoformat()
+                study_dirs.append({
+                    "name": p.name,
+                    "csv_count": csv_count,
+                    "has_2a5": (p / "ignition_ranker_comparison.csv").exists(),
+                    "updated_at": mtime,
+                })
+
+    daily_dir = reports_root / "daily_monitor"
+    daily_status = {
+        "dir": "daily_monitor",
+        "has_scan": (daily_dir / "daily_scan_latest.csv").exists(),
+        "has_ledger": (daily_dir / "paper_track_ledger.csv").exists(),
+        "scan_updated_at": (
+            datetime.fromtimestamp((daily_dir / "daily_scan_latest.csv").stat().st_mtime, tz=timezone.utc).isoformat()
+            if (daily_dir / "daily_scan_latest.csv").exists()
+            else None
+        ),
+        "ledger_rows": (
+            max(0, sum(1 for _ in (daily_dir / "paper_track_ledger.csv").open(encoding="utf-8")) - 1)
+            if (daily_dir / "paper_track_ledger.csv").exists()
+            else 0
+        ),
+    }
+
+    eff_db = db_path if db_path is not None else (repo_root / "data" / "research.duckdb")
+    db_info: dict[str, Any] = {"exists": eff_db.exists(), "busy": False, "tables": []}
+    if eff_db.exists():
+        if jobs.active_job() is not None:
+            db_info["busy"] = True
+        else:
+            try:
+                con = duckdb.connect(str(eff_db), read_only=True)
+                try:
+                    existing_tables = {r[0] for r in con.execute("SHOW TABLES").fetchall()}
+                    if "daily_bars" in existing_tables:
+                        rows = con.execute(
+                            "SELECT source, adjustment_type, COALESCE(policy_version, '') AS policy_version, "
+                            "COUNT(*) AS row_count, COUNT(DISTINCT stock_code) AS securities, "
+                            "CAST(MIN(trade_date) AS VARCHAR), CAST(MAX(trade_date) AS VARCHAR) "
+                            "FROM daily_bars GROUP BY 1, 2, 3 ORDER BY 1, 2, 3"
+                        ).fetchall()
+                        db_info["tables"] = [
+                            {
+                                "source": r[0], "adjustment_type": r[1], "policy_version": r[2],
+                                "rows": int(r[3]), "securities": int(r[4]),
+                                "first_date": r[5], "last_date": r[6],
+                            }
+                            for r in rows
+                        ]
+                finally:
+                    con.close()
+            except Exception as exc:
+                db_info["busy"] = True
+                db_info["error"] = str(exc)
+
+    return {
+        "schema_version": STUDY_SCHEMA_VERSION,
+        "repo_name": repo_root.name,
+        "bundles": bundles,
+        "study_dirs": study_dirs,
+        "daily_monitor": daily_status,
+        "db": db_info,
+        "actions": ACTION_LABELS,
+        "active_job": jobs.active_job(),
+    }
+
+
+class WorkbenchHandler(BaseHTTPRequestHandler):
+    server_version = "HKQuantWorkbench/2.0"
+
+    def __init__(
+        self,
+        *args: Any,
+        repo_root: Path,
+        jobs: JobManager,
+        static_dir: Path,
+        db_path: Path | None = None,
+        **kwargs: Any,
+    ) -> None:
+        self.repo_root = repo_root.resolve()
+        self.jobs = jobs
+        self.static_dir = static_dir.resolve()
+        self.db_path = db_path
+        super().__init__(*args, **kwargs)
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        LOG.debug("HTTP %s - %s", self.address_string(), format % args)
+
+    def _send_json(self, code: int, payload: Any) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_text(self, code: int, text: str, content_type: str = "text/plain; charset=utf-8") -> None:
+        body = text.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _check_local_origin(self) -> bool:
+        origin = self.headers.get("Origin")
+        if not origin:
+            return True
+        parsed = urlparse(origin)
+        return parsed.hostname in ("127.0.0.1", "localhost", "::1")
+
+    def _read_json_body(self) -> dict[str, Any]:
+        length_raw = self.headers.get("Content-Length", "0")
+        try:
+            length = int(length_raw)
+        except ValueError as exc:
+            raise ValueError("Invalid Content-Length") from exc
+        if length > MAX_JSON_BODY:
+            raise ValueError("Request body too large")
+        if length <= 0:
+            return {}
+        raw = self.rfile.read(length)
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("JSON body must be an object")
+        return data
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path
+        qs = parse_qs(parsed.query)
+
+        if path == "/api/health":
+            self._send_json(HTTPStatus.OK, {
+                "ok": True,
+                "schema_version": STUDY_SCHEMA_VERSION,
+                "active_job": self.jobs.active_job(),
+            })
+            return
+
+        if path == "/api/workspace":
+            self._send_json(HTTPStatus.OK, _discover_workspace(self.repo_root, self.jobs, self.db_path))
+            return
+
+        if path == "/api/jobs":
+            self._send_json(HTTPStatus.OK, {
+                "active_job": self.jobs.active_job(),
+                "jobs": self.jobs.list_jobs(),
+            })
+            return
+
+        if path.startswith("/api/jobs/"):
+            jid = path[len("/api/jobs/"):].strip("/")
+            job = self.jobs.get_job(jid)
+            if job is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Job not found: {jid}"})
+            else:
+                self._send_json(HTTPStatus.OK, job)
+            return
+
+        if path == "/api/files":
+            self._handle_get_file(qs)
+            return
+
+        if path == "/api/study-bundle":
+            self._handle_study_bundle(qs)
+            return
+
+        if path == "/api/paper-ledger":
+            daily_dir = self.repo_root / "reports" / "daily_monitor"
+            self._send_json(HTTPStatus.OK, {
+                "ledger": _csv_to_records(daily_dir / "paper_track_ledger.csv"),
+                "summary": _csv_to_records(daily_dir / "paper_track_summary.csv"),
+                "summary_md": (daily_dir / "paper_track_summary.md").read_text(encoding="utf-8") if (daily_dir / "paper_track_summary.md").exists() else "",
+                "notes": _read_json_file(daily_dir / "web_notes.json", {}),
+                "manual_observations": _read_json_file(daily_dir / "manual_observations.json", {}),
+            })
+            return
+
+        if path.startswith("/api/"):
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown API endpoint: {path}"})
+            return
+
+        self._serve_static(path)
+
+    def do_POST(self) -> None:
+        if not self._check_local_origin():
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Cross-origin POST rejected"})
+            return
+        parsed = urlparse(self.path)
+        path = parsed.path
+
+        if path == "/api/jobs/run":
+            try:
+                body = self._read_json_body()
+                action = str(body.get("action") or "").strip()
+                params = body.get("params") if isinstance(body.get("params"), dict) else {}
+                rec = self.jobs.submit(action, params)
+                self._send_json(HTTPStatus.ACCEPTED, rec)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            except RuntimeError as exc:
+                self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+            return
+
+        if path.startswith("/api/jobs/") and path.endswith("/cancel"):
+            jid = path[len("/api/jobs/"):-len("/cancel")].strip("/")
+            try:
+                rec = self.jobs.cancel(jid)
+                self._send_json(HTTPStatus.OK, rec)
+            except KeyError:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Job not found: {jid}"})
+            return
+
+        if path == "/api/notes":
+            try:
+                body = self._read_json_body()
+                key = str(body.get("key") or "").strip()
+                if not key or len(key) > 64:
+                    raise ValueError("Invalid note key")
+                notes_path = self.repo_root / "reports" / "daily_monitor" / "web_notes.json"
+                notes = _read_json_file(notes_path, {})
+                val = str(body.get("value") or "")[:500]
+                if val:
+                    notes[key] = val
+                else:
+                    notes.pop(key, None)
+                _atomic_write_json(notes_path, notes)
+                self._send_json(HTTPStatus.OK, {"ok": True, "key": key, "value": val})
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+
+        if path == "/api/manual-paper":
+            try:
+                body = self._read_json_body()
+                key = str(body.get("key") or "").strip()
+                if not key or len(key) > 64:
+                    raise ValueError("Invalid observation key")
+                obs_path = self.repo_root / "reports" / "daily_monitor" / "manual_observations.json"
+                obs = _read_json_file(obs_path, {})
+                allowed_fields = ("spread_pct", "observed_price", "status", "note")
+                cur = dict(obs.get(key) or {})
+                for k in allowed_fields:
+                    if k in body:
+                        cur[k] = body[k]
+                cur["updated_at"] = datetime.now(timezone.utc).isoformat()
+                obs[key] = cur
+                _atomic_write_json(obs_path, obs)
+                self._send_json(HTTPStatus.OK, {"ok": True, "key": key, "observation": cur})
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+
+        self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown POST endpoint: {path}"})
+
+    def _handle_get_file(self, qs: dict[str, list[str]]) -> None:
+        raw_dir = (qs.get("dir") or [""])[0]
+        raw_name = (qs.get("name") or [""])[0]
+        try:
+            dname = validate_safe_name(raw_dir, label="dir")
+        except ValueError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+        if raw_name not in ALLOWED_STUDY_FILES and raw_name not in ALLOWED_DAILY_FILES:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"File not allowlisted: {raw_name}"})
+            return
+        reports_root = (self.repo_root / "reports").resolve()
+        target = (reports_root / dname / raw_name).resolve()
+        if target.parent.parent != reports_root or not target.exists():
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": f"File not found: {dname}/{raw_name}"})
+            return
+        ctype = "text/markdown; charset=utf-8" if raw_name.endswith(".md") else "text/csv; charset=utf-8"
+        self._send_text(HTTPStatus.OK, target.read_text(encoding="utf-8"), ctype)
+
+    def _handle_study_bundle(self, qs: dict[str, list[str]]) -> None:
+        raw_dir = (qs.get("dir") or [""])[0]
+        if not raw_dir:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Missing dir query parameter"})
+            return
+        try:
+            dname = validate_safe_name(raw_dir, label="dir")
+        except ValueError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+        reports_root = (self.repo_root / "reports").resolve()
+        tdir = (reports_root / dname).resolve()
+        if tdir.parent != reports_root or not tdir.is_dir():
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Study directory not found: {dname}"})
+            return
+        files: dict[str, str] = {}
+        for fname in ALLOWED_STUDY_FILES:
+            fp = tdir / fname
+            if fp.exists():
+                files[fname] = fp.read_text(encoding="utf-8")
+        # Also include latest daily scan if present.
+        ddir = (reports_root / "daily_monitor").resolve()
+        daily_files: dict[str, str] = {}
+        if ddir.is_dir():
+            for fname in ALLOWED_DAILY_FILES:
+                fp = ddir / fname
+                if fp.exists():
+                    daily_files[fname] = fp.read_text(encoding="utf-8")
+        self._send_json(HTTPStatus.OK, {
+            "dir": dname,
+            "files": files,
+            "daily_files": daily_files,
+            "notes": _read_json_file(ddir / "web_notes.json", {}),
+            "manual_observations": _read_json_file(ddir / "manual_observations.json", {}),
+        })
+
+    def _serve_static(self, req_path: str) -> None:
+        rel = "index.html" if req_path in ("", "/") else req_path.lstrip("/")
+        if ".." in Path(rel).parts:
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Forbidden"})
+            return
+        target = (self.static_dir / rel).resolve()
+        if self.static_dir not in target.parents and target != self.static_dir:
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Forbidden"})
+            return
+        if not target.is_file():
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Not found: {req_path}"})
+            return
+        body = target.read_bytes()
+        ctype, _ = mimetypes.guess_type(str(target))
+        if ctype and (ctype.startswith("text/") or ctype in ("application/javascript", "application/json")):
+            ctype = f"{ctype}; charset=utf-8"
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", ctype or "application/octet-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def create_server(
+    repo_root: str | Path,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8080,
+    static_dir: Path | None = None,
+    config_path: Path | None = None,
+    db_path: Path | None = None,
+) -> tuple[ThreadingHTTPServer, JobManager]:
+    root = Path(repo_root).resolve()
+    jobs = JobManager(root, config_path=config_path)
+    handler = partial(
+        WorkbenchHandler,
+        repo_root=root,
+        jobs=jobs,
+        static_dir=static_dir or STATIC_DIR,
+        db_path=db_path,
+    )
+    httpd = ThreadingHTTPServer((host, int(port)), handler)
+    return httpd, jobs
+
+
+def run_server(
+    repo_root: str | Path,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8080,
+    open_browser: bool = False,
+    config_path: Path | None = None,
+    db_path: Path | None = None,
+) -> None:
+    httpd, _ = create_server(repo_root, host=host, port=port, config_path=config_path, db_path=db_path)
+    actual_port = httpd.server_address[1]
+    url = f"http://{host}:{actual_port}"
+    print(f"HK Quant Research Workbench running at {url} (Ctrl+C to stop)")
+    if open_browser:
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopping workbench server...")
+    finally:
+        httpd.server_close()
