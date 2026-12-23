@@ -30,6 +30,7 @@ from .ingestion.validation import validate_candidate_codes
 from .labels.mfe_mae import build_labels, price_basis_label
 from .labels.triple_barrier import build_triple_barrier_labels
 from .providers.base import RateLimitError
+from .research.daily_monitor import DEFAULT_TRACKED_RULES, run_daily_scan, update_paper_track
 from .research.event_study import run_event_study, write_event_study_report
 from .research.surge_study import run_surge_study
 from .storage.duckdb_store import DuckDBStore, normalize_policy_version
@@ -253,6 +254,35 @@ def build_parser() -> argparse.ArgumentParser:
     surge.add_argument("--test-sessions", type=int, default=120)
     surge.add_argument("--embargo-sessions", type=int, default=20)
     surge.add_argument("--save-features", action="store_true", help="Also write surge_features.parquet (ZSTD)")
+
+    dscan = sub.add_parser(
+        "daily-scan",
+        help="Fast tail-window after-close candidate scan (G/I_TOP5/F/D) with causal market regime",
+    )
+    dscan.add_argument("--bundle", required=True, help="Path to exported v1.0.0 data product bundle dir")
+    dscan.add_argument("--output-dir", default="reports/daily_monitor", help="Directory for scan CSV/MD outputs")
+    dscan.add_argument("--as-of", type=_date, default=None, help="Optional YYYY-MM-DD replay date")
+    dscan.add_argument("--lookback-calendar-days", type=int, default=180, help="Tail calendar days to load (default: 180)")
+    dscan.add_argument("--update-ledger", action="store_true", help="Also append today's candidates and backfill paper-track ledger")
+    dscan.add_argument("--ledger", default=None, help="Optional custom paper-track ledger CSV path")
+    dscan.add_argument("--rules", default=",".join(DEFAULT_TRACKED_RULES), help="Comma-separated rules tracked in ledger")
+    dscan.add_argument("--profit-take", type=float, default=0.30, help="Gross upside barrier (e.g. 0.30 for +30%%)")
+    dscan.add_argument("--stop-loss", type=float, default=-0.15, help="Gross downside barrier (e.g. -0.15 for -15%%)")
+    dscan.add_argument("--horizon", type=int, default=20, help="Forward XHKG session window (default: 20)")
+
+    ptrack = sub.add_parser(
+        "paper-track",
+        help="Append daily candidates to an idempotent CSV ledger and backfill realized gross forward outcomes",
+    )
+    ptrack.add_argument("--bundle", required=True, help="Path to exported v1.0.0 data product bundle dir")
+    ptrack.add_argument("--ledger", default="reports/daily_monitor/paper_track_ledger.csv", help="Paper-track ledger CSV path")
+    ptrack.add_argument("--as-of", type=_date, default=None, help="Optional YYYY-MM-DD replay cutoff date")
+    ptrack.add_argument("--backfill-sessions", type=int, default=0, help="Seed last N XHKG sessions as seeded_replay (0=latest only)")
+    ptrack.add_argument("--lookback-calendar-days", type=int, default=200, help="Tail calendar days for feature calculation")
+    ptrack.add_argument("--rules", default=",".join(DEFAULT_TRACKED_RULES), help="Comma-separated rules tracked in ledger")
+    ptrack.add_argument("--profit-take", type=float, default=0.30, help="Gross upside barrier (e.g. 0.30 for +30%%)")
+    ptrack.add_argument("--stop-loss", type=float, default=-0.15, help="Gross downside barrier (e.g. -0.15 for -15%%)")
+    ptrack.add_argument("--horizon", type=int, default=20, help="Forward XHKG session window (default: 20)")
 
     scan = sub.add_parser("scan", help="Export latest rule-based volume/price candidates")
     scan.add_argument("--source", choices=SOURCE_CHOICES, default=None)
@@ -926,6 +956,39 @@ def _run(args: argparse.Namespace) -> int:
             test_sessions=args.test_sessions,
             embargo_sessions=args.embargo_sessions,
             save_features=args.save_features,
+        )
+        print(summary)
+        return 0
+
+    if args.command == "daily-scan":
+        rules = tuple(x.strip() for x in args.rules.split(",") if x.strip())
+        summary = run_daily_scan(
+            args.bundle,
+            output_dir=args.output_dir,
+            as_of=args.as_of,
+            lookback_calendar_days=args.lookback_calendar_days,
+            update_ledger=args.update_ledger,
+            ledger_path=args.ledger,
+            tracked_rules=rules or DEFAULT_TRACKED_RULES,
+            profit_take=args.profit_take,
+            stop_loss=args.stop_loss,
+            horizon=args.horizon,
+        )
+        print(summary)
+        return 0
+
+    if args.command == "paper-track":
+        rules = tuple(x.strip() for x in args.rules.split(",") if x.strip())
+        summary = update_paper_track(
+            args.bundle,
+            ledger_path=args.ledger,
+            as_of=args.as_of,
+            backfill_sessions=args.backfill_sessions,
+            lookback_calendar_days=args.lookback_calendar_days,
+            rules=rules or DEFAULT_TRACKED_RULES,
+            profit_take=args.profit_take,
+            stop_loss=args.stop_loss,
+            horizon=args.horizon,
         )
         print(summary)
         return 0

@@ -189,6 +189,11 @@ def test_surge_study_end_to_end_on_parquet_bundle(tmp_path):
         "raw_vs_tr_flip_securities.csv",
         "tr_verified_status_counts.csv",
         "walk_forward_comparison.csv",
+        "ignition_ranker_comparison.csv",
+        "market_regime_daily.csv",
+        "regime_diagnostics.csv",
+        "barrier_sensitivity.csv",
+        "nested_walk_forward_g.csv",
         "latest_signals_preview.csv",
         "latest_candidates_full_market.csv",
     ):
@@ -213,9 +218,26 @@ def test_surge_study_end_to_end_on_parquet_bundle(tmp_path):
     assert (wf["evaluation_scope"] == "fixed_rule_walk_forward_oos").all()
     assert (wf["embargo_applied"] == False).all()  # noqa: E712
     assert (wf["excluded_immature_count"] > 0).all()
-    assert "F_PVB_40D_CLEAN" in set(wf["rule"])
-    assert "G_HYBRID_FRESH_IGNITION" in set(wf["rule"])
-    assert "H_SURGE_SCORE_V2_TOP20" in set(wf["rule"])
+    for rname in ("F_PVB_40D_CLEAN", "F_CALM_POOL", "G_HYBRID_FRESH_IGNITION", "H_SURGE_SCORE_V2_TOP20", "I_IGNITION_RANK_TOP5", "J_IGNITION_RANK_TOP10"):
+        assert rname in set(wf["rule"])
+    for col in ("test_baseline_upper_rate", "test_baseline_lower_rate", "test_baseline_u_over_ul", "test_baseline_gross_return_mean", "lift_vs_test_baseline"):
+        assert col in wf.columns
+
+    rv_df = pd.read_csv(out_dir / "rv_20_tier_diagnostics.csv")
+    for col in ("tier_baseline_lower_rate", "tier_baseline_timeout_rate", "tier_baseline_u_over_ul", "tier_baseline_gross_return_mean"):
+        assert col in rv_df.columns
+    assert "I_IGNITION_RANK_TOP5" in set(rv_df["rule"])
+
+    ig_df = pd.read_csv(out_dir / "ignition_ranker_comparison.csv")
+    assert {"F_CALM_POOL", "I_IGNITION_RANK_TOP5", "J_IGNITION_RANK_TOP10", "G_HYBRID_FRESH_IGNITION"} <= set(ig_df["rule"])
+
+    sens_df = pd.read_csv(out_dir / "barrier_sensitivity.csv")
+    assert "h5_pt15_sl08" in set(sens_df["config"])
+    assert "h20_vol_sym_pt8x_sl4x" in set(sens_df["config"])
+
+    nested_df = pd.read_csv(out_dir / "nested_walk_forward_g.csv")
+    assert not nested_df.empty
+    assert {"nested_best_u_over_ul", "nested_best_gross_ret", "fixed_anchor_G_HYBRID_FRESH_IGNITION"} <= set(nested_df["selector"])
 
     # Real raw vs tr_verified attribution catches 00003's pre-split 2x raw drop flipping outcomes.
     attr = pd.read_csv(out_dir / "raw_vs_tr_attribution.csv")
@@ -290,3 +312,107 @@ def test_cli_format_help_all_subcommands_py314_safe():
         if hasattr(action, "choices") and isinstance(action.choices, dict):
             for name, subparser in action.choices.items():
                 assert subparser.format_help(), f"Empty help for subcommand {name}"
+
+
+def test_ignition_ranker_isolation_and_missing_guard():
+    import numpy as np
+
+    from hkrocket.research.surge_study import compute_ignition_ranker
+
+    d0 = date(2025, 6, 2)
+    panel = pd.DataFrame([
+        # Inside pool: tight, high persistence, fresh, strong vr40 -> should be rank #1
+        {"stock_code": "00001", "trade_date": d0, "range_20_prev": 0.10, "persist_amt_5d": 5, "ret_5d": 0.02, "vr40_mean": 5.0},
+        # Inside pool: wider, lower persistence, hot, weaker vr40 -> should be rank #2
+        {"stock_code": "00002", "trade_date": d0, "range_20_prev": 0.35, "persist_amt_5d": 2, "ret_5d": 0.30, "vr40_mean": 2.1},
+        # Inside pool: missing vr40_mean -> MUST stay NaN (not 0-filled!)
+        {"stock_code": "00003", "trade_date": d0, "range_20_prev": 0.05, "persist_amt_5d": 5, "ret_5d": 0.01, "vr40_mean": np.nan},
+        # Outside pool (sleepy stock / blow-off): MUST NOT affect in-pool ranking
+        {"stock_code": "00004", "trade_date": d0, "range_20_prev": 0.001, "persist_amt_5d": 5, "ret_5d": -0.50, "vr40_mean": 99.0},
+    ])
+    pool = np.array([True, True, True, False])
+    out = compute_ignition_ranker(panel, pool)
+    assert bool(out.loc[0, "ignition_score_is_complete"]) is True
+    assert bool(out.loc[1, "ignition_score_is_complete"]) is True
+    assert bool(out.loc[2, "ignition_score_is_complete"]) is False
+    assert pd.isna(out.loc[2, "ignition_rank_score"])
+    assert pd.isna(out.loc[2, "ignition_rank"])
+    assert bool(out.loc[3, "ignition_score_is_complete"]) is False
+    assert pd.isna(out.loc[3, "ignition_rank"])
+    assert float(out.loc[0, "ignition_rank"]) == 1.0
+    assert float(out.loc[1, "ignition_rank"]) == 2.0
+    assert float(out.loc[0, "ignition_rank_score"]) > float(out.loc[1, "ignition_rank_score"])
+    # Pool has 2 valid stocks -> symmetric midpoint percentiles 0.25 and 0.75
+    assert abs(float(out.loc[0, "ignition_rank_score"]) - 0.75) < 1e-12
+    assert abs(float(out.loc[1, "ignition_rank_score"]) - 0.25) < 1e-12
+
+
+def test_adaptive_barriers_per_row_exactness():
+    import numpy as np
+
+    from hkrocket.research.surge_study import OUTCOME_LOWER_HIT, OUTCOME_UPPER_HIT, compute_vectorized_triple_barrier_and_speed
+
+    cal = HKEXCalendar()
+    sessions = cal.sessions_in_range(date(2025, 1, 2), date(2025, 3, 15))[:12]
+    sidx_to_date = {i: d for i, d in enumerate(sessions)}
+    rows = []
+    for i, d in enumerate(sessions):
+        o, h, low, c = 10.0, 10.1, 9.9, 10.0
+        if i == 2:
+            # Drops -10% intraday (low=9.0): hits -8% stop (row 0), misses -15% stop (row 1)
+            o, h, low, c = 9.5, 9.6, 9.0, 9.3
+        elif i == 3:
+            # Rallies +25% intraday (high=12.5): hits +20% PT (row 1), misses +30% PT
+            o, h, low, c = 10.2, 12.5, 10.1, 12.2
+        rows.append({
+            "stock_code": "00001", "trade_date": d, "session_index": i,
+            "tr_open": o, "tr_high": h, "tr_low": low, "tr_close": c, "volume": 1000,
+        })
+    panel = pd.DataFrame(rows)
+    panel2 = panel.copy()
+    panel2["stock_code"] = "00002"
+    both = pd.concat([panel, panel2], ignore_index=True)
+    pt2 = np.full(len(both), 0.30)
+    sl2 = np.full(len(both), -0.15)
+    sl2[0] = -0.08  # 00001 signal i=0 -> entry i=1 open 10.0, hits -8% on i=2
+    pt2[len(panel)] = 0.20  # 00002 signal i=0 -> entry i=1 open 10.0, survives -10% drop on i=2, hits +20% on i=3
+    sl2[len(panel)] = -0.15
+    mask = np.zeros(len(both), dtype=bool)
+    mask[0] = True
+    mask[len(panel)] = True
+    res = compute_vectorized_triple_barrier_and_speed(
+        both, sidx_to_date, horizons=(5,), profit_take_arr=pt2, stop_loss_arr=sl2, eval_mask=mask
+    )[5]
+    assert int(res["outcome_code"][0]) == OUTCOME_LOWER_HIT
+    assert abs(float(res["gross_return"][0]) - (-0.08)) < 1e-12
+    assert int(res["outcome_code"][len(panel)]) == OUTCOME_UPPER_HIT
+    assert abs(float(res["gross_return"][len(panel)]) - 0.20) < 1e-12
+
+
+def test_causal_market_regime_no_future_leak():
+    from hkrocket.research.surge_study import compute_causal_market_regime
+
+    cal = HKEXCalendar()
+    sessions = cal.sessions_in_range(date(2025, 1, 2), date(2025, 6, 30))[:80]
+    rows = []
+    for i, d in enumerate(sessions):
+        rows.append({
+            "stock_code": "00001", "trade_date": d, "session_index": i,
+            "active_days_20": 20, "amount_median_20": 1_000_000.0, "raw_close": 5.0,
+            "ret_1d": 0.01, "ret_20d": 0.05, "above_ma20": True,
+        })
+    df_full = pd.DataFrame(rows)
+    df_cut = df_full.iloc[:65].copy()
+    # Flip future returns violently in df_full after day 65
+    df_full.loc[65:, "ret_1d"] = -0.40
+    df_full.loc[65:, "ret_20d"] = -0.50
+    df_full.loc[65:, "above_ma20"] = False
+
+    reg_full = compute_causal_market_regime(df_full).iloc[:65].reset_index(drop=True)
+    reg_cut = compute_causal_market_regime(df_cut).reset_index(drop=True)
+    pd.testing.assert_frame_equal(reg_full, reg_cut)
+    # Day 64 has full 60-session uptrend -> regime_ew_ma60 and regime_on_dual must be True
+    assert bool(reg_cut.iloc[64]["regime_ew_ma60"]) is True
+    assert bool(reg_cut.iloc[64]["regime_on_dual"]) is True
+    assert bool(reg_full.iloc[64]["regime_on_dual"]) is True
+
