@@ -39,9 +39,7 @@ def parse_sina_factor_js(text: str, stock_code: str, kind: str = "hfq") -> pd.Da
         if pd.isna(ex_date_ts):
             continue
         ex_date = ex_date_ts.date()
-        # Ignore Sina's synthetic 1900-01-01 base anchor row.
-        if ex_date.year < 1980:
-            continue
+        is_anchor = ex_date.year < 1980
         try:
             raw_factor = float(item["f"])
         except (KeyError, TypeError, ValueError):
@@ -55,6 +53,7 @@ def parse_sina_factor_js(text: str, stock_code: str, kind: str = "hfq") -> pd.Da
                 "ex_date": ex_date,
                 "raw_factor": raw_factor,
                 "cash_dividend": cash_div,
+                "is_anchor": is_anchor,
             }
         )
     if not parsed:
@@ -67,10 +66,16 @@ def parse_sina_factor_js(text: str, stock_code: str, kind: str = "hfq") -> pd.Da
         .reset_index(drop=True)
     )
     prev_factor = df["raw_factor"].shift(1).fillna(1.0)
-    action_type = f"{kind}_factor"
     events = []
     for row, prev in zip(df.itertuples(index=False), prev_factor):
-        step_ratio = row.raw_factor / prev if prev and prev > 0 else None
+        if row.is_anchor:
+            action_type = f"{kind}_anchor"
+            step_ratio = None
+            description = f"Sina {kind} base anchor factor={row.raw_factor}"
+        else:
+            action_type = f"{kind}_factor"
+            step_ratio = row.raw_factor / prev if prev and prev > 0 else None
+            description = f"Sina {kind} cumulative factor={row.raw_factor} (prev={prev})"
         events.append(
             {
                 "provider_name": "sina_finance",
@@ -80,7 +85,7 @@ def parse_sina_factor_js(text: str, stock_code: str, kind: str = "hfq") -> pd.Da
                 "split_ratio": step_ratio,
                 "cash_dividend": row.cash_dividend,
                 "raw_factor": row.raw_factor,
-                "description": f"Sina {kind} cumulative factor={row.raw_factor} (prev={prev})",
+                "description": description,
             }
         )
     return pd.DataFrame(events)

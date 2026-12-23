@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 import time
 from contextlib import contextmanager
 from datetime import date
@@ -22,7 +23,7 @@ from ..providers.hkex_daily_quotations import (
     infer_quotation_date_and_board,
     parse_daily_quotation_html,
 )
-from ..providers.sina_factors import SinaHKFactorProvider
+from ..providers.sina_factors import SinaHKFactorProvider, parse_sina_factor_js
 from ..storage.duckdb_store import DuckDBStore
 
 LOG = logging.getLogger(__name__)
@@ -237,14 +238,65 @@ def sync_hkex_quotations(
     return summary
 
 
+_SINA_FACTOR_FILE_RE = re.compile(r"^(\d{5})_(qfq|hfq)\.js$", re.IGNORECASE)
+
+
 def sync_sina_factors(
     settings: Settings,
-    stock_codes: list[str],
+    stock_codes: list[str] | None = None,
     *,
+    local_dir: str | Path | None = None,
     dry_run: bool = False,
     provider: SinaHKFactorProvider | None = None,
 ) -> dict:
-    codes = [normalize_stock_code(c) for c in stock_codes]
+    codes = [normalize_stock_code(c) for c in stock_codes] if stock_codes else []
+    code_filter = set(codes) if codes else None
+
+    if local_dir is not None:
+        base = Path(local_dir)
+        if not base.exists():
+            raise FileNotFoundError(f"Sina factor archive directory does not exist: {base}")
+        matched: list[tuple[Path, str, str]] = []
+        for path in sorted(base.rglob("*.js")):
+            m = _SINA_FACTOR_FILE_RE.match(path.name)
+            if not m:
+                continue
+            code, kind = normalize_stock_code(m.group(1)), m.group(2).lower()
+            if code_filter is not None and code not in code_filter:
+                continue
+            matched.append((path, code, kind))
+        seen_codes = sorted({code for _, code, _ in matched})
+        summary = {
+            "securities": len(seen_codes),
+            "files_processed": 0,
+            "events_saved": 0,
+            "failed": 0,
+            "mode": "local_dir",
+        }
+        if dry_run:
+            summary["files_matched"] = len(matched)
+            return summary
+        with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+            for idx, (path, code, kind) in enumerate(matched, start=1):
+                try:
+                    text = path.read_text(encoding="utf-8", errors="replace")
+                    events = parse_sina_factor_js(text, code, kind=kind)
+                    if not events.empty:
+                        summary["events_saved"] += store.save_corporate_actions(events)
+                    summary["files_processed"] += 1
+                except Exception as exc:
+                    LOG.warning("Failed to parse local Sina factor file %s: %s", path, exc)
+                    summary["failed"] += 1
+                if idx % 200 == 0 or idx == len(matched):
+                    LOG.info(
+                        "Sina local factors %d/%d: events_saved=%d failed=%d",
+                        idx,
+                        len(matched),
+                        summary["events_saved"],
+                        summary["failed"],
+                    )
+        return summary
+
     summary = {"securities": len(codes), "events_saved": 0, "failed": 0}
     if dry_run:
         return summary
@@ -447,9 +499,9 @@ def reconcile_bars(
                     hkex_map[(rec["stock_code"], rec["trade_date"])] = rec
 
             ca_where = (
-                f"{meta_code_sql} AND action_type IN ('split', 'consolidation', 'dividend', 'bonus_or_rights', 'hfq_factor')"
+                f"{meta_code_sql} AND action_type IN ('split', 'consolidation', 'dividend', 'bonus_or_rights', 'hfq_factor', 'qfq_factor')"
                 if meta_code_sql is not None
-                else "action_type IN ('split', 'consolidation', 'dividend', 'bonus_or_rights', 'hfq_factor')"
+                else "action_type IN ('split', 'consolidation', 'dividend', 'bonus_or_rights', 'hfq_factor', 'qfq_factor')"
             )
             ca = store.query_df(
                 f"""
@@ -463,10 +515,14 @@ def reconcile_bars(
         if not ca.empty:
             ca["ex_date"] = pd.to_datetime(ca["ex_date"]).dt.date
             for rec in ca.itertuples(index=False):
-                # Ignore factor anchor rows with no ratio change.
-                if rec.action_type == "hfq_factor" and rec.split_ratio is not None:
-                    if abs(float(rec.split_ratio) - 1.0) < 1e-6:
-                        continue
+                # Ignore factor rows with no ratio change (step_ratio == 1.0).
+                if (
+                    rec.action_type in ("hfq_factor", "qfq_factor")
+                    and rec.split_ratio is not None
+                    and not pd.isna(rec.split_ratio)
+                    and abs(float(rec.split_ratio) - 1.0) < 1e-6
+                ):
+                    continue
                 action_dates_map.setdefault(rec.stock_code, set()).add(rec.ex_date)
 
         audit_records: list[dict] = []
@@ -711,14 +767,24 @@ def reconcile_bars(
                             break
 
                 if primary_row is None:
-                    # Fallback to any remaining provider with a positive close.
+                    # Fallback to any remaining provider with a positive close,
+                    # excluding zero-volume placeholder rows with non-positive O/H/L
+                    # (e.g. akshare_sina O=H=L=0, close>0, volume=0).
                     for candidate in providers:
                         rec = by_provider[candidate]
-                        if (_safe_float(rec.get("close")) or 0) > 0:
-                            primary_name = candidate
-                            primary_row = rec
-                            selection_reason = f"{norm_policy}:fallback_{candidate}"
-                            break
+                        if (_safe_float(rec.get("close")) or 0) <= 0:
+                            continue
+                        vol_f = _safe_float(rec.get("volume"))
+                        is_zero_vol_placeholder = (vol_f is not None and vol_f == 0) and any(
+                            (val := _safe_float(rec.get(col))) is not None and val <= 0
+                            for col in ("open", "high", "low")
+                        )
+                        if is_zero_vol_placeholder:
+                            continue
+                        primary_name = candidate
+                        primary_row = rec
+                        selection_reason = f"{norm_policy}:fallback_{candidate}"
+                        break
 
                 if primary_row is None:
                     continue

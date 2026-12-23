@@ -54,7 +54,8 @@ def _extract_corporate_action(code: str, row_date: str, meta: object) -> dict | 
     elif meta.get("FHcontent"):
         action_type = "dividend"
     elif meta.get("HGcontent"):
-        action_type = "bonus_or_rights"
+        hg_text = str(meta.get("HGcontent") or "")
+        action_type = "buyback" if "回购" in hg_text else "bonus_or_rights"
     return {
         "provider_name": "tencent_finance",
         "stock_code": code,

@@ -824,4 +824,13 @@ def test_backfill_skips_covered_no_data_unless_retry_or_force(tmp_path, monkeypa
     assert c2["no_data"] == 1 and called == ["00001"]
 
 
+def test_tencent_extract_corporate_action_separates_buyback_from_bonus_or_rights():
+    from hkrocket.providers.tencent_hk import _extract_corporate_action
 
+    buyback = _extract_corporate_action("00700", "2026-12-18", {"HGcontent": "回购100万股"})
+    assert buyback is not None
+    assert buyback["action_type"] == "buyback"
+
+    rights = _extract_corporate_action("00700", "2026-12-18", {"HGcontent": "每10股供1股"})
+    assert rights is not None
+    assert rights["action_type"] == "bonus_or_rights"

@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from .adjustment import build_adjusted_bars
 from .calendar import HKEXCalendar
 from .config import hong_kong_today, load_settings
 from .features.price_volume import build_features
@@ -72,9 +73,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     factors = sub.add_parser(
         "sync-factors",
-        help="Fetch Sina HK corporate-action adjustment factor series (hfq/qfq)",
+        help="Fetch or reparse Sina HK corporate-action adjustment factor series (hfq/qfq)",
     )
     factors.add_argument("--codes-file", default=None)
+    factors.add_argument(
+        "--from-dir",
+        default=None,
+        help="Reparse archived local *_qfq.js / *_hfq.js files offline instead of fetching",
+    )
     factors.add_argument("--limit", type=int, default=None)
     factors.add_argument("--allow-unlisted", action="store_true")
     factors.add_argument("--dry-run", action="store_true")
@@ -109,6 +115,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     audit = sub.add_parser("audit-bars", help="Write bar coverage and data-quality reports")
     audit.add_argument("--source", choices=SOURCE_CHOICES, default=None)
+    audit.add_argument("--adjustment", default=None, help="Adjustment basis (defaults to config: raw)")
     audit.add_argument("--policy-version", default=None, help="Canonical policy version (canonical source only)")
     audit.add_argument("--sample-size", type=int, default=50)
     audit.add_argument("--codes-file", default=None, help="Audit only securities in this CSV manifest")
@@ -132,8 +139,23 @@ def build_parser() -> argparse.ArgumentParser:
     reconcile.add_argument("--allow-unlisted", action="store_true")
     reconcile.add_argument("--dry-run", action="store_true")
 
+    adj = sub.add_parser(
+        "build-adjusted-bars",
+        help="Build pure-multiplicative Sina qfq total-return adjusted bars (tr_verified) from canonical/raw",
+    )
+    adj.add_argument("--policy-version", default="policy_v2", help="Canonical policy version tag")
+    adj.add_argument("--target-adjustment", default="tr_verified", help="Target adjustment_type (default: tr_verified)")
+    adj.add_argument(
+        "--ordinary-only",
+        action="store_true",
+        help="Adjust only classified ordinary/ordinary_candidate securities",
+    )
+    adj.add_argument("--report-tag", default=None, help="Optional report filename suffix")
+    adj.add_argument("--dry-run", action="store_true")
+
     features = sub.add_parser("build-features", help="Build price/volume features")
     features.add_argument("--source", choices=SOURCE_CHOICES, default=None)
+    features.add_argument("--adjustment", default=None, help="Adjustment basis (defaults to config: raw)")
     features.add_argument("--policy-version", default=None, help="Canonical policy version (canonical source only)")
     features.add_argument(
         "--ordinary-only",
@@ -144,6 +166,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     labels = sub.add_parser("build-labels", help="Build forward MFE/MAE labels")
     labels.add_argument("--source", choices=SOURCE_CHOICES, default=None)
+    labels.add_argument("--adjustment", default=None, help="Adjustment basis (defaults to config: raw)")
     labels.add_argument("--policy-version", default=None, help="Canonical policy version (canonical source only)")
     labels.add_argument(
         "--ordinary-only",
@@ -167,6 +190,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     study = sub.add_parser("event-study", help="Evaluate volume/price event conditions")
     study.add_argument("--source", choices=SOURCE_CHOICES, default=None)
+    study.add_argument("--adjustment", default=None, help="Adjustment basis (defaults to config: raw)")
     study.add_argument("--policy-version", default=None, help="Canonical policy version (canonical source only)")
     study.add_argument("--horizon", type=int, default=20)
     study.add_argument("--cooldown", type=int, default=None)
@@ -180,6 +204,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     scan = sub.add_parser("scan", help="Export latest rule-based volume/price candidates")
     scan.add_argument("--source", choices=SOURCE_CHOICES, default=None)
+    scan.add_argument("--adjustment", default=None, help="Adjustment basis (defaults to config: raw)")
     scan.add_argument("--policy-version", default=None, help="Canonical policy version (canonical source only)")
     scan.add_argument("--min-amount-ratio", type=float, default=2.0)
     scan.add_argument("--min-return-1d", type=float, default=0.03)
@@ -278,20 +303,46 @@ def _run(args: argparse.Namespace) -> int:
         return 0
 
     if args.command == "sync-factors":
-        with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        if args.from_dir:
+            if args.limit is not None and not args.codes_file:
+                raise SystemExit("--limit cannot be combined with --from-dir without --codes-file")
             if args.codes_file:
-                codes = validate_candidate_codes(
-                    store, read_codes_file(args.codes_file), allow_unlisted=args.allow_unlisted
-                )
+                with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+                    codes = validate_candidate_codes(
+                        store, read_codes_file(args.codes_file), allow_unlisted=args.allow_unlisted
+                    )
             else:
-                codes = store.get_universe(include_unknown=False)
+                codes = None
+        else:
+            with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+                if args.codes_file:
+                    codes = validate_candidate_codes(
+                        store, read_codes_file(args.codes_file), allow_unlisted=args.allow_unlisted
+                    )
+                else:
+                    codes = store.get_universe(include_unknown=False)
         if args.limit is not None:
             if args.limit <= 0:
                 raise SystemExit("--limit must be positive")
-            codes = codes[:args.limit]
-        summary = sync_sina_factors(settings, codes, dry_run=args.dry_run)
+            if codes is not None:
+                codes = codes[:args.limit]
+        summary = sync_sina_factors(
+            settings, codes, local_dir=args.from_dir, dry_run=args.dry_run
+        )
         print(summary)
         return 0 if summary["failed"] == 0 else 2
+
+    if args.command == "build-adjusted-bars":
+        summary = build_adjusted_bars(
+            settings,
+            policy_version=args.policy_version,
+            target_adjustment=args.target_adjustment,
+            ordinary_only=args.ordinary_only,
+            dry_run=args.dry_run,
+            report_tag=args.report_tag,
+        )
+        print(summary)
+        return 0
 
     if args.command == "reconcile-bars":
         if args.ordinary_only and args.codes_file:
@@ -412,7 +463,7 @@ def _run(args: argparse.Namespace) -> int:
 
     if args.command == "audit-bars":
         source_name = _provider_name(_selected_source(args, settings))
-        adjustment_type = settings.adjustment or "raw"
+        adjustment_type = (args.adjustment or settings.adjustment or "raw").strip().lower()
         policy_version = _selected_policy(source_name, args.policy_version)
         if args.dry_run:
             if args.codes_file:
@@ -452,7 +503,7 @@ def _run(args: argparse.Namespace) -> int:
 
     if args.command == "build-features":
         source_name = _provider_name(_selected_source(args, settings))
-        adjustment_type = settings.adjustment or "raw"
+        adjustment_type = (args.adjustment or settings.adjustment or "raw").strip().lower()
         policy_version = _selected_policy(source_name, args.policy_version)
         with DuckDBStore(settings.db_path, settings.raw_dir) as store:
             if args.ordinary_only:
@@ -500,7 +551,7 @@ def _run(args: argparse.Namespace) -> int:
 
     if args.command == "build-labels":
         source_name = _provider_name(_selected_source(args, settings))
-        adjustment_type = settings.adjustment or "raw"
+        adjustment_type = (args.adjustment or settings.adjustment or "raw").strip().lower()
         policy_version = _selected_policy(source_name, args.policy_version)
         raw_horizons = args.horizons or ",".join(str(value) for value in settings.horizons)
         try:
@@ -600,7 +651,7 @@ def _run(args: argparse.Namespace) -> int:
         if not (0.0 < min_window_coverage <= 1.0):
             raise SystemExit("--min-window-coverage must be in (0.0, 1.0]")
         source_name = _provider_name(_selected_source(args, settings))
-        adjustment_type = settings.adjustment or "raw"
+        adjustment_type = (args.adjustment or settings.adjustment or "raw").strip().lower()
         policy_version = _selected_policy(source_name, args.policy_version)
         _, complete_status = price_basis_label(adjustment_type)
         calendar = HKEXCalendar()
@@ -702,7 +753,7 @@ def _run(args: argparse.Namespace) -> int:
         if args.limit <= 0:
             raise SystemExit("--limit must be positive")
         source_name = _provider_name(_selected_source(args, settings))
-        adjustment_type = settings.adjustment or "raw"
+        adjustment_type = (args.adjustment or settings.adjustment or "raw").strip().lower()
         policy_version = _selected_policy(source_name, args.policy_version)
         if args.dry_run:
             print(
