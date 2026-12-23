@@ -8,7 +8,7 @@
     A_VAS_VR20_AMT: { short: "A", name: "放量 + 成交额", role: "基准", cls: "" },
     B_VAS_VR20_AR20_AMT: { short: "B", name: "放量 + 放额", role: "基准", cls: "" },
     C_PVB_20D: { short: "C", name: "20 日放量突破", role: "突破", cls: "" },
-    D_A2I_RNG30_P2: { short: "D", name: "底部吸筹启动", role: "辅助", cls: "d" },
+    D_A2I_RNG30_P2: { short: "D", name: "低波整理突破", role: "辅助", cls: "d" },
     E_SURGE_SCORE_TOP20: { short: "E", name: "全局评分 v1 Top20", role: "排名", cls: "" },
     F_PVB_40D_CLEAN: { short: "F", name: "40 日清洁突破", role: "备选", cls: "f" },
     F_CALM_POOL: { short: "F冷静", name: "冷静突破池 (RV<6%)", role: "候选池", cls: "f" },
@@ -1034,10 +1034,10 @@
 
     renderKpis("overviewKpis", [
       {
-        label: "G 主推 · u/(u+l)",
+        label: "G 主推 · u/(u+l)条件比",
         val: fmtPct(g?.u_over_ul),
         cls: isFiniteNum(g?.u_over_ul) ? (g.u_over_ul >= 1 / 3 ? "pos" : "neg") : "",
-        sub: g ? `平衡线 33.33% · ${fmtInt(g.valid_label_count)} 样本` : "等待 ablation_abcd.csv",
+        sub: g ? `纯二元参考 33.33%（不含超时） · ${fmtInt(g.valid_label_count)} 样本` : "等待 ablation_abcd.csv",
       },
       {
         label: "G 主推 · 毛均收益",
@@ -1144,11 +1144,11 @@
       { key: "valid_label_count", label: "有效样本", type: "int" },
       { key: "avg_pt_pct", label: "平均止盈", type: "spct" },
       { key: "avg_sl_pct", label: "平均止损", type: "spct" },
-      { key: "breakeven_u_over_ul", label: "平衡线", type: "pct" },
+      { key: "breakeven_u_over_ul", label: "纯二元参考线", type: "pct" },
       { key: "upper_hit_rate", label: "先止盈", type: "pct" },
       { key: "lower_hit_rate", label: "先止损", type: "pct" },
       { key: "u_over_ul", label: "u/(u+l)", type: "pct" },
-      { key: "edge_vs_breakeven_pp", label: "超平衡线", type: "pp", cls: (v) => isFiniteNum(v) ? (v >= 0 ? "pos" : "neg") : "neutral" },
+      { key: "edge_vs_breakeven_pp", label: "超参考线", type: "pp", cls: (v) => isFiniteNum(v) ? (v >= 0 ? "pos" : "neg") : "neutral" },
       { key: "gross_return_mean", label: "毛均收益", type: "spct", cls: (v) => isFiniteNum(v) ? (v >= 0 ? "pos" : "neg") : "neutral" },
       { key: "holding_sessions_median", label: "持有中位(日)", type: "num2" },
     ], "未载入 barrier_sensitivity.csv（Phase 2A-5 P1-1）");
@@ -1222,7 +1222,7 @@
       values: folds.map((f) => wf.find((r) => r.rule === code && String(r.fold_id) === f)?.[wfMetric] ?? null),
     }));
     const wfRef = wfMetric === "test_u_over_ul"
-      ? { value: 1 / 3, label: "33.33% 平衡线" }
+      ? { value: 1 / 3, label: "33.33% 二元参考线" }
       : wfMetric === "test_gross_return_mean"
         ? { value: 0, label: "0% 基准" }
         : wfMetric.startsWith("lift_")
@@ -1275,7 +1275,7 @@
       { key: "selector", label: "选择器", render: (v) => `<span class="table-code">${esc(v)}</span>` },
       { key: "selected_breakout_days", label: "突破日", type: "int" },
       { key: "selected_range_20_max", label: "振幅上限", type: "pct" },
-      { key: "selected_persist_5d_min", label: "持续天数", type: "int" },
+      { key: "selected_persist_5d_min", label: "5日放量≥天", type: "int" },
       { key: "selected_ret_5d_max", label: "5日涨上限", type: "pct" },
       { key: "train_u_over_ul", label: "训练 u/(u+l)", type: "pct" },
       { key: "test_valid_signals", label: "测试信号", type: "int" },
@@ -1358,7 +1358,7 @@
     }
     drawGroupedBars($("rvChart"), $("rvEmpty"), "rvLegend", rvCats, rvSeries, {
       min: 0,
-      refLine: { value: 1 / 3, label: "33.33% 平衡线", color: pal[3] },
+      refLine: { value: 1 / 3, label: "33.33% 二元参考线", color: pal[3] },
     });
 
     const rvFocus = rvAll.filter((r) => r.rule === "G_HYBRID_FRESH_IGNITION" || r.rule === "I_IGNITION_RANK_TOP5");
@@ -1428,7 +1428,7 @@
     const cfgMap = {
       vas: { title: "VAS 参数热力图", sub: "VR 倍数 × 成交金额门槛", xKey: "z_hkd", yKey: "vr_min", filters: ["lookback", "vr_mode", "ar_min", "active_days_min"] },
       pvb: { title: "PVB 参数热力图", sub: "突破周期 × 成交金额门槛", xKey: "z_hkd", yKey: "breakout_days", filters: ["close_pos_min"] },
-      a2i: { title: "A2I 参数热力图", sub: "振幅上限 × 持续放量天数", xKey: "persist_5d_min", yKey: "range_20_max", filters: ["z_hkd"] },
+      a2i: { title: "A2I 参数热力图", sub: "振幅上限 × 5日放量天数(≥1.5x中位)", xKey: "persist_5d_min", yKey: "range_20_max", filters: ["z_hkd"] },
     };
     const cfg = cfgMap[algo];
     const rows = state.data[fileMap[algo]] || [];
@@ -1685,7 +1685,7 @@
       { key: "vr20_mean", label: "VR20", type: "num2" },
       { key: "ar20_med", label: "AR20", type: "num2" },
       { key: "vr40_mean", label: "VR40", type: "num2" },
-      { key: "persist_amt_5d", label: "持续5d", type: "int" },
+      { key: "persist_amt_5d", label: "5日放量天", type: "int" },
       { key: "rv_20_prev", label: "RV20", type: "pct" },
       { key: "ret_5d", label: "5日涨", type: "spct" },
       { key: "ca_prev_5s", label: "风险提示(因果)", render: (_, r) => warningBadges(r) },
@@ -1724,7 +1724,7 @@
       ["5日 / 20日收益", `${fmtVal(r.ret_5d, "spct")} / ${fmtVal(r.ret_20d, "spct")}`],
       ["前20日波动 RV20", fmtVal(r.rv_20_prev, "pct")],
       ["前20日振幅 Range20", fmtVal(r.range_20_prev, "pct")],
-      ["持续放量天数 (5d)", fmtVal(r.persist_amt_5d, "int")],
+      ["5日放量天数(≥1.5x中位)", fmtVal(r.persist_amt_5d, "int")],
       ["收盘位置 close_pos", fmtVal(r.close_pos, "num2")],
       ["池内排名 / 分数", `${fmtVal(r.ignition_rank, "int")} / ${fmtVal(r.ignition_rank_score, "num4")}`],
       ["因果风险 ca_prev_5s", fmtVal(r.ca_prev_5s, "bool")],
@@ -1775,7 +1775,7 @@
       { key: "record_mode", label: "模式" },
       { key: "rules_triggered", label: "触发规则" },
       { key: "entry_date", label: "入场日" },
-      { key: "entry_raw_open", label: "T+1开盘", type: "num2" },
+      { key: "entry_raw_open", label: "入场开盘", type: "num2" },
       { key: "entry_gap_pct", label: "跳空", type: "spct" },
       { key: "elapsed_sessions", label: "已历日", type: "int" },
       { key: "ret_5d_fwd", label: "5日", type: "spct" },
@@ -1936,7 +1936,7 @@
         profit_take: $("opStudyPt")?.value || 0.30,
         stop_loss: $("opStudySl")?.value || -0.15,
         cooldown: $("opStudyCd")?.value || 10,
-        output_dir: $("opStudyOut")?.value?.trim() || "phase2a5_surge_study",
+        output_dir: $("opStudyOut")?.value?.trim() || "",
         dataset_version: $("opSyncDataset")?.value?.trim() || "",
       };
     }

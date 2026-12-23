@@ -70,22 +70,40 @@ def test_build_action_steps_allowlist_and_guards(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="must be in"):
         build_action_steps("daily_scan_only", {"horizon": 999}, repo_root=repo)
 
+    # Existing version cannot be overwritten silently without overwrite=True.
+    with pytest.raises(ValueError, match="already exists"):
+        build_action_steps(
+            "daily_sync_and_scan",
+            {"lookback_days": 7, "dataset_version": "v20261223_p2"},
+            repo_root=repo,
+        )
+
     steps = build_action_steps(
         "daily_sync_and_scan",
-        {"lookback_days": 7, "dataset_version": "v20261223_p2"},
+        {"lookback_days": 7},
         repo_root=repo,
     )
     assert len(steps) == 8
     assert all(isinstance(argv, list) and "hkrocket.cli" in argv for _, argv in steps)
+    export_step = steps[6][1]
+    assert "--overwrite" not in export_step
+
+    steps_ow = build_action_steps(
+        "export_bundle",
+        {"dataset_version": "v20261223_p2", "overwrite": True},
+        repo_root=repo,
+    )
+    assert "--overwrite" in steps_ow[-1][1]
 
     study_steps = build_action_steps(
         "run_surge_study",
-        {"dataset_version": "v20261223_p2", "output_dir": "custom_run", "horizons": "10,20"},
+        {"dataset_version": "v20261223_p2", "output_dir": "", "horizons": "10,20"},
         repo_root=repo,
     )
     assert len(study_steps) == 1
     assert "surge-study" in study_steps[0][1]
     assert "--horizons" in study_steps[0][1]
+    assert "phase2a5_surge_study_" in study_steps[0][0]
 
 
 def test_job_manager_single_active_lock_and_logs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -215,12 +233,28 @@ def test_http_server_endpoints_and_security(tmp_path: Path) -> None:
         assert pl["notes"]["00517"] == "watch breakout"
         assert pl["manual_observations"]["2026-12-22_00517"]["spread_pct"] == "0.3"
 
-        # Cross-origin POST rejected
+        # Cross-origin, cross-port loopback Origin, and non-loopback Host POST rejected
         code, _ = _http_req(
             f"{base}/api/notes",
             method="POST",
             body={"key": "00517", "value": "evil"},
             headers={"Origin": "https://evil.example"},
+        )
+        assert code == 403
+
+        code, _ = _http_req(
+            f"{base}/api/notes",
+            method="POST",
+            body={"key": "00517", "value": "evil_port"},
+            headers={"Origin": f"http://127.0.0.1:{port + 1}"},
+        )
+        assert code == 403
+
+        code, _ = _http_req(
+            f"{base}/api/notes",
+            method="POST",
+            body={"key": "00517", "value": "evil_host"},
+            headers={"Host": "evil.example"},
         )
         assert code == 403
 

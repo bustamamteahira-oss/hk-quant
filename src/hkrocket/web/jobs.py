@@ -14,6 +14,11 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
+
 LOG = logging.getLogger(__name__)
 
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
@@ -97,6 +102,28 @@ def _resolve_child_dir(root: Path, name: str, *, label: str) -> Path:
     return target
 
 
+def _new_dated_dataset_version(repo_root: Path) -> str:
+    bundle_root = repo_root / "dist" / "hk_market_data"
+    base = f"v{datetime.now(timezone.utc).strftime('%Y%m%d')}_p2"
+    if not (bundle_root / base).exists():
+        return base
+    idx = 2
+    while (bundle_root / f"{base}_{idx}").exists():
+        idx += 1
+    return f"{base}_{idx}"
+
+
+def _new_dated_study_dir(repo_root: Path) -> str:
+    reports_root = repo_root / "reports"
+    base = f"phase2a5_surge_study_{datetime.now(timezone.utc).strftime('%Y%m%d')}"
+    if not (reports_root / base).exists():
+        return base
+    idx = 2
+    while (reports_root / f"{base}_{idx}").exists():
+        idx += 1
+    return f"{base}_{idx}"
+
+
 def _default_dataset_version(repo_root: Path) -> str:
     bundle_root = repo_root / "dist" / "hk_market_data"
     if bundle_root.exists():
@@ -106,7 +133,7 @@ def _default_dataset_version(repo_root: Path) -> str:
         )
         if candidates:
             return candidates[0]
-    return f"v{datetime.now(timezone.utc).strftime('%Y%m%d')}_p2"
+    return _new_dated_dataset_version(repo_root)
 
 
 def build_action_steps(
@@ -136,11 +163,20 @@ def build_action_steps(
 
     bundle_root = repo_root / "dist" / "hk_market_data"
     reports_root = repo_root / "reports"
-    ds_ver = validate_safe_name(
-        p.get("dataset_version") or _default_dataset_version(repo_root),
-        label="dataset_version",
-    )
+    is_write_bundle_action = action in ("export_bundle", "daily_sync_and_scan")
+    raw_ds_ver = str(p.get("dataset_version") or "").strip()
+    if raw_ds_ver:
+        ds_ver = validate_safe_name(raw_ds_ver, label="dataset_version")
+    elif is_write_bundle_action:
+        ds_ver = _new_dated_dataset_version(repo_root)
+    else:
+        ds_ver = _default_dataset_version(repo_root)
     bundle_dir = _resolve_child_dir(bundle_root, ds_ver, label="dataset_version")
+    allow_overwrite = bool(p.get("overwrite", False))
+    if is_write_bundle_action and bundle_dir.exists() and not allow_overwrite:
+        raise ValueError(
+            f"Bundle version already exists: {ds_ver}. Leave blank to auto-create a new dated version or set overwrite=true."
+        )
     monitor_dir = _resolve_child_dir(reports_root, str(p.get("monitor_dir") or "daily_monitor"), label="monitor_dir")
     ledger_path = monitor_dir / "paper_track_ledger.csv"
 
@@ -186,16 +222,15 @@ def build_action_steps(
                 f"重建 tr_verified ({policy})",
                 _cmd("build-adjusted-bars", "--policy-version", policy, "--ordinary-only"),
             ))
-        steps.append((
-            f"导出数据包 {ds_ver}",
-            _cmd(
-                "export-data-product",
-                "--output-dir", str(bundle_root),
-                "--version", ds_ver,
-                "--policy-version", policy,
-                "--overwrite",
-            ),
-        ))
+        exp_args = [
+            "export-data-product",
+            "--output-dir", str(bundle_root),
+            "--version", ds_ver,
+            "--policy-version", policy,
+        ]
+        if allow_overwrite:
+            exp_args.append("--overwrite")
+        steps.append((f"导出数据包 {ds_ver}", _cmd(*exp_args)))
         return steps
 
     if action == "daily_scan_only":
@@ -241,7 +276,8 @@ def build_action_steps(
     if action == "run_surge_study":
         if not (bundle_dir / "manifest.json").exists():
             raise ValueError(f"Bundle not found: {ds_ver} (missing manifest.json)")
-        out_name = validate_safe_name(p.get("output_dir") or "phase2a5_surge_study", label="output_dir")
+        raw_out = str(p.get("output_dir") or "").strip()
+        out_name = validate_safe_name(raw_out, label="output_dir") if raw_out else _new_dated_study_dir(repo_root)
         out_dir = _resolve_child_dir(reports_root, out_name, label="output_dir")
         horizons = str(p.get("horizons") or "10,20,30").strip()
         if not _HORIZONS_RE.match(horizons):
@@ -269,6 +305,14 @@ def build_action_steps(
     if action == "daily_sync_and_scan":
         lookback = _validate_int(p.get("lookback_days"), label="lookback_days", lo=1, hi=60, default=10)
         q_start = (date.today() - timedelta(days=max(7, lookback))).isoformat()
+        exp_args = [
+            "export-data-product",
+            "--output-dir", str(bundle_root),
+            "--version", ds_ver,
+            "--policy-version", policy,
+        ]
+        if allow_overwrite:
+            exp_args.append("--overwrite")
         return [
             ("更新 Tencent 日线", _cmd("update-daily", "--source", "tencent", "--lookback-days", str(lookback))),
             ("更新 Sina 日线", _cmd("update-daily", "--source", "sina", "--lookback-days", str(lookback))),
@@ -276,16 +320,7 @@ def build_action_steps(
             ("同步 Sina 复权因子", _cmd("sync-factors")),
             (f"跨源对账生成主线 ({policy})", _cmd("reconcile-bars", "--build-canonical", "--policy-version", policy, "--ordinary-only")),
             (f"重建 tr_verified ({policy})", _cmd("build-adjusted-bars", "--policy-version", policy, "--ordinary-only")),
-            (
-                f"导出数据包 {ds_ver}",
-                _cmd(
-                    "export-data-product",
-                    "--output-dir", str(bundle_root),
-                    "--version", ds_ver,
-                    "--policy-version", policy,
-                    "--overwrite",
-                ),
-            ),
+            (f"导出数据包 {ds_ver}", _cmd(*exp_args)),
             (
                 "秒级扫描并更新纸面跟踪台账",
                 _cmd(
@@ -454,8 +489,22 @@ class JobManager:
         env["PYTHONUNBUFFERED"] = "1"
         env["HKROCKET_DATA_DIR"] = env.get("HKROCKET_DATA_DIR", str(self.repo_root / "data"))
 
+        lock_fh: Any = None
+        lock_path = self.repo_root / "data" / ".hkrocket_write.lock"
         try:
             with Path(job.log_path).open("w", encoding="utf-8") as fh:
+                if fcntl is not None:
+                    lock_path.parent.mkdir(parents=True, exist_ok=True)
+                    lock_fh = lock_path.open("a+", encoding="utf-8")
+                    try:
+                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        with self._lock:
+                            job.status = "failed"
+                            job.error = "另一个工作台进程正在写入 DuckDB，请等待其完成后重试。"
+                            job.finished_at = datetime.now(timezone.utc).isoformat()
+                        self._append_log(job, fh, f"[ERROR] {job.error}")
+                        return
                 self._append_log(job, fh, f"启动任务: {job.label} ({len(steps)} 步)")
                 for idx, (step_label, argv) in enumerate(steps, start=1):
                     with self._lock:
@@ -511,6 +560,12 @@ class JobManager:
                 job.error = str(exc)
                 job.finished_at = datetime.now(timezone.utc).isoformat()
         finally:
+            if lock_fh is not None:
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                finally:
+                    lock_fh.close()
             with self._lock:
                 self._active_proc = None
                 if self._active_job_id == job_id:

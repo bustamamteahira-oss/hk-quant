@@ -214,11 +214,20 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _check_local_origin(self) -> bool:
+        host_hdr = (self.headers.get("Host") or "").strip()
+        if host_hdr:
+            parsed_host = urlparse(f"http://{host_hdr}")
+            if parsed_host.hostname not in ("127.0.0.1", "localhost", "::1"):
+                return False
         origin = self.headers.get("Origin")
         if not origin:
             return True
         parsed = urlparse(origin)
-        return parsed.hostname in ("127.0.0.1", "localhost", "::1")
+        if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+            return False
+        server_port = self.server.server_address[1]
+        origin_port = parsed.port if parsed.port is not None else 80
+        return origin_port == server_port
 
     def _read_json_body(self) -> dict[str, Any]:
         length_raw = self.headers.get("Content-Length", "0")

@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import logging
-from datetime import date, timedelta
+import subprocess
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import duckdb
@@ -51,7 +52,13 @@ LEDGER_COLUMNS: tuple[str, ...] = (
     "board",
     "record_mode",
     "rules_triggered",
+    "fresh_rules",
     "in_cooldown_10s",
+    "dataset_version",
+    "policy_version",
+    "code_commit",
+    "data_as_of_date",
+    "calculated_at",
     "ignition_rank",
     "ignition_rank_score",
     "raw_close_sig",
@@ -92,6 +99,21 @@ LEDGER_COLUMNS: tuple[str, ...] = (
     "tb_exit_ret",
     "tb_holding_sessions",
 )
+
+
+def _current_git_commit() -> str:
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        sha = res.stdout.strip()
+        return sha if res.returncode == 0 and sha else "unknown"
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
 
 
 def _sql_quote(value: str) -> str:
@@ -489,11 +511,16 @@ def _evaluate_ledger_row_forward(
 def _summarize_paper_ledger(ledger: pd.DataFrame, rules: tuple[str, ...]) -> pd.DataFrame:
     if ledger.empty:
         return pd.DataFrame()
+    has_fresh_rules = "fresh_rules" in ledger.columns
     slices: list[tuple[str, pd.DataFrame]] = [("ALL_TRACKED_FRESH", ledger[~ledger["in_cooldown_10s"].map(_parse_bool)])]
     slices.append(("ALL_TRACKED_INCL_COOLDOWN", ledger))
     for rn in rules:
         sub = ledger[ledger["rules_triggered"].fillna("").astype(str).apply(lambda s: rn in s.split("|"))]
-        slices.append((f"{rn}_FRESH", sub[~sub["in_cooldown_10s"].map(_parse_bool)]))
+        if has_fresh_rules:
+            sub_fresh = sub[sub["fresh_rules"].fillna("").astype(str).apply(lambda s: rn in s.split("|"))]
+        else:
+            sub_fresh = sub[~sub["in_cooldown_10s"].map(_parse_bool)]
+        slices.append((f"{rn}_FRESH", sub_fresh))
         slices.append((f"{rn}_INCL_COOLDOWN", sub))
 
     rows: list[dict] = []
@@ -547,13 +574,17 @@ def update_paper_track(
     _precomputed_panel: pd.DataFrame | None = None,
 ) -> dict:
     """Append daily candidates to an idempotent CSV ledger and backfill forward outcomes."""
-    bdir, _ = validate_bundle_dir(bundle_dir)
+    bdir, manifest = validate_bundle_dir(bundle_dir)
     lpath = Path(ledger_path)
     out_dir = lpath.parent
     out_dir.mkdir(parents=True, exist_ok=True)
 
     bundle_max = _bundle_max_date(bdir)
     target_date = min(as_of, bundle_max) if as_of is not None else bundle_max
+    dataset_version = bdir.name
+    policy_version = str(manifest.get("policy_version") or "unknown")
+    code_commit = _current_git_commit()
+    calc_ts = datetime.now(timezone.utc).isoformat()
 
     cal_df = pd.read_parquet(bdir / "trading_calendar.parquet")
     cal_df = cal_df[cal_df["exchange"] == "XHKG"].sort_values("session_index")
@@ -580,17 +611,30 @@ def update_paper_track(
 
     # Build lookup of existing keys (preserve live_recorded rows over seeded_replay).
     existing_keys = set(zip(existing["signal_date"].tolist(), existing["stock_code"].tolist())) if not existing.empty else set()
-    # Track last fresh signal sidx per stock_code for cooldown flagging.
-    last_fresh_sidx: dict[str, int] = {}
+    # Track last fresh signal sidx independently per (rule, stock_code).
+    last_fresh_by_rule: dict[str, dict[str, int]] = {rn: {} for rn in valid_rules}
     if not existing.empty:
+        has_fr_col = "fresh_rules" in existing.columns
         for _, er in existing.sort_values(["stock_code", "signal_date"]).iterrows():
             sd = er["signal_date"]
             sc = er["stock_code"]
             s_i = date_to_sidx.get(sd)
-            if s_i is not None and not _parse_bool(er.get("in_cooldown_10s", False)):
-                prev = last_fresh_sidx.get(sc, -10**9)
+            if s_i is None:
+                continue
+            if has_fr_col:
+                fr_raw = er.get("fresh_rules")
+                fr_set = {x for x in str(fr_raw).split("|") if x} if pd.notna(fr_raw) else set()
+            elif not _parse_bool(er.get("in_cooldown_10s", False)):
+                trig_raw = er.get("rules_triggered")
+                fr_set = {x for x in str(trig_raw).split("|") if x} if pd.notna(trig_raw) else set()
+            else:
+                fr_set = set()
+            for rn in fr_set:
+                if rn not in last_fresh_by_rule:
+                    last_fresh_by_rule[rn] = {}
+                prev = last_fresh_by_rule[rn].get(sc, -10**9)
                 if s_i > prev:
-                    last_fresh_sidx[sc] = s_i
+                    last_fresh_by_rule[rn][sc] = s_i
 
     new_rows: list[dict] = []
     if not panel.empty:
@@ -613,18 +657,29 @@ def update_paper_track(
             if (sd, sc) in existing_keys:
                 continue
             s_i = int(pr["session_index"])
-            prev_f = last_fresh_sidx.get(sc, -10**9)
-            in_cd = (s_i - prev_f) < cooldown_sessions
-            if not in_cd:
-                last_fresh_sidx[sc] = s_i
-            triggered = "|".join(rn for rn in valid_rules if bool(pr[rn]))
+            trig_list = [rn for rn in valid_rules if bool(pr[rn])]
+            fresh_list: list[str] = []
+            for rn in trig_list:
+                prev_f = last_fresh_by_rule[rn].get(sc, -10**9)
+                if (s_i - prev_f) >= cooldown_sessions:
+                    fresh_list.append(rn)
+                    last_fresh_by_rule[rn][sc] = s_i
+            triggered = "|".join(trig_list)
+            fresh_rules_str = "|".join(fresh_list)
+            in_cd = len(fresh_list) == 0
             new_rows.append({
                 "signal_date": sd,
                 "stock_code": sc,
                 "board": pr.get("board"),
                 "record_mode": eff_mode,
                 "rules_triggered": triggered,
+                "fresh_rules": fresh_rules_str,
                 "in_cooldown_10s": bool(in_cd),
+                "dataset_version": dataset_version,
+                "policy_version": policy_version,
+                "code_commit": code_commit,
+                "data_as_of_date": str(target_date),
+                "calculated_at": calc_ts,
                 "ignition_rank": pr.get("ignition_rank"),
                 "ignition_rank_score": pr.get("ignition_rank_score"),
                 "raw_close_sig": pr.get("raw_close"),
@@ -672,6 +727,16 @@ def update_paper_track(
             d_to_s, eff_max_date, max_entry_session_gap=max_entry_session_gap,
         )
         rec.update(fwd)
+        # Preserve original provenance if present; stamp backfill timestamp.
+        if not rec.get("dataset_version") or pd.isna(rec.get("dataset_version")):
+            rec["dataset_version"] = dataset_version
+        if not rec.get("policy_version") or pd.isna(rec.get("policy_version")):
+            rec["policy_version"] = policy_version
+        if not rec.get("code_commit") or pd.isna(rec.get("code_commit")):
+            rec["code_commit"] = code_commit
+        if not rec.get("data_as_of_date") or pd.isna(rec.get("data_as_of_date")):
+            rec["data_as_of_date"] = str(target_date)
+        rec["calculated_at"] = calc_ts
         updated_records.append(rec)
 
     out_df = pd.DataFrame(updated_records)
@@ -693,10 +758,13 @@ def update_paper_track(
     md_lines = [
         f"# 模拟盘前向跟踪台账汇总（截至 `{target_date}`）",
         "",
-        f"- 台账文件：`{lpath.name}` | 总记录：**{len(out_df):,}** | 本次新增：**{len(new_rows):,}**",
-        "- 口径说明：T+1 开盘入场、纯毛收益（无交易成本/滑点），开盘跳空穿障按实际开盘价结算；`seeded_replay` 为历史回放预热，`live_recorded` 为真实每日追加。",
+        f"- 台账文件：`{lpath.name}` | 总记录：**{len(out_df):,}** | 本次新增：**{len(new_rows):,}** | 当前数据包：`{dataset_version}` (`{policy_version}` / `{code_commit}`)",
+        "- 口径说明：信号后下一条有效日线开盘入场（数据缺失时最多容许 5 个 XHKG 交易日延迟），纯毛收益（不含佣金/印花税/滑点），开盘跳空穿障按实际开盘价结算。",
+        "- 指标提示：`u/(u+l)` 为**上下障碍条件比例**（不含超时与同日双向歧义单），不是总体胜率；判断总体期望请优先看**完结毛均**。",
+        "- 验证提示：`seeded_replay` 为历史回放预热，仅用于校验口径一致性，不能视为前向跟踪；真正前向验证只看 `live_recorded`。",
+        "- 冷却规则：各策略（`G`/`I5`/`F` 等）分别维护独立 10 个交易日冷却状态（`fresh_rules`），互不遮挡。",
         "",
-        "| 分组 | 总数 | 待入场 | 持仓中 | 已完结 | 暴涨 | 止损 | 超时 | u/(u+l) | 完结毛均 | 完结中位 | 在仓浮盈 | 平均开盘跳空 |",
+        "| 分组 | 总数 | 待入场 | 持仓中 | 已完结 | 暴涨 | 止损 | 超时 | u/(u+l)条件比 | 完结毛均 | 完结中位 | 在仓浮盈 | 平均开盘跳空 |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for _, sr in sum_df.iterrows():

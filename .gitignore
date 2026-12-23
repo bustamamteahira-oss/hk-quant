@@ -15,7 +15,15 @@ reports/*.json
 reports/*.html
 reports/*.parquet
 reports/*.md
+reports/**/*.csv
+reports/**/*.json
+reports/**/*.html
+reports/**/*.parquet
+reports/**/*.md
 reports/offline_deep_audit_*/
+reports/daily_monitor/
+reports/phase2a*_surge_study*/
+reports/web_jobs/
 !reports/.gitkeep
 *.log
 .DS_Store
