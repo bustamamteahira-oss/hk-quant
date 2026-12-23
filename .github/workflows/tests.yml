@@ -4,6 +4,7 @@ on:
   push:
     branches: [main, "feature/**"]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   test:
@@ -21,9 +22,35 @@ jobs:
       - run: |
           bash -n scripts/run_full_local.sh
           bash -n scripts/run_full_local.command
+          python3 - <<'PY'
+          import pathlib, re, sys
+          patterns = [
+              (r"\bdeclare\s+-[A-Za-z]*A", "declare -A (associative array)"),
+              (r"\b(?:mapfile|readarray)\b", "mapfile/readarray"),
+              (r"\blocal\s+-n\b", "local -n (nameref)"),
+              (r"\$\{[^}\n]+(?:,,|\^\^)\}", "case modification ${var,,}/${var^^}"),
+              (r"\|\&", "|& pipe"),
+              (r";;&", ";;& case fallthrough"),
+              (r"\bshopt\s+-s\s+globstar\b", "globstar"),
+          ]
+          bad = []
+          for p in [pathlib.Path("scripts/run_full_local.sh"), pathlib.Path("scripts/run_full_local.command")]:
+              for i, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+                  stripped = line.lstrip()
+                  if stripped.startswith("#"):
+                      continue
+                  for pat, label in patterns:
+                      if re.search(pat, line):
+                          bad.append(f"{p}:{i}: {label}: {line}")
+          if bad:
+              print("Bash 3.2 incompatibility detected:", file=sys.stderr)
+              print("\n".join(bad), file=sys.stderr)
+              sys.exit(1)
+          print("Bash 3.2 static guard OK")
+          PY
 
   shell-macos:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - run: |
