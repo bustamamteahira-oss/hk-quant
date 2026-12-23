@@ -232,9 +232,19 @@ def fetch_and_store_one(
         if corporate_actions:
             store.save_corporate_actions(pd.DataFrame(corporate_actions))
 
+        from ..config import completed_hk_date
+
+        max_complete = completed_hk_date()
+        req_end = min(end_date, max_complete)
+        if start_date <= req_end:
+            req_start_val, req_end_val = start_date, req_end
+        else:
+            req_start_val, req_end_val = None, None
+
         if raw.empty:
             store.set_ingestion_state(
-                code, provider.name, "no_data", rows=0, adjustment_type=adjustment_type
+                code, provider.name, "no_data", rows=0, adjustment_type=adjustment_type,
+                requested_start_date=req_start_val, requested_end_date=req_end_val,
             )
             return 0
 
@@ -247,7 +257,8 @@ def fetch_and_store_one(
         bars = normalize_bars(raw, code)
         if bars.empty:
             store.set_ingestion_state(
-                code, provider.name, "no_data", rows=0, adjustment_type=adjustment_type
+                code, provider.name, "no_data", rows=0, adjustment_type=adjustment_type,
+                requested_start_date=req_start_val, requested_end_date=req_end_val,
             )
             return 0
         if "adj_close" in raw.columns:
@@ -272,6 +283,8 @@ def fetch_and_store_one(
             last_date=bars.trade_date.max(),
             last_error=None,
             adjustment_type=adjustment_type,
+            requested_start_date=req_start_val,
+            requested_end_date=req_end_val,
         )
         return inserted
     finally:

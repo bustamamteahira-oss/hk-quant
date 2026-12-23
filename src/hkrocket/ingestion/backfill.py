@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import logging
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from ..config import Settings, hong_kong_today
+from ..calendar import HKEXCalendar
+from ..config import Settings, completed_hk_date, hong_kong_today
 from ..providers.base import ProviderChainError, RateLimitError
 from ..storage.duckdb_store import DuckDBStore
 from .common import (
@@ -21,6 +23,36 @@ from .common import (
 from .validation import read_codes_file, validate_candidate_codes
 
 LOG = logging.getLogger(__name__)
+_HK_TZ = ZoneInfo("Asia/Hong_Kong")
+
+
+def _to_date(value) -> date | None:
+    if value is None or pd.isna(value):
+        return None
+    if isinstance(value, date) and not isinstance(value, pd.Timestamp):
+        return value
+    return pd.Timestamp(value).date()
+
+
+def _to_naive_utc_datetime(value) -> datetime | None:
+    if value is None or pd.isna(value):
+        return None
+    ts = pd.Timestamp(value)
+    if ts.tzinfo is not None:
+        return ts.tz_convert(timezone.utc).to_pydatetime().replace(tzinfo=None)
+    return ts.to_pydatetime()
+
+
+def _req_end_written_after_close(req_end: date, updated_at_utc: datetime | None) -> bool:
+    """Return True if updated_at_utc is at or after req_end's 16:30 HKT close cutoff."""
+    if updated_at_utc is None:
+        return False
+    close_utc = (
+        datetime(req_end.year, req_end.month, req_end.day, 16, 30, tzinfo=_HK_TZ)
+        .astimezone(timezone.utc)
+        .replace(tzinfo=None)
+    )
+    return updated_at_utc >= close_utc
 
 
 def _provider_name(source: str) -> str:
@@ -34,6 +66,12 @@ def backfill_bars(
     codes_file: str | Path | None = None,
     allow_unlisted: bool = False,
 ) -> dict[str, int]:
+    """Backfill daily bars with resumable coverage checks.
+
+    Note: ``requested_start_date`` / ``requested_end_date`` track the *requested*
+    date range (capped at the latest completed HKEX close cutoff, 16:30 HKT), not
+    a day-by-day completeness guarantee against silent partial provider responses.
+    """
     source = normalize_source_name(source)
     end_date = end_date or hong_kong_today()
     if codes_file is not None and limit is not None:
@@ -52,17 +90,116 @@ def backfill_bars(
     if limit is not None:
         codes = codes[:limit]
 
+    sessions = HKEXCalendar().sessions_in_range(start_date, end_date)
+    expected_first = sessions[0] if sessions else start_date
+    expected_last = sessions[-1] if sessions else end_date
+    completed_cap = completed_hk_date()
+
     counts = {"success": 0, "no_data": 0, "skipped": 0, "failed": 0, "rate_limited": 0, "rows": 0}
     progress: list[dict] = []
     provider = make_provider(source)
     adjustment_type = settings.adjustment or "raw"
     try:
         with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+            ledger_ranges: dict[str, tuple[date, date]] = {}
+            for r in store.conn.execute(
+                "SELECT stock_code, MIN(trade_date), MAX(trade_date) "
+                "FROM provider_daily_bars "
+                "WHERE adjustment_type = ? AND (provider_name = ? OR logical_source = ?) "
+                "GROUP BY stock_code",
+                [adjustment_type, provider.name, provider.name],
+            ).fetchall():
+                lo = _to_date(r[1])
+                hi = _to_date(r[2])
+                if lo is not None and hi is not None:
+                    ledger_ranges[str(r[0])] = (lo, hi)
+
+            state_map: dict[
+                str,
+                tuple[str, date | None, date | None, date | None, date | None, datetime | None],
+            ] = {
+                str(r[0]): (
+                    str(r[1]),
+                    _to_date(r[2]),
+                    _to_date(r[3]),
+                    _to_date(r[4]),
+                    _to_date(r[5]),
+                    _to_naive_utc_datetime(r[6]),
+                )
+                for r in store.conn.execute(
+                    "SELECT stock_code, status, first_date, last_date, "
+                    "requested_start_date, requested_end_date, updated_at "
+                    "FROM ingestion_state WHERE source = ? AND adjustment_type = ?",
+                    [provider.name, adjustment_type],
+                ).fetchall()
+            }
+
             for index, code in enumerate(codes, start=1):
-                status = store.get_ingestion_status(code, provider.name, adjustment_type)
+                state = state_map.get(code)
+                status = state[0] if state is not None else None
                 if not force and status == "success":
-                    counts["skipped"] += 1
-                    continue
+                    ledger_span = ledger_ranges.get(code)
+                    if ledger_span is None:
+                        LOG.warning(
+                            "Legacy ingestion_state='success' for %s (%s/%s) is missing from "
+                            "provider_daily_bars; refetching into immutable ledger.",
+                            code,
+                            provider.name,
+                            adjustment_type,
+                        )
+                    else:
+                        ledger_min, ledger_max = ledger_span
+                        _, state_first, state_last, req_start, req_end, state_updated = state
+                        if req_start is not None and req_end is not None:
+                            covered = req_start <= expected_first and req_end >= expected_last
+                            if covered and req_end >= expected_last and completed_cap >= expected_last:
+                                if not _req_end_written_after_close(expected_last, state_updated):
+                                    covered = False
+                        else:
+                            # Legacy row without requested_start/end: require both ledger and
+                            # ingestion_state bounds to cover the expected session span so expanded
+                            # or disjoint pulls cannot be skipped silently.
+                            covered = (
+                                ledger_min <= expected_first
+                                and ledger_max >= expected_last
+                                and state_first is not None
+                                and state_last is not None
+                                and state_first <= expected_first
+                                and state_last >= expected_last
+                            )
+                        if covered:
+                            counts["skipped"] += 1
+                            continue
+                        LOG.warning(
+                            "Existing %s (%s/%s) coverage ledger=[%s..%s] state=[%s..%s] "
+                            "req=[%s..%s] updated_at=%s does not cover requested [%s..%s]; refetching.",
+                            code,
+                            provider.name,
+                            adjustment_type,
+                            ledger_min,
+                            ledger_max,
+                            state_first,
+                            state_last,
+                            req_start,
+                            req_end,
+                            state_updated,
+                            expected_first,
+                            expected_last,
+                        )
+                if not force and not retry_failed and status == "no_data":
+                    _, _, _, req_start, req_end, state_updated = state
+                    if (
+                        req_start is not None
+                        and req_end is not None
+                        and req_start <= expected_first
+                        and req_end >= expected_last
+                        and (
+                            completed_cap < expected_last
+                            or _req_end_written_after_close(expected_last, state_updated)
+                        )
+                    ):
+                        counts["skipped"] += 1
+                        continue
                 if not retry_failed and status in {"failed", "rate_limited"}:
                     counts["skipped"] += 1
                     continue
@@ -71,6 +208,10 @@ def backfill_bars(
                         settings, source, code, start_date, end_date, settings.adjustment,
                         provider=provider, store=store,
                     )
+                    if rows > 0:
+                        existing_span = ledger_ranges.get(code)
+                        if existing_span is None:
+                            ledger_ranges[code] = (start_date, end_date)
                     counts["success" if rows else "no_data"] += 1
                     counts["rows"] += rows
                     progress.append({

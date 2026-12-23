@@ -425,3 +425,403 @@ def test_save_raw_frame_sanitizes_date_and_payload_attrs(tmp_path):
     assert loaded.attrs.get("pulled_date") == "2026-12-22"
     assert "corporate_actions" not in loaded.attrs
     assert "raw_payloads" not in loaded.attrs
+
+
+def test_backfill_refetches_legacy_success_missing_from_provider_ledger(tmp_path, monkeypatch):
+    from hkrocket.ingestion.backfill import backfill_bars
+    from hkrocket.storage.duckdb_store import DuckDBStore
+
+    settings = type(
+        "SettingsStub",
+        (),
+        {
+            "db_path": tmp_path / "research.duckdb",
+            "raw_dir": tmp_path / "raw",
+            "reports_dir": tmp_path / "reports",
+            "adjustment": "raw",
+            "request_interval_seconds": 0,
+            "max_retries": 0,
+            "retry_backoff_seconds": 0,
+            "universe_mode": "current_survivors_backfill",
+        },
+    )()
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        store.save_universe(
+            pd.DataFrame({
+                "stock_code": ["00001", "00002"],
+                "name": ["InLedger", "LegacyMissing"],
+                "board": ["Main Board", "Main Board"],
+                "instrument_type": ["ordinary_candidate", "ordinary_candidate"],
+            }),
+            date(2026, 12, 21),
+            "hkex",
+            "current_survivors_backfill",
+        )
+        bar = pd.DataFrame([{
+            "stock_code": "00001", "trade_date": date(2026, 12, 18),
+            "open": 10.0, "high": 10.5, "low": 9.8, "close": 10.2,
+            "volume": 1000, "amount": 10200.0, "turnover_rate": 0.1,
+        }])
+        store.save_bars(bar, "tencent_finance", "raw", provider_used="tencent_finance", currency="HKD")
+        store.set_ingestion_state(
+            "00001", "tencent_finance", "success", rows=1, adjustment_type="raw",
+            first_date=date(2024, 1, 2), last_date=date(2026, 12, 22),
+            requested_start_date=date(2024, 1, 1), requested_end_date=date(2026, 12, 22),
+        )
+        # Legacy PR #2 DB case: marked success in ingestion_state without provider_daily_bars rows.
+        store.set_ingestion_state("00002", "tencent_finance", "success", rows=10, adjustment_type="raw")
+
+    class FakeProvider:
+        name = "tencent_finance"
+
+        def close(self):
+            pass
+
+    called = []
+
+    def fake_fetch(settings, source, code, *args, **kwargs):
+        called.append(code)
+        return 7
+
+    monkeypatch.setattr("hkrocket.ingestion.backfill.make_provider", lambda source: FakeProvider())
+    monkeypatch.setattr("hkrocket.ingestion.backfill.fetch_and_store_one", fake_fetch)
+
+    counts = backfill_bars(settings, source="tencent", start_date=date(2024, 1, 1), end_date=date(2026, 12, 22))
+    assert called == ["00002"]
+    assert counts["skipped"] == 1
+    assert counts["success"] == 1
+    assert counts["rows"] == 7
+
+
+def test_backfill_refetches_existing_ledger_when_requested_range_expands(tmp_path, monkeypatch):
+    from hkrocket.ingestion.backfill import backfill_bars
+    from hkrocket.storage.duckdb_store import DuckDBStore
+
+    settings = type(
+        "SettingsStub",
+        (),
+        {
+            "db_path": tmp_path / "research.duckdb",
+            "raw_dir": tmp_path / "raw",
+            "reports_dir": tmp_path / "reports",
+            "adjustment": "raw",
+            "request_interval_seconds": 0,
+            "max_retries": 0,
+            "retry_backoff_seconds": 0,
+            "universe_mode": "current_survivors_backfill",
+        },
+    )()
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        store.save_universe(
+            pd.DataFrame({
+                "stock_code": ["00001", "00002"],
+                "name": ["SmokeOnly", "PostIPO"],
+                "board": ["Main Board", "Main Board"],
+                "instrument_type": ["ordinary_candidate", "ordinary_candidate"],
+            }),
+            date(2026, 12, 22),
+            "hkex",
+            "current_survivors_backfill",
+        )
+        # 00001 was previously fetched for 2024..2026 (smoke) and must refetch when expanded to 2020..2026.
+        store.save_bars(
+            pd.DataFrame([
+                {
+                    "stock_code": "00001", "trade_date": date(2024, 1, 2),
+                    "open": 10.0, "high": 10.5, "low": 9.8, "close": 10.2,
+                    "volume": 1000, "amount": 10200.0, "turnover_rate": 0.1,
+                },
+                {
+                    "stock_code": "00001", "trade_date": date(2026, 12, 22),
+                    "open": 11.0, "high": 11.5, "low": 10.8, "close": 11.2,
+                    "volume": 1000, "amount": 11200.0, "turnover_rate": 0.1,
+                },
+            ]),
+            "tencent_finance", "raw", provider_used="tencent_finance", currency="HKD",
+        )
+        store.set_ingestion_state(
+            "00001", "tencent_finance", "success", rows=2, adjustment_type="raw",
+            first_date=date(2024, 1, 2), last_date=date(2026, 12, 22),
+            requested_start_date=date(2024, 1, 1), requested_end_date=date(2026, 12, 22),
+        )
+        # 00002 IPO'd in 2023, so actual bars start in 2023, yet requested range already covers 2020..2026.
+        store.save_bars(
+            pd.DataFrame([
+                {
+                    "stock_code": "00002", "trade_date": date(2023, 6, 1),
+                    "open": 5.0, "high": 5.5, "low": 4.8, "close": 5.2,
+                    "volume": 1000, "amount": 5200.0, "turnover_rate": 0.1,
+                },
+                {
+                    "stock_code": "00002", "trade_date": date(2026, 12, 22),
+                    "open": 6.0, "high": 6.5, "low": 5.8, "close": 6.2,
+                    "volume": 1000, "amount": 6200.0, "turnover_rate": 0.1,
+                },
+            ]),
+            "tencent_finance", "raw", provider_used="tencent_finance", currency="HKD",
+        )
+        store.set_ingestion_state(
+            "00002", "tencent_finance", "success", rows=2, adjustment_type="raw",
+            first_date=date(2023, 6, 1), last_date=date(2026, 12, 22),
+            requested_start_date=date(2020, 1, 1), requested_end_date=date(2026, 12, 22),
+        )
+
+    class FakeProvider:
+        name = "tencent_finance"
+
+        def close(self):
+            pass
+
+    called = []
+
+    def fake_fetch(settings, source, code, *args, **kwargs):
+        called.append(code)
+        return 12
+
+    monkeypatch.setattr("hkrocket.ingestion.backfill.make_provider", lambda source: FakeProvider())
+    monkeypatch.setattr("hkrocket.ingestion.backfill.fetch_and_store_one", fake_fetch)
+
+    counts = backfill_bars(settings, source="tencent", start_date=date(2020, 1, 1), end_date=date(2026, 12, 22))
+    assert called == ["00001"]
+    assert counts["skipped"] == 1
+    assert counts["success"] == 1
+
+
+def test_backfill_refetches_legacy_disjoint_range_without_requested_bounds(tmp_path, monkeypatch):
+    from hkrocket.ingestion.backfill import backfill_bars
+    from hkrocket.storage.duckdb_store import DuckDBStore
+
+    settings = type(
+        "SettingsStub",
+        (),
+        {
+            "db_path": tmp_path / "research.duckdb",
+            "raw_dir": tmp_path / "raw",
+            "reports_dir": tmp_path / "reports",
+            "adjustment": "raw",
+            "request_interval_seconds": 0,
+            "max_retries": 0,
+            "retry_backoff_seconds": 0,
+            "universe_mode": "current_survivors_backfill",
+        },
+    )()
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        store.save_universe(
+            pd.DataFrame({
+                "stock_code": ["00001"],
+                "name": ["DisjointLegacy"],
+                "board": ["Main Board"],
+                "instrument_type": ["ordinary_candidate"],
+            }),
+            date(2026, 12, 22),
+            "hkex",
+            "current_survivors_backfill",
+        )
+        # Ledger happens to contain 2020-01-02 and 2026-12-22 from disjoint pulls;
+        # ingestion_state only reflects the latest 2026 pull and has NULL requested_start/end.
+        store.save_bars(
+            pd.DataFrame([
+                {
+                    "stock_code": "00001", "trade_date": date(2020, 1, 2),
+                    "open": 10.0, "high": 10.5, "low": 9.8, "close": 10.2,
+                    "volume": 1000, "amount": 10200.0, "turnover_rate": 0.1,
+                },
+                {
+                    "stock_code": "00001", "trade_date": date(2026, 12, 22),
+                    "open": 11.0, "high": 11.5, "low": 10.8, "close": 11.2,
+                    "volume": 1000, "amount": 11200.0, "turnover_rate": 0.1,
+                },
+            ]),
+            "tencent_finance", "raw", provider_used="tencent_finance", currency="HKD",
+        )
+        store.set_ingestion_state(
+            "00001", "tencent_finance", "success", rows=1, adjustment_type="raw",
+            first_date=date(2026, 12, 22), last_date=date(2026, 12, 22),
+        )
+
+    class FakeProvider:
+        name = "tencent_finance"
+
+        def close(self):
+            pass
+
+    called = []
+
+    def fake_fetch(settings, source, code, *args, **kwargs):
+        called.append(code)
+        return 5
+
+    monkeypatch.setattr("hkrocket.ingestion.backfill.make_provider", lambda source: FakeProvider())
+    monkeypatch.setattr("hkrocket.ingestion.backfill.fetch_and_store_one", fake_fetch)
+
+    counts = backfill_bars(settings, source="tencent", start_date=date(2020, 1, 1), end_date=date(2026, 12, 22))
+    assert called == ["00001"]
+    assert counts["skipped"] == 0
+    assert counts["success"] == 1
+
+
+def test_intraday_fetch_caps_requested_end_date_and_post_close_refetches(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+
+    from hkrocket.config import completed_hk_date
+    from hkrocket.ingestion.backfill import backfill_bars
+    from hkrocket.ingestion.common import fetch_and_store_one
+    from hkrocket.storage.duckdb_store import DuckDBStore
+
+    hk_tz = ZoneInfo("Asia/Hong_Kong")
+    intraday_hk = datetime(2026, 12, 23, 11, 0, tzinfo=hk_tz)
+    post_close_hk = datetime(2026, 12, 23, 17, 30, tzinfo=hk_tz)
+    assert completed_hk_date(intraday_hk) == date(2026, 12, 22)
+    assert completed_hk_date(post_close_hk) == date(2026, 12, 23)
+
+    settings = type(
+        "SettingsStub",
+        (),
+        {
+            "db_path": tmp_path / "research.duckdb",
+            "raw_dir": tmp_path / "raw",
+            "reports_dir": tmp_path / "reports",
+            "adjustment": "raw",
+            "request_interval_seconds": 0,
+            "max_retries": 0,
+            "retry_backoff_seconds": 0,
+            "universe_mode": "current_survivors_backfill",
+        },
+    )()
+
+    class FakeIntradayProvider:
+        name = "tencent_finance"
+
+        def get_daily_bars(self, code, start, end, adj=""):
+            df = pd.DataFrame([{
+                "date": date(2026, 12, 22), "open": 10.0, "high": 10.5,
+                "low": 9.8, "close": 10.2, "volume": 1000, "amount": 10200.0,
+            }])
+            df.attrs["currency"] = "HKD"
+            return df
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("hkrocket.config.hong_kong_now", lambda: intraday_hk)
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        store.save_universe(
+            pd.DataFrame({
+                "stock_code": ["00001", "00002"],
+                "name": ["Intraday", "Poisoned"],
+                "board": ["Main Board", "Main Board"],
+                "instrument_type": ["ordinary_candidate", "ordinary_candidate"],
+                "currency": ["HKD", "HKD"],
+            }),
+            date(2026, 12, 23), "hkex", "current_survivors_backfill",
+        )
+        fetch_and_store_one(
+            settings, "tencent", "00001", date(2026, 12, 1), date(2026, 12, 23), "raw",
+            provider=FakeIntradayProvider(), store=store,
+        )
+        row = store.query_df(
+            "SELECT requested_start_date, requested_end_date FROM ingestion_state WHERE stock_code = '00001'"
+        ).iloc[0]
+        assert pd.Timestamp(row["requested_start_date"]).date() == date(2026, 12, 1)
+        assert pd.Timestamp(row["requested_end_date"]).date() == date(2026, 12, 22)
+
+        # Simulate a legacy poisoned row for 00002 written at 11:00 HKT claiming req_end=2026-12-23.
+        store.save_bars(
+            pd.DataFrame([{
+                "stock_code": "00002", "trade_date": date(2026, 12, 1),
+                "open": 5.0, "high": 5.1, "low": 4.9, "close": 5.0,
+                "volume": 100, "amount": 500.0, "turnover_rate": 0.01,
+            }]),
+            "tencent_finance", "raw", provider_used="tencent_finance", currency="HKD",
+        )
+        store.set_ingestion_state(
+            "00002", "tencent_finance", "success", rows=1, adjustment_type="raw",
+            first_date=date(2026, 12, 1), last_date=date(2026, 12, 22),
+            requested_start_date=date(2026, 12, 1), requested_end_date=date(2026, 12, 23),
+        )
+        poisoned_ts = intraday_hk.astimezone(timezone.utc).replace(tzinfo=None)
+        store.conn.execute(
+            "UPDATE ingestion_state SET updated_at = ? WHERE stock_code = '00002'",
+            [poisoned_ts],
+        )
+
+    # After 16:30 HKT close cutoff, BOTH 00001 (capped req_end) and 00002 (pre-close updated_at) must refetch.
+    monkeypatch.setattr("hkrocket.config.hong_kong_now", lambda: post_close_hk)
+    called = []
+    monkeypatch.setattr("hkrocket.ingestion.backfill.make_provider", lambda source: FakeIntradayProvider())
+    monkeypatch.setattr(
+        "hkrocket.ingestion.backfill.fetch_and_store_one",
+        lambda s, src, code, *a, **kw: (called.append(code) or 2),
+    )
+    counts = backfill_bars(settings, source="tencent", start_date=date(2026, 12, 1), end_date=date(2026, 12, 23))
+    assert called == ["00001", "00002"]
+    assert counts["success"] == 2
+    assert counts["skipped"] == 0
+
+
+def test_backfill_skips_covered_no_data_unless_retry_or_force(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+
+    from hkrocket.ingestion.backfill import backfill_bars
+    from hkrocket.storage.duckdb_store import DuckDBStore
+
+    post_close_hk = datetime(2026, 12, 23, 17, 30, tzinfo=ZoneInfo("Asia/Hong_Kong"))
+    monkeypatch.setattr("hkrocket.config.hong_kong_now", lambda: post_close_hk)
+    settings = type(
+        "SettingsStub",
+        (),
+        {
+            "db_path": tmp_path / "research.duckdb",
+            "raw_dir": tmp_path / "raw",
+            "reports_dir": tmp_path / "reports",
+            "adjustment": "raw",
+            "request_interval_seconds": 0,
+            "max_retries": 0,
+            "retry_backoff_seconds": 0,
+            "universe_mode": "current_survivors_backfill",
+        },
+    )()
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        store.save_universe(
+            pd.DataFrame({
+                "stock_code": ["00001"],
+                "name": ["NoData"],
+                "board": ["Main Board"],
+                "instrument_type": ["ordinary_candidate"],
+            }),
+            date(2026, 12, 23), "hkex", "current_survivors_backfill",
+        )
+        store.set_ingestion_state(
+            "00001", "akshare_sina", "no_data", rows=0, adjustment_type="raw",
+            requested_start_date=date(2020, 1, 1), requested_end_date=date(2026, 12, 23),
+        )
+        store.conn.execute(
+            "UPDATE ingestion_state SET updated_at = ? WHERE stock_code = '00001'",
+            [post_close_hk.astimezone(timezone.utc).replace(tzinfo=None)],
+        )
+
+    class FakeProvider:
+        name = "akshare_sina"
+
+        def close(self):
+            pass
+
+    called = []
+    monkeypatch.setattr("hkrocket.ingestion.backfill.make_provider", lambda source: FakeProvider())
+    monkeypatch.setattr(
+        "hkrocket.ingestion.backfill.fetch_and_store_one",
+        lambda s, src, code, *a, **kw: (called.append(code) or 0),
+    )
+
+    c1 = backfill_bars(settings, source="sina", start_date=date(2020, 1, 1), end_date=date(2026, 12, 23))
+    assert c1["skipped"] == 1 and called == []
+
+    c2 = backfill_bars(
+        settings, source="sina", start_date=date(2020, 1, 1), end_date=date(2026, 12, 23), retry_failed=True
+    )
+    assert c2["no_data"] == 1 and called == ["00001"]
+
+
+
