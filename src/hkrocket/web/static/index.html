@@ -373,45 +373,48 @@
           </div>
           <div class="offline-notice">
             <span class="pulse-dot"></span>
-            <div><strong id="watchFreshness">尚未载入每日候选文件</strong><small>收盘后离线扫描 · 非实时行情 · 点击名称跳转雪球主页（估值来自腾讯行情快照，非历史点时回测因子）</small></div>
+            <div><strong id="watchFreshness">尚未载入每日候选文件</strong><small>收盘后全市场扫描 · 非实时行情 · 点击股票名称跳雪球（估值来自腾讯行情快照，仅供参考）</small></div>
             <div class="toolbar-spacer"></div>
-            <button class="btn btn-quiet hidden" id="refreshFundamentalsBtn" title="从腾讯行情刷新候选股中文名、PE、PB、股息率与市值">刷新中文名/估值</button>
+            <button class="btn btn-quiet hidden" id="refreshFundamentalsBtn" title="从腾讯行情刷新候选股中文名、市盈率、市净率、股息率与市值">刷新中文名/估值</button>
             <button class="btn btn-secondary hidden" id="quickScanBtn">⚡ 秒级刷新扫描 + 更新台账</button>
-            <select id="candidateSource">
-              <option value="daily_scan_latest.csv">每日监控 scan (优先)</option>
-              <option value="latest_candidates_full_market.csv">全市场研究候选池</option>
-              <option value="latest_signals_preview.csv">v1 排名预览（Top 50）</option>
+            <select id="candidateSource" title="数据来源说明：日常盯盘选第1项即可；第2项只在跑完研究时刷新；第3项是早期旧版评分前50名">
+              <option value="daily_scan_latest.csv">每日全市场扫描（推荐·每天更新）</option>
+              <option value="latest_candidates_full_market.csv">历史全量研究池（跑研究时更新）</option>
+              <option value="latest_signals_preview.csv">旧版评分前50名（仅供参考）</option>
             </select>
           </div>
           <div class="mc-active-banner hidden" id="activeMcBanner"></div>
           <div class="chip-row" id="watchChips">
             <button class="chip active" data-preset="all">全部候选</button>
-            <button class="chip" data-preset="G_DUAL_RV6_H30_P50_S20">G宽30 · 双开+RV6 (30d+50/-20)</button>
-            <button class="chip" data-preset="MC_2M_BRK10_P4_H30_P50_S20">MC200万 · 10日突破 (30d+50/-20)</button>
-            <button class="chip" data-preset="G_HYBRID_FRESH_IGNITION">G 主推 · 新鲜点火</button>
-            <button class="chip" data-preset="I_IGNITION_RANK_TOP5">I5 · 池内 Top5</button>
-            <button class="chip" data-preset="F_PVB_40D_CLEAN">F 备选 · 40 日突破</button>
-            <button class="chip" data-preset="D_A2I_RNG30_P2">D 辅助 · 低波整理突破</button>
-            <button class="chip" data-preset="clean">清洁无警示</button>
+            <button class="chip" data-preset="TOUCH_10D_P15_VR5_P3" title="5日均量≥5倍 · 5日成交额≥3倍 · 成交额≥200万 · 突破40日新高 · 收盘在当日高点前20% · 近5日≥3天放量 · 市场≥40%站上20日线 · 排除复牌/近5日公告。退出参考：10日 +15%/-15%">10天冲+15%</button>
+            <button class="chip" data-preset="TOUCH_15D_P15_VR4_P4" title="5日均量≥4倍 · 成交额≥100万 · 收盘在当日高点前30% · 近5日≥4天放量 · 近20日涨幅≥5%。退出参考：15日 +15%/-15%">15天冲+15%</button>
+            <button class="chip" data-preset="TOUCH_15D_P30_VR5_P4" title="20日均量≥5倍 · 成交额≥300万 · 突破40日新高 · 近5日≥4天放量 · 排除复牌/近5日公告。退出参考：15日 +30%/-15%">15天冲+30%</button>
+            <button class="chip" data-preset="G_DUAL_RV6_H30_P50_S20" title="低波动(<6%) + 突破40日新高 + 市场双开关开启。原代号 G宽30。退出参考：30日 +50%/-20%">稳健长波·30天</button>
+            <button class="chip" data-preset="MC_2M_BRK10_P4_H30_P50_S20" title="成交额≥200万 + 10日突破 + 近5日≥4天放量 + 市场双开关开启。原代号 MC200万。退出参考：30日 +50%/-20%">200万突破·30天</button>
+            <button class="chip" data-preset="G_HYBRID_FRESH_IGNITION" title="低波新鲜点火（40日突破 + 近5日≥3天放量 + 20日振幅≤40% + 5日涨幅≤35%）。原代号 G。退出参考：20日 +30%/-15%">主推低波·20天</button>
+            <button class="chip" data-preset="I_IGNITION_RANK_TOP5" title="低波动40日突破池内每日综合排名前5（原代号 I5）">低波优选Top5</button>
+            <button class="chip" data-preset="F_PVB_40D_CLEAN" title="放量突破40日新高 + 收盘强势（原代号 F）">40日放量突破</button>
+            <button class="chip" data-preset="D_A2I_RNG30_P2" title="20日低振幅整理后放量接近突破（原代号 D）">低位整理突破</button>
+            <button class="chip" data-preset="clean" title="排除近5日除权/公告、复牌首日、数据窗不全及20日波动率≥6%的股票">仅无风险提示</button>
           </div>
           <div class="filter-panel panel">
             <div class="filter-grid">
               <label>代码 / 名称<input id="searchCode" type="search" placeholder="如 00517 / 中远"></label>
-              <label>上市板块<select id="boardFilter"><option value="">全部板块</option><option value="Main Board">Main Board</option><option value="GEM">GEM</option></select></label>
-              <label>最低成交额 HKD<input id="minAmount" type="number" min="0" step="100000" placeholder="如 1000000"></label>
-              <label>最低 VR20<input id="minVr" type="number" min="0" step="0.1" placeholder="如 2"></label>
-              <label>5日放量天数(≥1.5x中位)<input id="minPersist" type="number" min="0" max="5" step="1" placeholder="0–5"></label>
-              <label>最高 RV20 (%)<input id="maxRv20" type="number" min="0" step="0.5" placeholder="如 6"></label>
+              <label>上市板块<select id="boardFilter"><option value="">全部板块</option><option value="Main Board">主板 (Main Board)</option><option value="GEM">创业板 (GEM)</option></select></label>
+              <label>最低成交额 (港元)<input id="minAmount" type="number" min="0" step="100000" placeholder="如 1000000"></label>
+              <label>最低20日量比 (倍)<input id="minVr" type="number" min="0" step="0.1" placeholder="如 2"></label>
+              <label>近5日放量天数 (0–5)<input id="minPersist" type="number" min="0" max="5" step="1" placeholder="0–5"></label>
+              <label>最高20日波动率 (%)<input id="maxRv20" type="number" min="0" step="0.5" placeholder="如 6"></label>
               <label>最低股息率 (%)<input id="minDivYield" type="number" min="0" step="0.5" placeholder="如 3"></label>
-              <label>最高 PE(TTM)<input id="maxPe" type="number" min="0" step="1" placeholder="如 20"></label>
-              <label>最高 PB<input id="maxPb" type="number" min="0" step="0.1" placeholder="如 2"></label>
-              <label>最低市值(亿HKD)<input id="minMcap" type="number" min="0" step="1" placeholder="可选"></label>
-              <label>最高市值(亿HKD)<input id="maxMcap" type="number" min="0" step="10" placeholder="可选"></label>
-              <label>一手金额上限 HKD<input id="maxLot" type="number" min="0" step="1000" placeholder="可选"></label>
+              <label>最高市盈率 PE<input id="maxPe" type="number" min="0" step="1" placeholder="如 20"></label>
+              <label>最高市净率 PB<input id="maxPb" type="number" min="0" step="0.1" placeholder="如 2"></label>
+              <label>最低市值 (亿港元)<input id="minMcap" type="number" min="0" step="1" placeholder="可选"></label>
+              <label>最高市值 (亿港元)<input id="maxMcap" type="number" min="0" step="10" placeholder="可选"></label>
+              <label>一手最低金额上限 (港元)<input id="maxLot" type="number" min="0" step="1000" placeholder="可选"></label>
             </div>
             <div class="filter-actions">
-              <label class="check-label"><input id="hideWarnings" type="checkbox"> 仅显示无风险警示</label>
-              <label class="check-label"><input id="onlyProfitable" type="checkbox"> 仅盈利 (PE&gt;0)</label>
+              <label class="check-label"><input id="hideWarnings" type="checkbox"> 仅显示无风险提示</label>
+              <label class="check-label"><input id="onlyProfitable" type="checkbox"> 仅盈利 (市盈率&gt;0)</label>
               <button class="btn btn-quiet" id="resetFilters">重置筛选</button>
               <span class="toolbar-spacer"></span>
               <span id="fundStatusText" class="muted small"></span>
@@ -421,13 +424,13 @@
             </div>
           </div>
           <article class="panel table-panel watch-table-panel">
-            <div class="panel-head"><div><h2>候选列表（点击列头排序 · 点击名称跳雪球）</h2><p>默认优先级：G → I5 → F → D；注：G 本身不硬滤 rv20&lt;6%，可上方填最高 RV20=6；风险徽章仅用因果字段 ca_prev_5s</p></div><span class="tag" id="notesSyncTag">备注保存在本地</span></div>
+            <div class="panel-head"><div><h2>每日候选股票（点击列头排序 · 悬停标签看条件 · 点击名称跳雪球）</h2><p>已覆盖全部策略（含 10天冲+15% / 15天冲+15% / 15天冲+30% 零遗漏全市场扫描）；注：这三条短中线冲刺策略波动和回撤约为稳健策略的 2 倍</p></div><span class="tag" id="notesSyncTag">备注保存在本地</span></div>
             <div class="table-scroll" id="watchTable"></div>
           </article>
 
           <article class="panel paper-panel">
             <div class="panel-head">
-              <div><h2>后端自动纸面跟踪台账（paper_track_ledger.csv）</h2><p>各规则独立 10 日冷却（fresh_rules）并记录版本溯源；seeded_replay 仅作回放校验，真实前向请看 live_recorded</p></div>
+              <div><h2>自动模拟盘跟踪台账（paper_track_ledger.csv）</h2><p>每条策略独立计算 10 个交易日冷却期并自动记录后续涨跌；真正前向验证只看「实盘前向」记录（「历史回放」仅用于核对算法）</p></div>
               <div class="paper-actions">
                 <button class="btn btn-quiet hidden" id="backfill40Btn">预热回放 40 日</button>
                 <button class="btn btn-quiet" id="exportAutoPaper">导出自动台账</button>

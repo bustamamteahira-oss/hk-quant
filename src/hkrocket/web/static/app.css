@@ -377,6 +377,9 @@ tbody tr:last-child td { border-bottom: 0; }
 .rule-pill.d { color: var(--purple); background: color-mix(in srgb, var(--purple) 12%, var(--surface3)); }
 .rule-pill.w { color: var(--amber); background: color-mix(in srgb, var(--amber) 14%, var(--surface3)); border: 1px solid color-mix(in srgb, var(--amber) 35%, transparent); }
 .rule-pill.m { color: #f472b6; background: color-mix(in srgb, #f472b6 13%, var(--surface3)); border: 1px solid color-mix(in srgb, #f472b6 32%, transparent); }
+.rule-pill.t1 { color: #fb923c; background: color-mix(in srgb, #fb923c 14%, var(--surface3)); border: 1px solid color-mix(in srgb, #fb923c 38%, transparent); }
+.rule-pill.t2 { color: #38bdf8; background: color-mix(in srgb, #38bdf8 14%, var(--surface3)); border: 1px solid color-mix(in srgb, #38bdf8 38%, transparent); }
+.rule-pill.t3 { color: #a78bfa; background: color-mix(in srgb, #a78bfa 14%, var(--surface3)); border: 1px solid color-mix(in srgb, #a78bfa 38%, transparent); }
 .mc-active-banner {
   display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
   margin: 0 0 12px; padding: 10px 14px; border-radius: 9px;

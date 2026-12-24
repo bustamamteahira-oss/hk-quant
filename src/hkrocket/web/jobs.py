@@ -31,6 +31,9 @@ _TARGETS_RE = re.compile(r"^\d+(\.\d+)?(,\d+(\.\d+)?){0,11}$")
 ALLOWED_POLICIES = frozenset({"policy_v2", "policy_v1"})
 ALLOWED_SOURCES = frozenset({"tencent", "sina", "auto", "yahoo", "eastmoney", "tickflow"})
 ALLOWED_RULES = frozenset({
+    "TOUCH_10D_P15_VR5_P3",
+    "TOUCH_15D_P15_VR4_P4",
+    "TOUCH_15D_P30_VR5_P4",
     "A_VAS_VR20_AMT",
     "B_VAS_VR20_AR20_AMT",
     "C_PVB_20D",

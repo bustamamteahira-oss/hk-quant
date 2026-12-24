@@ -353,3 +353,129 @@ provider:
     assert int(sum_df.loc["G_DUAL_RV6_H30_P50_S20_FRESH", "total_rows"]) == 2
     assert int(sum_df.loc["MC_2M_BRK10_P4_H30_P50_S20_FRESH", "total_rows"]) == 1
 
+
+def test_touch_star_rules_zero_miss_scan_and_live_ledger(tmp_path: Path) -> None:
+    cfg = tmp_path / "config_t.yaml"
+    cfg.write_text(
+        f"""
+data_dir: "{tmp_path / 'data_t'}"
+reports_dir: "{tmp_path / 'reports_t'}"
+provider:
+  name: canonical
+  adjustment: raw
+""",
+        encoding="utf-8",
+    )
+    settings = load_settings(cfg)
+    cal = HKEXCalendar()
+    sessions = cal.sessions_in_range(date(2025, 1, 2), date(2026, 9, 30))[:140]
+    sig_idx = 90
+    sig_date = sessions[sig_idx]
+
+    rows = []
+    for code, mode in (("00010", "all_3"), ("00011", "vr5_only"), ("00012", "ca_blocked")):
+        for i, d in enumerate(sessions):
+            px = 2.0 + 0.004 * i
+            o, h, low, c = px, px * 1.01, px * 0.99, px * 1.005
+            vol, amt = 1_000_000, 2_000_000.0
+            if mode in ("all_3", "ca_blocked"):
+                if i in (sig_idx - 3, sig_idx - 2, sig_idx - 1):
+                    vol, amt = 1_600_000, 3_200_000.0
+                if i == sig_idx:
+                    o, h, low, c = px + 0.02, px + 0.20, px + 0.01, px + 0.18
+                    vol, amt = 8_000_000, 16_000_000.0
+            else:
+                # 00011: elevated historical volume on -20..-10 keeps vr20_mean < 2.0
+                # and high > sig close prevents breakout_40 while vr5_mean >= 4.0.
+                if sig_idx - 20 <= i <= sig_idx - 10:
+                    vol, amt = 4_000_000, 1_000_000.0
+                    h = px * 1.25
+                elif sig_idx - 9 <= i <= sig_idx - 6:
+                    vol, amt = 1_000_000, 1_000_000.0
+                elif i in (sig_idx - 5, sig_idx - 4):
+                    vol, amt = 200_000, 400_000.0
+                elif i in (sig_idx - 3, sig_idx - 2, sig_idx - 1):
+                    vol, amt = 800_000, 1_600_000.0
+                if i == sig_idx:
+                    o, h, low, c = px + 0.01, px + 0.12, px, px + 0.10
+                    vol, amt = 3_000_000, 4_500_000.0
+            rows.append({
+                "stock_code": code, "trade_date": d,
+                "open": o, "high": h, "low": low, "close": c,
+                "volume": vol, "amount": amt, "turnover_rate": 0.2,
+            })
+
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        store.save_universe(
+            pd.DataFrame({
+                "stock_code": ["00010", "00011", "00012"],
+                "name": ["ALL3", "VR5ONLY", "CABLOCK"],
+                "board": ["Main Board", "Main Board", "Main Board"],
+                "currency": ["HKD", "HKD", "HKD"],
+                "board_lot": pd.Series([1000, 1000, 1000], dtype="Int64"),
+                "instrument_type": ["ordinary", "ordinary", "ordinary"],
+            }),
+            sessions[-1],
+            "hkex_securities_list",
+            "current_survivors_backfill",
+        )
+        store.save_trading_calendar(cal.build_calendar_frame(sessions[0], sessions[-1]))
+        df_all = pd.DataFrame(rows)
+        store.save_bars(df_all, "canonical", "raw", provider_used="tencent_finance", currency="HKD", policy_version="policy_v2")
+        tr_df = df_all.copy()
+        tr_df["currency"] = "HKD"
+        tr_df["provider_used"] = "tr_verified_qfq"
+        store.replace_adjusted_daily_bars_scope(tr_df, adjustment_type="tr_verified", source="canonical", policy_version="policy_v2")
+        store.conn.execute(
+            """
+            INSERT INTO corporate_action_events
+              (provider_name, stock_code, ex_date, action_type, split_ratio, cash_dividend, raw_factor, description, pulled_at)
+            VALUES ('sina_finance', '00012', ?, 'qfq_factor', NULL, 0.10, 1.0, 'test CA', TIMESTAMP '2026-12-24 00:00:00')
+            """,
+            [sig_date],
+        )
+
+    bdir = Path(export_data_product(settings, output_dir=tmp_path / "dist_t", version="v_touch", policy_version="policy_v2")["bundle_dir"])
+    out_dir = tmp_path / "touch_mon"
+    ledger = out_dir / "paper_track_ledger.csv"
+
+    scan = run_daily_scan(bdir, output_dir=out_dir, as_of=sig_date, lookback_calendar_days=220, update_ledger=True, ledger_path=ledger)
+    assert scan["touch_10d_p15_count"] == 1
+    assert scan["touch_15d_p15_count"] == 3
+    assert scan["touch_15d_p30_count"] == 1
+
+    scan_df = pd.read_csv(out_dir / "daily_scan_latest.csv", dtype={"stock_code": str}).set_index("stock_code")
+    # 00010 triggers all 3.
+    assert bool(scan_df.loc["00010", "TOUCH_10D_P15_VR5_P3"])
+    assert bool(scan_df.loc["00010", "TOUCH_15D_P15_VR4_P4"])
+    assert bool(scan_df.loc["00010", "TOUCH_15D_P30_VR5_P4"])
+    # 00011 has vr20_mean < 2.0 (misses A/B/C/D/F/G/MC200) yet is still scanned via TOUCH_15D_P15_VR4_P4!
+    assert float(scan_df.loc["00011", "vr20_mean"]) < 2.0
+    assert float(scan_df.loc["00011", "vr5_mean"]) >= 4.0
+    assert not bool(scan_df.loc["00011", "A_VAS_VR20_AMT"])
+    assert not bool(scan_df.loc["00011", "F_PVB_40D_CLEAN"])
+    assert bool(scan_df.loc["00011", "TOUCH_15D_P15_VR4_P4"])
+    assert not bool(scan_df.loc["00011", "TOUCH_10D_P15_VR5_P3"])
+    assert not bool(scan_df.loc["00011", "TOUCH_15D_P30_VR5_P4"])
+    # 00012 is blocked from clean_only rules (10d+15%, 15d+30%) by ca_prev_5s, passes 15d+15%.
+    assert bool(scan_df.loc["00012", "ca_prev_5s"])
+    assert not bool(scan_df.loc["00012", "TOUCH_10D_P15_VR5_P3"])
+    assert not bool(scan_df.loc["00012", "TOUCH_15D_P30_VR5_P4"])
+    assert bool(scan_df.loc["00012", "TOUCH_15D_P15_VR4_P4"])
+
+    # Paper ledger separates (10, +0.15, -0.15), (15, +0.15, -0.15), (15, +0.30, -0.15) as live_recorded.
+    led = pd.read_csv(ledger, dtype={"stock_code": str})
+    s010 = led[led["stock_code"] == "00010"]
+    assert set(zip(s010["horizon"].astype(int), s010["profit_take"].round(2), s010["stop_loss"].round(2))) >= {
+        (10, 0.15, -0.15),
+        (15, 0.15, -0.15),
+        (15, 0.30, -0.15),
+    }
+    assert (led["record_mode"] == "live_recorded").all()
+
+    sum_df = pd.read_csv(out_dir / "paper_track_summary.csv").set_index("slice")
+    assert int(sum_df.loc["TOUCH_10D_P15_VR5_P3_FRESH", "total_rows"]) == 1
+    assert int(sum_df.loc["TOUCH_15D_P15_VR4_P4_FRESH", "total_rows"]) == 3
+    assert int(sum_df.loc["TOUCH_15D_P30_VR5_P4_FRESH", "total_rows"]) == 1
+
+

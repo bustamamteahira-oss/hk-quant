@@ -5,22 +5,28 @@
   // Constants & metadata (Schema 2.1.0, zero client-side strategy recalculation)
   // ---------------------------------------------------------------------------
   const RULE_META = {
-    A_VAS_VR20_AMT: { short: "A", name: "放量 + 成交额", role: "基准", cls: "" },
-    B_VAS_VR20_AR20_AMT: { short: "B", name: "放量 + 放额", role: "基准", cls: "" },
-    C_PVB_20D: { short: "C", name: "20 日放量突破", role: "突破", cls: "" },
-    D_A2I_RNG30_P2: { short: "D", name: "低波整理突破", role: "辅助", cls: "d" },
-    E_SURGE_SCORE_TOP20: { short: "E", name: "全局评分 v1 Top20", role: "排名", cls: "" },
-    F_PVB_40D_CLEAN: { short: "F", name: "40 日清洁突破", role: "备选", cls: "f" },
-    F_CALM_POOL: { short: "F冷静", name: "冷静突破池 (RV<6%)", role: "候选池", cls: "f" },
-    G_HYBRID_FRESH_IGNITION: { short: "G", name: "新鲜点火 (主推)", role: "主推", cls: "g" },
-    G_DUAL_RV6_H30_P50_S20: { short: "G宽30", name: "G双开+RV6 (30d+50/-20)", role: "平行对照", cls: "w" },
-    H_SURGE_SCORE_V2_TOP20: { short: "H", name: "全局评分 v2 Top20", role: "旧排名", cls: "" },
-    I_IGNITION_RANK_TOP5: { short: "I5", name: "池内排序 Top5", role: "池内排序", cls: "i" },
-    J_IGNITION_RANK_TOP10: { short: "J10", name: "池内排序 Top10", role: "池内排序", cls: "i" },
-    MC_2M_BRK10_P4_H30_P50_S20: { short: "MC200万", name: "MC200万 10日突破 (30d+50/-20)", role: "平行对照", cls: "m" },
+    TOUCH_10D_P15_VR5_P3: { short: "10天+15%", name: "10天冲+15% (5日巨量+突破40日高+市场≥40%·高波动)", role: "短线触达", cls: "t1" },
+    TOUCH_15D_P15_VR4_P4: { short: "15天+15%", name: "15天冲+15% (5日放量4倍+近5日≥4天放量·高波动)", role: "短中线触达", cls: "t2" },
+    TOUCH_15D_P30_VR5_P4: { short: "15天+30%", name: "15天冲+30% (20日巨量5倍+突破40日高·高波动)", role: "大波段触达", cls: "t3" },
+    G_DUAL_RV6_H30_P50_S20: { short: "稳健30天", name: "稳健长波30天 (+50%/-20%, 原G宽30)", role: "低回撤对照", cls: "w" },
+    MC_2M_BRK10_P4_H30_P50_S20: { short: "200万30天", name: "200万突破30天 (+50%/-20%, 原MC200万)", role: "高流动对照", cls: "m" },
+    G_HYBRID_FRESH_IGNITION: { short: "主推20天", name: "主推低波点火20天 (+30%/-15%, 原G)", role: "稳健主推", cls: "g" },
+    I_IGNITION_RANK_TOP5: { short: "低波Top5", name: "低波动突破池排名前5 (原I5)", role: "池内排序", cls: "i" },
+    J_IGNITION_RANK_TOP10: { short: "低波Top10", name: "低波动突破池排名前10 (原J10)", role: "池内排序", cls: "i" },
+    F_PVB_40D_CLEAN: { short: "40日突破", name: "40日放量突破 (原F)", role: "备选", cls: "f" },
+    F_CALM_POOL: { short: "冷静突破池", name: "40日突破且波动<6% (原F冷静)", role: "候选池", cls: "f" },
+    D_A2I_RNG30_P2: { short: "低位整理", name: "低波整理突破 (原D)", role: "辅助", cls: "d" },
+    C_PVB_20D: { short: "20日突破", name: "20日放量突破 (原C)", role: "突破", cls: "" },
+    B_VAS_VR20_AR20_AMT: { short: "放量放额", name: "放量+成交额放大 (原B)", role: "基准", cls: "" },
+    A_VAS_VR20_AMT: { short: "放量成交", name: "放量+成交额达标 (原A)", role: "基准", cls: "" },
+    E_SURGE_SCORE_TOP20: { short: "旧评分v1", name: "全局评分v1前20 (原E)", role: "旧排名", cls: "" },
+    H_SURGE_SCORE_V2_TOP20: { short: "旧评分v2", name: "全局评分v2前20 (原H)", role: "旧排名", cls: "" },
   };
 
   const RULE_ORDER = [
+    "TOUCH_10D_P15_VR5_P3",
+    "TOUCH_15D_P15_VR4_P4",
+    "TOUCH_15D_P30_VR5_P4",
     "G_DUAL_RV6_H30_P50_S20",
     "MC_2M_BRK10_P4_H30_P50_S20",
     "G_HYBRID_FRESH_IGNITION",
@@ -264,8 +270,46 @@
   }
 
   function rulePill(code) {
-    const m = RULE_META[code] || { short: code, cls: "" };
-    return `<span class="rule-pill ${esc(m.cls)}">${esc(m.short)}</span>`;
+    const m = RULE_META[code] || { short: code, name: code, cls: "" };
+    return `<span class="rule-pill ${esc(m.cls)}" title="${esc(m.name)} (${esc(code)})">${esc(m.short)}</span>`;
+  }
+
+  function formatSliceLabel(slice) {
+    const s = String(slice || "");
+    if (s === "ALL_TRACKED_FRESH") return "全部策略合并（新信号去重）";
+    if (s === "ALL_TRACKED_INCL_COOLDOWN") return "全部策略合并（含冷却重复）";
+    let suffix = "";
+    let base = s;
+    if (s.endsWith("_LIVE_FRESH")) { base = s.slice(0, -11); suffix = "（实盘前向·去重）"; }
+    else if (s.endsWith("_INCL_COOLDOWN")) { base = s.slice(0, -14); suffix = "（含冷却重复）"; }
+    else if (s.endsWith("_FRESH")) { base = s.slice(0, -6); suffix = "（新信号去重）"; }
+    const m = RULE_META[base];
+    return m ? `${m.short}${suffix}` : s;
+  }
+
+  function formatRecordMode(mode) {
+    if (mode === "live_recorded") return `<span class="badge badge-good" title="真实日常扫描新记录">实盘前向</span>`;
+    if (mode === "seeded_replay") return `<span class="badge badge-blue" title="历史回放预热，仅用于校验算法一致性">历史回放</span>`;
+    return esc(mode || "—");
+  }
+
+  function formatTbStatus(st) {
+    const map = {
+      pending_entry: ["待入场", "badge-blue"],
+      open: ["持仓中", "badge-blue"],
+      complete_upper_hit: ["触及止盈", "badge-good"],
+      complete_lower_hit: ["触及止损", "badge-bad"],
+      complete_ambiguous_same_day: ["同日双触(按止损)", "badge-warning"],
+      complete_timeout: ["到期结算", ""],
+      entry_not_tradable_or_invalid: ["次日无法成交", "badge-warning"],
+      suspended_or_gap_entry: ["停牌/缺行情超时", "badge-warning"],
+      suspended_or_gap_window: ["持有期停牌/缺数据", "badge-warning"],
+      incomplete_window_coverage: ["窗口数据不全", "badge-warning"],
+      invalid_future_prices: ["未来K线异常", "badge-warning"],
+    };
+    const hit = map[st];
+    if (!hit) return esc(st || "—");
+    return hit[1] ? `<span class="badge ${hit[1]}" title="${esc(st)}">${esc(hit[0])}</span>` : `<span class="badge" title="${esc(st)}">${esc(hit[0])}</span>`;
   }
 
   function parseCsv(text) {
@@ -1955,21 +1999,21 @@
   }
 
   function sourceLabel(src) {
-    if (src === "daily_scan_latest.csv") return "每日监控 scan (daily_scan_latest.csv)";
-    if (src === "latest_candidates_full_market.csv") return "全市场研究候选池 (latest_candidates_full_market.csv)";
-    if (src === "latest_signals_preview.csv") return "v1 排名预览 Top 50 (latest_signals_preview.csv)";
+    if (src === "daily_scan_latest.csv") return "每日全市场扫描 (daily_scan_latest.csv)";
+    if (src === "latest_candidates_full_market.csv") return "历史全量研究池 (latest_candidates_full_market.csv)";
+    if (src === "latest_signals_preview.csv") return "旧版评分前50名 (latest_signals_preview.csv)";
     return src;
   }
 
   // Causal-only warning badges (never reads near_ca_5s_posthoc).
   function warningBadges(r) {
     const out = [];
-    if (r.ca_prev_5s === true) out.push(`<span class="risk red">近5日CA</span>`);
-    if (r.is_post_resume === true) out.push(`<span class="risk red">复牌首日</span>`);
-    if (r.win_cov_20_status && r.win_cov_20_status !== "full") out.push(`<span class="risk amber">窗${esc(r.win_cov_20_status)}</span>`);
-    if (isFiniteNum(r.rv_20_prev) && r.rv_20_prev >= 0.06) out.push(`<span class="risk amber">高波≥6%</span>`);
-    if (r.score_is_complete === false) out.push(`<span class="risk gray">v1缺分项</span>`);
-    return out.length ? `<div class="risk-badges">${out.join("")}</div>` : `<span class="risk gray">清洁</span>`;
+    if (r.ca_prev_5s === true) out.push(`<span class="risk red" title="信号前5个交易日内有除权/派息/拆合股记录，需核查公告">近5日除权/公告</span>`);
+    if (r.is_post_resume === true) out.push(`<span class="risk red" title="前一日停牌或缺失，今日复牌首日放量可能是积压成交">复牌首日</span>`);
+    if (r.win_cov_20_status && r.win_cov_20_status !== "full") out.push(`<span class="risk amber" title="过去20日行情窗口覆盖不完整">窗${esc(r.win_cov_20_status)}</span>`);
+    if (isFiniteNum(r.rv_20_prev) && r.rv_20_prev >= 0.06) out.push(`<span class="risk amber" title="过去20日日波动率偏高（≥6%），止损和回撤风险更大">波动率≥6%</span>`);
+    if (r.score_is_complete === false) out.push(`<span class="risk gray" title="旧版评分有缺失分项">评分缺项</span>`);
+    return out.length ? `<div class="risk-badges">${out.join("")}</div>` : `<span class="risk gray">正常</span>`;
   }
 
   function hasAnyWarning(r) {
@@ -1977,13 +2021,16 @@
   }
 
   function candidatePriority(r) {
-    if (r.G_DUAL_RV6_H30_P50_S20 === true) return 0;
-    if (r.MC_2M_BRK10_P4_H30_P50_S20 === true) return 1;
-    if (r.G_HYBRID_FRESH_IGNITION === true) return 2;
-    if (r.I_IGNITION_RANK_TOP5 === true) return 3;
-    if (r.F_PVB_40D_CLEAN === true) return 4;
-    if (r.D_A2I_RNG30_P2 === true) return 5;
-    return 6;
+    if (r.TOUCH_10D_P15_VR5_P3 === true) return 0;
+    if (r.TOUCH_15D_P15_VR4_P4 === true) return 1;
+    if (r.TOUCH_15D_P30_VR5_P4 === true) return 2;
+    if (r.G_DUAL_RV6_H30_P50_S20 === true) return 3;
+    if (r.MC_2M_BRK10_P4_H30_P50_S20 === true) return 4;
+    if (r.G_HYBRID_FRESH_IGNITION === true) return 5;
+    if (r.I_IGNITION_RANK_TOP5 === true) return 6;
+    if (r.F_PVB_40D_CLEAN === true) return 7;
+    if (r.D_A2I_RNG30_P2 === true) return 8;
+    return 9;
   }
 
   function _normalizeMcPreset(row) {
@@ -2013,6 +2060,7 @@
       ret_20d_min: numOrNull(row.ret_20d_min),
       rv20_max: numOrNull(row.rv20_max),
       regime_filter: strOrNull(row.regime_filter),
+      clean_only: row.clean_only === true || String(row.clean_only).toLowerCase() === "true",
       test_n: numOrNull(row.test_n),
       test_gross_mean: numOrNull(row.test_gross_mean),
       test_excess_gross: numOrNull(row.test_excess_gross),
@@ -2119,6 +2167,10 @@
         else if (!(isFiniteNum(r.mkt_breadth_above_ma20) && r.mkt_breadth_above_ma20 >= 0.50)) return false;
       }
     }
+    if (preset.clean_only) {
+      if (!hasCol("ca_prev_5s") || !hasCol("is_post_resume")) missingCols.add("ca_prev_5s/is_post_resume");
+      else if (r.ca_prev_5s === true || r.is_post_resume === true) return false;
+    }
     return true;
   }
 
@@ -2132,20 +2184,22 @@
       return;
     }
     const chips = [
-      `<span class="badge badge-purple">已应用蒙特卡洛参数</span>`,
-      `<span class="mc-param-chip">退出 ${esc(p.exit_label)}</span>`,
+      `<span class="badge badge-purple">已载入参数筛选</span>`,
+      `<span class="mc-param-chip">目标/退出 ${esc(p.exit_label)}</span>`,
     ];
     if (isFiniteNum(p.z_hkd)) chips.push(`<span class="mc-param-chip ${p.z_hkd < 1_000_000 ? "warn" : ""}">成交额≥${esc(fmtHkd(p.z_hkd))}${p.z_hkd < 1_000_000 ? " (低流动性)" : ""}</span>`);
     if (isFiniteNum(p.lookback)) chips.push(`<span class="mc-param-chip">回看${p.lookback}日/${esc(p.vr_mode)}</span>`);
-    if (isFiniteNum(p.vr_min)) chips.push(`<span class="mc-param-chip">VR≥${p.vr_min}</span>`);
-    if (isFiniteNum(p.ar_min)) chips.push(`<span class="mc-param-chip">AR≥${p.ar_min}</span>`);
+    if (isFiniteNum(p.vr_min)) chips.push(`<span class="mc-param-chip">量比≥${p.vr_min}</span>`);
+    if (isFiniteNum(p.ar_min)) chips.push(`<span class="mc-param-chip">额比≥${p.ar_min}</span>`);
     if (p.breakout_mode && p.breakout_mode !== "none") chips.push(`<span class="mc-param-chip">突破 ${esc(p.breakout_mode)}</span>`);
-    if (isFiniteNum(p.persist_5d_min) && p.persist_5d_min > 0) chips.push(`<span class="mc-param-chip">5日≥${p.persist_5d_min}天</span>`);
+    if (isFiniteNum(p.persist_5d_min) && p.persist_5d_min > 0) chips.push(`<span class="mc-param-chip">5日内≥${p.persist_5d_min}天放量</span>`);
     if (isFiniteNum(p.ret_5d_max)) chips.push(`<span class="mc-param-chip">5日涨≤${(p.ret_5d_max * 100).toFixed(0)}%</span>`);
+    if (isFiniteNum(p.ret_20d_min)) chips.push(`<span class="mc-param-chip">20日涨≥${(p.ret_20d_min * 100).toFixed(0)}%</span>`);
     if (isFiniteNum(p.range_20_max)) chips.push(`<span class="mc-param-chip">振幅≤${(p.range_20_max * 100).toFixed(0)}%</span>`);
-    if (isFiniteNum(p.rv20_max)) chips.push(`<span class="mc-param-chip">RV20≤${(p.rv20_max * 100).toFixed(1)}%</span>`);
-    if (isFiniteNum(p.active_days_min)) chips.push(`<span class="mc-param-chip">活跃≥${p.active_days_min}天</span>`);
-    if (p.regime_filter && p.regime_filter !== "none") chips.push(`<span class="mc-param-chip">开关 ${esc(p.regime_filter)}</span>`);
+    if (isFiniteNum(p.rv20_max)) chips.push(`<span class="mc-param-chip">波动率≤${(p.rv20_max * 100).toFixed(1)}%</span>`);
+    if (isFiniteNum(p.active_days_min)) chips.push(`<span class="mc-param-chip">20日活跃≥${p.active_days_min}天</span>`);
+    if (p.regime_filter && p.regime_filter !== "none") chips.push(`<span class="mc-param-chip">市场开关 ${esc(p.regime_filter)}</span>`);
+    if (p.clean_only) chips.push(`<span class="mc-param-chip">排除复牌/近5日公告</span>`);
     if (isFiniteNum(p.test_gross_mean)) chips.push(`<span class="mc-param-chip">历史测毛均 ${esc(fmtPct(p.test_gross_mean, 2, true))}</span>`);
     if (missingCols.size) {
       chips.push(`<span class="mc-param-chip warn">当前文件缺列: ${esc([...missingCols].join(", "))}（请先点「秒级刷新扫描」）</span>`);
@@ -2374,6 +2428,7 @@
         label: "触发策略",
         render: (_, r) => {
           const pills = [
+            "TOUCH_10D_P15_VR5_P3", "TOUCH_15D_P15_VR4_P4", "TOUCH_15D_P30_VR5_P4",
             "G_DUAL_RV6_H30_P50_S20", "MC_2M_BRK10_P4_H30_P50_S20",
             "G_HYBRID_FRESH_IGNITION", "I_IGNITION_RANK_TOP5", "J_IGNITION_RANK_TOP10",
             "F_PVB_40D_CLEAN", "F_CALM_POOL", "D_A2I_RNG30_P2", "C_PVB_20D",
@@ -2384,19 +2439,20 @@
           return pills || `<span class="muted">评分/其他</span>`;
         },
       },
-      { key: "ignition_rank", label: "池内序", type: "int", sortable: true },
+      { key: "ignition_rank", label: "低波序", type: "int", sortable: true, title: "在低波动40日突破池内的每日综合排名" },
       { key: "dividend_yield_pct", label: "股息率", sortable: true, render: (v) => `<span class="${isFiniteNum(v) && v >= 4 ? "pos" : ""}">${esc(fmtDivPct(v))}</span>` },
-      { key: "pe_ttm", label: "PE(TTM)", type: "num2", sortable: true, cls: (v) => isFiniteNum(v) && v < 0 ? "neg" : "" },
-      { key: "pb", label: "PB", type: "num2", sortable: true },
+      { key: "pe_ttm", label: "市盈率", type: "num2", sortable: true, title: "PE(TTM) 滚动市盈率（来自实时快照，非历史回测）", cls: (v) => isFiniteNum(v) && v < 0 ? "neg" : "" },
+      { key: "pb", label: "市净率", type: "num2", sortable: true, title: "PB 市净率" },
       { key: "market_cap_hkd_yi", label: "市值(亿)", type: "num2", sortable: true },
-      { key: "raw_close", label: "收盘(raw)", type: "num2", sortable: true },
+      { key: "raw_close", label: "收盘价", type: "num2", sortable: true, title: "原始未复权收盘价（港元）" },
       { key: "amount", label: "成交额", type: "hkd", sortable: true },
-      { key: "board_lot_notional", label: "一手金额", type: "hkd", sortable: true },
-      { key: "vr20_mean", label: "VR20", type: "num2", sortable: true },
-      { key: "persist_amt_5d", label: "5日放量天", type: "int", sortable: true },
-      { key: "rv_20_prev", label: "RV20", type: "pct", sortable: true },
-      { key: "ret_5d", label: "5日涨", type: "spct", sortable: true },
-      { key: "ca_prev_5s", label: "风险提示(因果)", render: (_, r) => warningBadges(r) },
+      { key: "board_lot_notional", label: "一手金额", type: "hkd", sortable: true, title: "买入1手最低金额（港元）" },
+      { key: "vr5_mean", label: "5日量比", type: "num2", sortable: true, title: "今日成交量 ÷ 过去5个交易日均量（10天冲+15% / 15天冲+15% 看此列）" },
+      { key: "vr20_mean", label: "20日量比", type: "num2", sortable: true, title: "今日成交量 ÷ 过去20个交易日均量（15天冲+30% 看此列）" },
+      { key: "persist_amt_5d", label: "5日放量天", type: "int", sortable: true, title: "近5个交易日内有几天成交额达到20日中位数的1.5倍以上" },
+      { key: "rv_20_prev", label: "20日波动率", type: "pct", sortable: true, title: "过去20日日收益率标准差，越高代表回撤与插针风险越大" },
+      { key: "ret_5d", label: "5日涨跌", type: "spct", sortable: true },
+      { key: "ca_prev_5s", label: "风险提示", render: (_, r) => warningBadges(r) },
       {
         key: "stock_code",
         label: "备注",
@@ -2479,49 +2535,56 @@
     const sum = state.dailyData["paper_track_summary.csv"] || [];
     const led = state.dailyData["paper_track_ledger.csv"] || [];
     $("autoPaperSummary").innerHTML = tableHtml(sum, [
-      { key: "slice", label: "统计切片", render: (v) => `<span class="table-code">${esc(v)}</span>` },
+      { key: "slice", label: "策略分组", render: (v) => `<span title="${esc(v)}">${esc(formatSliceLabel(v))}</span>` },
       { key: "total_rows", label: "总数", type: "int" },
       { key: "pending_entry", label: "待入场", type: "int" },
       { key: "open_count", label: "持仓中", type: "int" },
       { key: "closed_complete_count", label: "已结算", type: "int" },
       { key: "upper_hit_count", label: "止盈", type: "int" },
       { key: "lower_hit_count", label: "止损", type: "int" },
-      { key: "timeout_count", label: "超时", type: "int" },
-      { key: "closed_u_over_ul", label: "已结 u/(u+l)", type: "pct" },
-      { key: "closed_gross_ret_mean", label: "已结毛均", type: "spct", cls: (v) => isFiniteNum(v) ? (v >= 0 ? "pos" : "neg") : "neutral" },
-      { key: "open_unrealized_ret_mean", label: "在途浮盈", type: "spct" },
-      { key: "avg_entry_gap_pct", label: "平均跳空", type: "spct" },
-    ], "暂无自动纸面汇总（点击「⚡ 秒级刷新扫描」或「预热回放 40 日」）");
+      { key: "timeout_count", label: "到期", type: "int" },
+      { key: "closed_u_over_ul", label: "止盈÷(盈+亏)", type: "pct", title: "仅统计触及止盈或止损的样本比例（不含到期单），不是总胜率" },
+      { key: "closed_gross_ret_mean", label: "已结平均毛收益", type: "spct", cls: (v) => isFiniteNum(v) ? (v >= 0 ? "pos" : "neg") : "neutral" },
+      { key: "open_unrealized_ret_mean", label: "持仓平均浮盈", type: "spct" },
+      { key: "avg_entry_gap_pct", label: "次日平均高开", type: "spct" },
+    ], "暂无自动纸面汇总（点击「⚡ 秒级刷新扫描 + 更新台账」或「预热回放 40 日」）");
 
     const recent = [...led].sort((a, b) => String(b.signal_date || "").localeCompare(String(a.signal_date || "")) || Number(a.horizon || 20) - Number(b.horizon || 20)).slice(0, 100);
     $("autoPaperTable").innerHTML = tableHtml(recent, [
       { key: "signal_date", label: "信号日" },
       { key: "stock_code", label: "代码 / 名称(雪球)", render: (v) => `<span class="table-code">${esc(v)}</span> ${xueqiuLinkHtml(v, state.fundamentals[v]?.name_zh || "雪球")}` },
-      { key: "record_mode", label: "模式" },
-      { key: "rules_triggered", label: "触发规则" },
+      { key: "record_mode", label: "来源", render: (v) => formatRecordMode(v) },
+      {
+        key: "rules_triggered",
+        label: "触发策略",
+        render: (v) => {
+          const items = String(v || "").split("|").filter(Boolean);
+          return items.length ? items.map(rulePill).join("") : "—";
+        },
+      },
       {
         key: "horizon",
-        label: "障碍",
-        title: "该行结算使用的持有期 / 止盈 / 止损",
+        label: "目标/止损",
+        title: "该行结算使用的持有天数 / 止盈 / 止损",
         render: (_, r) => {
-          const h = isFiniteNum(r.horizon) ? `${r.horizon}d` : "—";
-          const pt = isFiniteNum(r.profit_take) ? `+${Math.round(r.profit_take * 100)}` : "—";
-          const sl = isFiniteNum(r.stop_loss) ? `${Math.round(r.stop_loss * 100)}` : "—";
-          const cls = isFiniteNum(r.horizon) && r.horizon >= 30 ? "badge-warning" : "badge-blue";
+          const h = isFiniteNum(r.horizon) ? `${r.horizon}天` : "—";
+          const pt = isFiniteNum(r.profit_take) ? `+${Math.round(r.profit_take * 100)}%` : "—";
+          const sl = isFiniteNum(r.stop_loss) ? `${Math.round(r.stop_loss * 100)}%` : "—";
+          const cls = isFiniteNum(r.horizon) && r.horizon >= 30 ? "badge-warning" : (isFiniteNum(r.horizon) && r.horizon <= 15 ? "badge-purple" : "badge-blue");
           return `<span class="badge ${cls}">${esc(`${h} ${pt}/${sl}`)}</span>`;
         },
       },
-      { key: "entry_date", label: "入场日" },
-      { key: "entry_raw_open", label: "入场开盘", type: "num2" },
-      { key: "entry_gap_pct", label: "跳空", type: "spct" },
-      { key: "elapsed_sessions", label: "已历日", type: "int" },
-      { key: "ret_5d_fwd", label: "5日", type: "spct" },
-      { key: "ret_10d_fwd", label: "10日", type: "spct" },
-      { key: "ret_30d_fwd", label: "30日", type: "spct" },
+      { key: "entry_date", label: "次日入场" },
+      { key: "entry_raw_open", label: "入场开盘价", type: "num2" },
+      { key: "entry_gap_pct", label: "开盘跳空", type: "spct" },
+      { key: "elapsed_sessions", label: "已持有天", type: "int" },
+      { key: "ret_5d_fwd", label: "5日涨跌", type: "spct" },
+      { key: "ret_10d_fwd", label: "10日涨跌", type: "spct" },
+      { key: "ret_30d_fwd", label: "30日涨跌", type: "spct" },
       { key: "latest_ret", label: "最新毛收益", type: "spct", cls: (v) => isFiniteNum(v) ? (v >= 0 ? "pos" : "neg") : "neutral" },
-      { key: "mfe_so_far", label: "MFE", type: "spct" },
-      { key: "mae_so_far", label: "MAE", type: "spct" },
-      { key: "tb_status", label: "结算状态" },
+      { key: "mfe_so_far", label: "期间最高", type: "spct", title: "入场以来盘中最大涨幅（MFE）" },
+      { key: "mae_so_far", label: "期间最差", type: "spct", title: "入场以来盘中最大回撤（MAE）" },
+      { key: "tb_status", label: "结算状态", render: (v) => formatTbStatus(v) },
     ], "暂无 paper_track_ledger.csv 记录");
   }
 
@@ -2856,7 +2919,7 @@
     $("exportSelected")?.addEventListener("click", () => {
       const rows = getCandidateRows().filter((r) => state.selectedCodes.has(r.stock_code)).map(enrichRowWithFundamentals);
       if (!rows.length) { toast("请先勾选候选股"); return; }
-      const cols = ["stock_code", "name_zh", "trade_date", "board", "raw_close", "amount", "pe_ttm", "pb", "dividend_yield_pct", "market_cap_hkd_yi", "vr20_mean", "ar20_med", "persist_amt_5d", "rv_20_prev", "ca_prev_5s", "G_DUAL_RV6_H30_P50_S20", "MC_2M_BRK10_P4_H30_P50_S20", "G_HYBRID_FRESH_IGNITION", "I_IGNITION_RANK_TOP5", "F_PVB_40D_CLEAN", "xueqiu_url"];
+      const cols = ["stock_code", "name_zh", "trade_date", "board", "raw_close", "amount", "pe_ttm", "pb", "dividend_yield_pct", "market_cap_hkd_yi", "vr5_mean", "vr20_mean", "ar20_med", "persist_amt_5d", "rv_20_prev", "ca_prev_5s", "TOUCH_10D_P15_VR5_P3", "TOUCH_15D_P15_VR4_P4", "TOUCH_15D_P30_VR5_P4", "G_DUAL_RV6_H30_P50_S20", "MC_2M_BRK10_P4_H30_P50_S20", "G_HYBRID_FRESH_IGNITION", "I_IGNITION_RANK_TOP5", "F_PVB_40D_CLEAN", "xueqiu_url"];
       downloadCsv("selected_candidates.csv", cols, rows);
     });
     $("addSelectedPaper")?.addEventListener("click", async () => {

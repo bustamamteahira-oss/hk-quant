@@ -27,6 +27,9 @@ from .surge_study import (
 LOG = logging.getLogger(__name__)
 
 DEFAULT_TRACKED_RULES: tuple[str, ...] = (
+    "TOUCH_10D_P15_VR5_P3",
+    "TOUCH_15D_P15_VR4_P4",
+    "TOUCH_15D_P30_VR5_P4",
     "G_HYBRID_FRESH_IGNITION",
     "I_IGNITION_RANK_TOP5",
     "F_PVB_40D_CLEAN",
@@ -37,11 +40,17 @@ DEFAULT_TRACKED_RULES: tuple[str, ...] = (
 # Per-rule Triple-Barrier exit profiles: (horizon, profit_take, stop_loss).
 # Rules absent from this map inherit update_paper_track()'s default/CLI barrier args.
 RULE_EXIT_PROFILES: dict[str, tuple[int, float, float]] = {
+    "TOUCH_10D_P15_VR5_P3": (10, 0.15, -0.15),
+    "TOUCH_15D_P15_VR4_P4": (15, 0.15, -0.15),
+    "TOUCH_15D_P30_VR5_P4": (15, 0.30, -0.15),
     "G_DUAL_RV6_H30_P50_S20": (30, 0.50, -0.20),
     "MC_2M_BRK10_P4_H30_P50_S20": (30, 0.50, -0.20),
 }
 
 ALL_RULE_COLS: tuple[str, ...] = (
+    "TOUCH_10D_P15_VR5_P3",
+    "TOUCH_15D_P15_VR4_P4",
+    "TOUCH_15D_P30_VR5_P4",
     "A_VAS_VR20_AMT",
     "B_VAS_VR20_AR20_AMT",
     "C_PVB_20D",
@@ -289,6 +298,52 @@ def _compute_tail_panel(
     )
     panel["G_DUAL_RV6_H30_P50_S20"] = g_dual_rv6_h30
     panel["MC_2M_BRK10_P4_H30_P50_S20"] = mc_2m_brk10_p4
+
+    # Touch-study star rules (exact match to touch_study_20261224 params_json):
+    # - TOUCH_10D_P15_VR5_P3: 10d +15%/-15% (lb=5/mean vr>=5 ar>=3 z>=2M act>=15 brk_40 cp>=0.8 p5>=3 breadth>=40% clean)
+    # - TOUCH_15D_P15_VR4_P4: 15d +15%/-15% (lb=5/mean vr>=4 z>=1M act>=12 cp>=0.7 p5>=4 r20>=5%)
+    # - TOUCH_15D_P30_VR5_P4: 15d +30%/-15% (lb=20/mean vr>=5 z>=3M act>=15 brk_40 p5>=4 clean)
+    vr5_m = pd.to_numeric(panel["vr5_mean"], errors="coerce").to_numpy(dtype="float64") if "vr5_mean" in panel.columns else np.full(len(panel), np.nan)
+    ar5_m = pd.to_numeric(panel["ar5_med"], errors="coerce").to_numpy(dtype="float64") if "ar5_med" in panel.columns else np.full(len(panel), np.nan)
+    ret20 = pd.to_numeric(panel["ret_20d"], errors="coerce").to_numpy(dtype="float64") if "ret_20d" in panel.columns else np.full(len(panel), np.nan)
+    breadth = pd.to_numeric(panel["mkt_breadth_above_ma20"], errors="coerce").to_numpy(dtype="float64")
+    ca_prev = panel["ca_prev_5s"].fillna(False).to_numpy(dtype=bool) if "ca_prev_5s" in panel.columns else np.zeros(len(panel), dtype=bool)
+    post_res = panel["is_post_resume"].fillna(False).to_numpy(dtype=bool) if "is_post_resume" in panel.columns else np.zeros(len(panel), dtype=bool)
+    is_clean = (~ca_prev) & (~post_res)
+
+    touch_10d_p15 = (
+        raw_ge_010
+        & np.isfinite(act20) & (act20 >= 15)
+        & np.isfinite(amt) & (amt >= 2_000_000.0)
+        & np.isfinite(vr5_m) & (vr5_m >= 5.0)
+        & np.isfinite(ar5_m) & (ar5_m >= 3.0)
+        & brk40
+        & np.isfinite(cpos) & (cpos >= 0.80)
+        & np.isfinite(pers5) & (pers5 >= 3)
+        & np.isfinite(breadth) & (breadth >= 0.40)
+        & is_clean
+    )
+    touch_15d_p15 = (
+        raw_ge_010
+        & np.isfinite(act20) & (act20 >= 12)
+        & np.isfinite(amt) & (amt >= 1_000_000.0)
+        & np.isfinite(vr5_m) & (vr5_m >= 4.0)
+        & np.isfinite(cpos) & (cpos >= 0.70)
+        & np.isfinite(pers5) & (pers5 >= 4)
+        & np.isfinite(ret20) & (ret20 >= 0.05)
+    )
+    touch_15d_p30 = (
+        raw_ge_010
+        & np.isfinite(act20) & (act20 >= 15)
+        & np.isfinite(amt) & (amt >= 3_000_000.0)
+        & np.isfinite(vr20_m) & (vr20_m >= 5.0)
+        & brk40
+        & np.isfinite(pers5) & (pers5 >= 4)
+        & is_clean
+    )
+    panel["TOUCH_10D_P15_VR5_P3"] = touch_10d_p15
+    panel["TOUCH_15D_P15_VR4_P4"] = touch_15d_p15
+    panel["TOUCH_15D_P30_VR5_P4"] = touch_15d_p30
 
     return panel, regime_daily
 
@@ -819,7 +874,7 @@ def update_paper_track(
         "",
         f"- 台账文件：`{lpath.name}` | 总记录：**{len(out_df):,}** | 本次新增：**{len(new_rows):,}** | 当前数据包：`{dataset_version}` (`{policy_version}` / `{code_commit}`)",
         "- 口径说明：信号后下一条有效日线开盘入场（数据缺失时最多容许 5 个 XHKG 交易日延迟），纯毛收益（不含佣金/印花税/滑点），开盘跳空穿障按实际开盘价结算。",
-        "- 平行退出规则：`G`/`I5`/`F` 默认使用 `20日 +30%/-15%`；`G_DUAL_RV6_H30_P50_S20` 与 `MC_2M_BRK10_P4_H30_P50_S20` 使用 `30日 +50%/-20%`。**比较表现请看各规则独立行，不要混看 `ALL_TRACKED`。**",
+        "- 平行退出规则：`G`/`I5`/`F` 默认 `20日 +30%/-15%`；`TOUCH_10D_P15_VR5_P3` 为 `10日 +15%/-15%`；`TOUCH_15D_P15_VR4_P4` 为 `15日 +15%/-15%`；`TOUCH_15D_P30_VR5_P4` 为 `15日 +30%/-15%`；`G_DUAL_RV6_H30_P50_S20` 与 `MC_2M_BRK10_P4_H30_P50_S20` 为 `30日 +50%/-20%`。**比较表现请看各规则独立行，不要混看 `ALL_TRACKED`。**",
         "- 指标提示：`u/(u+l)` 为**上下障碍条件比例**（不含超时与同日双向歧义单），不是总体胜率；判断总体期望请优先看**完结毛均**。",
         "- 验证提示：`seeded_replay` 为历史回放预热，仅用于校验口径一致性，不能视为前向跟踪；真正前向验证只看 `live_recorded`。",
         "- 冷却规则：各策略分别维护独立 10 个交易日冷却状态（`fresh_rules`），互不遮挡。",
@@ -886,6 +941,7 @@ def run_daily_scan(
     latest_date = panel["trade_date"].max()
     latest = panel[panel["trade_date"] == latest_date].copy()
     cand_cols = (
+        "TOUCH_10D_P15_VR5_P3", "TOUCH_15D_P15_VR4_P4", "TOUCH_15D_P30_VR5_P4",
         "C_PVB_20D", "D_A2I_RNG30_P2", "F_PVB_40D_CLEAN",
         "G_HYBRID_FRESH_IGNITION", "G_DUAL_RV6_H30_P50_S20", "H_SURGE_SCORE_V2_TOP20",
         "I_IGNITION_RANK_TOP5", "J_IGNITION_RANK_TOP10", "MC_2M_BRK10_P4_H30_P50_S20",
@@ -918,11 +974,12 @@ def run_daily_scan(
     keep_cols = list(dict.fromkeys(keep_cols))
     cands = latest.loc[cand_any, keep_cols].sort_values(
         [
+            "TOUCH_10D_P15_VR5_P3", "TOUCH_15D_P15_VR4_P4", "TOUCH_15D_P30_VR5_P4",
             "G_DUAL_RV6_H30_P50_S20", "MC_2M_BRK10_P4_H30_P50_S20",
             "G_HYBRID_FRESH_IGNITION", "I_IGNITION_RANK_TOP5", "F_PVB_40D_CLEAN",
             "D_A2I_RNG30_P2", "ignition_rank_score", "surge_score",
         ],
-        ascending=[False, False, False, False, False, False, False, False],
+        ascending=[False] * 11,
         na_position="last",
     ).reset_index(drop=True)
 
@@ -941,33 +998,36 @@ def run_daily_scan(
         if df.empty:
             return ["_无触发标的。_"]
         lines = [
-            "| 代码 | 规则 | 收盘(HKD) | 一手(HKD) | 成交额(万) | VR20 | VR40 | 5日涨跌 | rv20 | 振幅20 | 持续5日 | 池内排/分 | 因果警示 |",
+            "| 代码 | 策略 | 收盘(HKD) | 一手(HKD) | 成交额(万) | 5日量比 | 20日量比 | 5日涨跌 | 20日波动 | 振幅20 | 5日放量天 | 池内排/分 | 风险提示 |",
             "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
         ]
         tag_defs = (
-            ("G宽30", "G_DUAL_RV6_H30_P50_S20"),
-            ("MC200万", "MC_2M_BRK10_P4_H30_P50_S20"),
-            ("G", "G_HYBRID_FRESH_IGNITION"),
-            ("I5", "I_IGNITION_RANK_TOP5"),
-            ("F", "F_PVB_40D_CLEAN"),
-            ("D", "D_A2I_RNG30_P2"),
+            ("10天+15%", "TOUCH_10D_P15_VR5_P3"),
+            ("15天+15%", "TOUCH_15D_P15_VR4_P4"),
+            ("15天+30%", "TOUCH_15D_P30_VR5_P4"),
+            ("稳健30天", "G_DUAL_RV6_H30_P50_S20"),
+            ("200万30天", "MC_2M_BRK10_P4_H30_P50_S20"),
+            ("主推20天", "G_HYBRID_FRESH_IGNITION"),
+            ("低波Top5", "I_IGNITION_RANK_TOP5"),
+            ("40日突破", "F_PVB_40D_CLEAN"),
+            ("低位整理", "D_A2I_RNG30_P2"),
         )
         for _, r in df.iterrows():
             rtags = ",".join([lbl for lbl, col in tag_defs if bool(r[col])])
             warns = []
             if bool(r["ca_prev_5s"]):
-                warns.append("近5日CA")
+                warns.append("近5日除权/公告")
             if bool(r["is_post_resume"]):
                 warns.append("复牌首日")
             if pd.notna(r["ret_5d"]) and float(r["ret_5d"]) > 0.35:
-                warns.append("5日过热")
+                warns.append("5日涨幅>35%")
             if pd.notna(r["rv_20_prev"]) and float(r["rv_20_prev"]) >= 0.06:
-                warns.append("高波>=6%")
+                warns.append("波动率≥6%")
             def _safe_num(val: object, fmt: str) -> str:
                 return fmt.format(float(val)) if pd.notna(val) else "—"
 
             ig_s = f"#{int(r['ignition_rank'])}/{float(r['ignition_rank_score']):.2f}" if pd.notna(r["ignition_rank"]) else "—"
-            vr40_s = f"{float(r['vr40_mean']):.2f}x" if pd.notna(r["vr40_mean"]) else "—"
+            vr5_s = _safe_num(r.get("vr5_mean"), "{:.2f}x")
             lot_s = f"{float(r['board_lot_notional']):,.0f}" if pd.notna(r["board_lot_notional"]) else "—"
             amt_s = f"{float(r['amount'])/1e4:,.0f}" if pd.notna(r["amount"]) else "—"
             ret5_s = _safe_num(float(r["ret_5d"]) * 100 if pd.notna(r["ret_5d"]) else np.nan, "{:+.1f}%")
@@ -976,11 +1036,14 @@ def run_daily_scan(
             p5_s = str(int(r["persist_amt_5d"])) if pd.notna(r["persist_amt_5d"]) else "—"
             lines.append(
                 f"| `{r['stock_code']}` | {rtags} | {_safe_num(r['raw_close'], '{:.3f}')} | {lot_s} "
-                f"| {amt_s} | {_safe_num(r['vr20_mean'], '{:.2f}x')} | {vr40_s} "
-                f"| {ret5_s} | {rv20_s} | {rng20_s} | {p5_s} | {ig_s} | {','.join(warns) or '清洁'} |"
+                f"| {amt_s} | {vr5_s} | {_safe_num(r['vr20_mean'], '{:.2f}x')} "
+                f"| {ret5_s} | {rv20_s} | {rng20_s} | {p5_s} | {ig_s} | {','.join(warns) or '正常'} |"
             )
         return lines
 
+    t10_15_sub = cands[cands["TOUCH_10D_P15_VR5_P3"]]
+    t15_15_sub = cands[cands["TOUCH_15D_P15_VR4_P4"]]
+    t15_30_sub = cands[cands["TOUCH_15D_P30_VR5_P4"]]
     g_dual_h30_sub = cands[cands["G_DUAL_RV6_H30_P50_S20"]]
     mc_2m_sub = cands[cands["MC_2M_BRK10_P4_H30_P50_S20"]]
     g_sub = cands[cands["G_HYBRID_FRESH_IGNITION"]]
@@ -988,39 +1051,51 @@ def run_daily_scan(
     f_sub = cands[cands["F_PVB_40D_CLEAN"] & (~cands["G_HYBRID_FRESH_IGNITION"]) & (~cands["I_IGNITION_RANK_TOP5"])]
 
     md_lines = [
-        f"# 每日收盘后离线扫描摘要（`{latest_date}`）",
+        f"# 每日收盘后全市场扫描摘要（`{latest_date}`）",
         "",
         f"- Study schema：`{STUDY_SCHEMA_VERSION}` | 数据包：`{bdir.name}` (`{manifest.get('policy_version')}`)",
         f"- 市场状态（严格因果）：{reg_str}",
-        f"- 当日触发统计：`G宽30={len(g_dual_h30_sub)}` | `MC200万={len(mc_2m_sub)}` | `G={len(g_sub)}` | `I_TOP5={len(i_sub)}` | `F_PVB_40D_CLEAN={int(cands['F_PVB_40D_CLEAN'].sum())}` | `D={int(cands['D_A2I_RNG30_P2'].sum())}` | 全池=`{len(cands)}`",
+        f"- 当日触发统计：`10天冲+15%={len(t10_15_sub)}` | `15天冲+15%={len(t15_15_sub)}` | `15天冲+30%={len(t15_30_sub)}` | `稳健30天={len(g_dual_h30_sub)}` | `200万30天={len(mc_2m_sub)}` | `主推20天={len(g_sub)}` | `低波Top5={len(i_sub)}` | `40日突破={int(cands['F_PVB_40D_CLEAN'].sum())}` | `全池={len(cands)}`",
         "",
-        "## 平行对照 1：`G_DUAL_RV6_H30_P50_S20`（双开+RV6 · 退出 `30日 +50%/-20%`）",
+        "## 短线触达：`10天冲+15%`（`TOUCH_10D_P15_VR5_P3` · 退出 `10日 +15%/-15%`）",
+        "",
+        *_short_tbl(t10_15_sub),
+        "",
+        "## 短中线触达：`15天冲+15%`（`TOUCH_15D_P15_VR4_P4` · 退出 `15日 +15%/-15%`）",
+        "",
+        *_short_tbl(t15_15_sub),
+        "",
+        "## 大波段触达：`15天冲+30%`（`TOUCH_15D_P30_VR5_P4` · 退出 `15日 +30%/-15%`）",
+        "",
+        *_short_tbl(t15_30_sub),
+        "",
+        "## 稳健长波：`稳健30天`（`G_DUAL_RV6_H30_P50_S20` · 退出 `30日 +50%/-20%`）",
         "",
         *_short_tbl(g_dual_h30_sub),
         "",
-        "## 平行对照 2：`MC_2M_BRK10_P4_H30_P50_S20`（200万 10日突破 · 退出 `30日 +50%/-20%`）",
+        "## 高流动对照：`200万30天`（`MC_2M_BRK10_P4_H30_P50_S20` · 退出 `30日 +50%/-20%`）",
         "",
         *_short_tbl(mc_2m_sub),
         "",
-        "## 一线主推：`G_HYBRID_FRESH_IGNITION`（退出 `20日 +30%/-15%`）",
+        "## 稳健主推：`主推20天`（`G_HYBRID_FRESH_IGNITION` · 退出 `20日 +30%/-15%`）",
         "",
         *_short_tbl(g_sub),
         "",
-        "## 池内排序头部：`I_IGNITION_RANK_TOP5`（仅在 `F_CALM_POOL` 内排序）",
+        "## 低波优选：`低波Top5`（`I_IGNITION_RANK_TOP5`）",
         "",
         *_short_tbl(i_sub),
         "",
-        "## 二线备选：`F_PVB_40D_CLEAN`（未入选 G/I5）",
+        "## 备选：`40日突破`（未入选主推20天/低波Top5）",
         "",
         *_short_tbl(f_sub),
         "",
         "## 次日开盘前 5 条人工核查红线（仅研究监控，非投资建议）",
         "",
-        "1. 排查 `ca_prev_5s` 与港交所公告（供股/合股/配售/业绩雷）。",
+        "1. 排查近 5 日除权/公告与港交所披露易（供股/合股/配售/业绩雷）。",
         "2. 次日竞价相对昨收大幅高开（如 > +5%~8%）时谨慎放弃，避免破坏盈亏比。",
         "3. 核查买卖盘口一档价差与成交活跃度。",
-        "4. 按 `board_lot_notional` 控制单票仓位分散度。",
-        "5. 按对应规则预设止损与超时纪律（`G`/`I5`/`F`: `-15% / 20日`；`G宽30`/`MC200万`: `-20% / 30日`）。",
+        "4. 按每手最低金额控制单票仓位分散度；`10天+15%` / `15天+15%` / `15天+30%` 历史回撤约 `2x` 于稳健策略。",
+        "5. 按对应规则预设止损与到期纪律（`10天+15%`: `10日 +15%/-15%`；`15天+15%`: `15日 +15%/-15%`；`15天+30%`: `15日 +30%/-15%`；`主推20天`: `20日 +30%/-15%`；`稳健30天`/`200万30天`: `30日 +50%/-20%`）。",
     ]
     latest_md = out_dir / "daily_scan_latest.md"
     latest_md.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
@@ -1031,6 +1106,9 @@ def run_daily_scan(
         "dated_csv": str(dated_csv),
         "latest_md": str(latest_md),
         "candidates_total": int(len(cands)),
+        "touch_10d_p15_count": int(len(t10_15_sub)),
+        "touch_15d_p15_count": int(len(t15_15_sub)),
+        "touch_15d_p30_count": int(len(t15_30_sub)),
         "g_dual_h30_count": int(len(g_dual_h30_sub)),
         "mc_2m_h30_count": int(len(mc_2m_sub)),
         "g_count": int(len(g_sub)),
