@@ -130,6 +130,31 @@ def test_phase1_sources_and_cli_subcommands():
     assert factor_args.limit == 5
 
 
+def test_sync_hkex_quotations_cli_defaults_end_date(tmp_path, monkeypatch):
+    from datetime import date
+
+    from hkrocket import cli
+
+    captured = []
+
+    def _fake_sync(settings, *, start_date, end_date, **kwargs):
+        captured.append((start_date, end_date, kwargs.get("local_dir")))
+        return {"files_processed": 0}
+
+    monkeypatch.setenv("HKROCKET_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(cli, "hong_kong_today", lambda: date(2026, 12, 24))
+    monkeypatch.setattr(cli, "sync_hkex_quotations", _fake_sync)
+
+    parser = build_parser()
+    online_args = parser.parse_args(["sync-hkex-quotations", "--start", "2026-12-14"])
+    assert cli._run(online_args) == 0
+    local_args = parser.parse_args(["sync-hkex-quotations", "--start", "2026-12-14", "--from-dir", str(tmp_path)])
+    assert cli._run(local_args) == 0
+
+    assert captured[0] == (date(2026, 12, 14), date(2026, 12, 24), None)
+    assert captured[1] == (date(2026, 12, 14), None, str(tmp_path))
+
+
 def test_build_labels_cli_wires_xhkg_calendar_and_session_gap(tmp_path, monkeypatch):
     from datetime import date
 

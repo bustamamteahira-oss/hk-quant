@@ -333,13 +333,15 @@
       return `<div class="empty-note">${esc(emptyMsg)}</div>`;
     }
     const head = cols.map((c) => {
+      const tipAttr = c.title ? ` title="${esc(c.title)}"` : "";
       if (c.sortable) {
         const sk = c.sortKey || c.key;
         const active = sortState && sortState.key === sk;
         const ind = active ? (sortState.dir === "asc" ? "▲" : "▼") : "↕";
-        return `<th class="sortable" data-sort-key="${esc(sk)}" title="点击排序">${esc(c.label)}<span class="sort-ind ${active ? "active" : ""}">${ind}</span></th>`;
+        const sTip = c.title ? `${c.title}（点击排序）` : "点击排序";
+        return `<th class="sortable" data-sort-key="${esc(sk)}" title="${esc(sTip)}">${esc(c.label)}<span class="sort-ind ${active ? "active" : ""}">${ind}</span></th>`;
       }
-      return `<th>${esc(c.label)}</th>`;
+      return `<th${tipAttr}>${esc(c.label)}</th>`;
     }).join("");
     const body = rows.map((r) => {
       const tds = cols.map((c) => {
@@ -1630,41 +1632,81 @@
     ]);
 
     $("mcTopTable").innerHTML = tableHtml(topRows.slice(0, 60), [
-      { key: "source_tag", label: "来源", render: (v) => `<span class="badge ${v === "mc_discovered" ? "badge-purple" : "badge-blue"}">${esc(v)}</span>` },
-      { key: "exit_label", label: "退出障碍" },
-      { key: "lookback", label: "回看x", type: "int" },
-      { key: "vr_min", label: "VR≥", type: "num2" },
-      { key: "ar_min", label: "AR≥", type: "num2" },
-      { key: "breakout_mode", label: "突破" },
-      { key: "persist_5d_min", label: "5日≥天", type: "int" },
-      { key: "range_20_max", label: "振幅≤", type: "pct" },
-      { key: "rv20_max", label: "RV20≤", type: "pct" },
-      { key: "regime_filter", label: "状态开关" },
-      { key: "train_n", label: "训n", type: "int" },
-      { key: "train_excess_gross", label: "训超额", type: "spct" },
-      { key: "train_t_stat_excess", label: "训t值", type: "num2" },
-      { key: "passes_mt_bar", label: "过门槛", type: "bool" },
-      { key: "val_n", label: "验n", type: "int" },
-      { key: "val_excess_gross", label: "验超额", type: "spct", cls: (v) => isFiniteNum(v) ? (v > 0 ? "pos" : "neg") : "neutral" },
-      { key: "test_n", label: "测n", type: "int" },
-      { key: "test_excess_gross", label: "测超额", type: "spct", cls: (v) => isFiniteNum(v) ? (v > 0 ? "pos" : "neg") : "neutral" },
-      { key: "test_gross_mean", label: "测毛均", type: "spct", cls: (v) => isFiniteNum(v) ? (v >= 0 ? "pos" : "neg") : "neutral" },
-      { key: "test_u_over_ul", label: "测u/(u+l)比", type: "pct" },
-      { key: "all_pos_splits", label: "三段同正", type: "bool" },
+      { key: "source_tag", label: "来源", title: "锚点对照策略或蒙特卡洛新发现", render: (v) => `<span class="badge ${v === "mc_discovered" ? "badge-purple" : "badge-blue"}">${esc(v)}</span>` },
+      { key: "exit_label", label: "退出障碍", title: "h=持有交易日，pt=止盈%，sl=止损%" },
+      { key: "z_hkd", label: "成交额≥", type: "hkd", title: "当日原始港元成交额门槛（30万为极低流动性，注意实盘滑点）" },
+      { key: "lookback", label: "回看x", type: "int", title: "量额放大的回看 XHKG 交易日窗口" },
+      { key: "vr_min", label: "VR≥", type: "num2", title: "成交量相对前 x 日均/中位倍数" },
+      { key: "ar_min", label: "AR≥", type: "num2", title: "港元成交额相对前 x 日倍数" },
+      { key: "breakout_mode", label: "突破", title: "价格突破条件" },
+      { key: "persist_5d_min", label: "5日≥天", type: "int", title: "近 5 个交易日中成交额达到前 20 日中位数 1.5 倍的天数" },
+      { key: "range_20_max", label: "振幅≤", type: "pct", title: "过去 20 日高低振幅上限" },
+      { key: "rv20_max", label: "RV20≤", type: "pct", title: "过去 20 日实现日波动率上限" },
+      { key: "regime_filter", label: "状态开关", title: "因果市场状态过滤：dual_b45_ma60=广度+合成均线双开，ew_ma60=合成均线" },
+      { key: "train_n", label: "训n", type: "int", title: "训练段有效去重信号数" },
+      { key: "train_excess_gross", label: "训超额", type: "spct", title: "训练段毛均收益 − 同障碍随机基准" },
+      { key: "train_t_stat_excess", label: "训t值", type: "num2", title: "训练段超额 t 统计量，需大于 z 门槛" },
+      { key: "passes_mt_bar", label: "过门槛", type: "bool", title: "训t值是否通过 √(2·ln N) 多重检验门槛" },
+      { key: "val_n", label: "验n", type: "int", title: "验证段有效信号数" },
+      { key: "val_excess_gross", label: "验超额", type: "spct", title: "验证段毛均收益 − 同障碍随机基准", cls: (v) => isFiniteNum(v) ? (v > 0 ? "pos" : "neg") : "neutral" },
+      { key: "test_n", label: "测n", type: "int", title: "留出测试段有效信号数（最干净样本外）" },
+      { key: "test_excess_gross", label: "测超额", type: "spct", title: "测试段毛均收益 − 同障碍随机基准", cls: (v) => isFiniteNum(v) ? (v > 0 ? "pos" : "neg") : "neutral" },
+      { key: "test_gross_mean", label: "测毛均", type: "spct", title: "测试段未扣费/滑点的真实平均毛收益", cls: (v) => isFiniteNum(v) ? (v >= 0 ? "pos" : "neg") : "neutral" },
+      { key: "test_u_over_ul", label: "测u/(u+l)比", type: "pct", title: "仅统计先止盈/先止损的条件比例（剔除了超时单，非总胜率）" },
+      { key: "all_pos_splits", label: "三段同正", type: "bool", title: "训练 / 验证 / 测试三段超额是否全为正（不代表毛均全正）" },
     ], "尚未运行蒙特卡洛挖掘：请在 Tab 08 点击「开始 10 万组挖掘」或命令行运行 hkrocket monte-carlo");
 
-    $("mcFrontierTable").innerHTML = tableHtml(frontier.slice(0, 20), [
+    $("mcFrontierTable").innerHTML = tableHtml(frontier.slice(0, 50), [
       { key: "exit_label", label: "障碍" },
       { key: "horizon", label: "后x日", type: "int" },
       { key: "screened_signals", label: "覆盖信号", type: "int" },
-      { key: "train_baseline_gross", label: "训基准", type: "spct" },
-      { key: "mean_excess_across_signals", label: "均值超额", type: "spct", cls: (v) => isFiniteNum(v) ? (v > 0 ? "pos" : "neg") : "neutral" },
+      { key: "train_baseline_gross", label: "训基准", type: "spct", title: "训练段随机入场在该退出障碍下的毛均收益" },
+      { key: "mean_excess_across_signals", label: "均值超额", type: "spct", title: "所有筛选信号在该障碍上的平均超额（越大说明退出窗口越适配）", cls: (v) => isFiniteNum(v) ? (v > 0 ? "pos" : "neg") : "neutral" },
       { key: "best_train_excess", label: "最优超额", type: "spct" },
     ], "等待 mc_exit_frontier.csv");
 
-    $("mcImportanceTable").innerHTML = tableHtml(imp.slice(0, 35), [
-      { key: "param", label: "参数" },
-      { key: "value", label: "取值" },
+    const paramLabels = {
+      z_hkd: "成交额门槛 (z)",
+      regime_filter: "市场状态开关",
+      persist_5d_min: "5日放量天数",
+      ret_5d_max: "近5日涨幅上限",
+      vr_min: "成交量倍数 (VR≥)",
+      lookback: "回看窗口 (x日)",
+      rv20_max: "波动率上限 (RV20≤)",
+      breakout_mode: "价格突破模式",
+      close_pos_min: "收盘位置下限",
+      ar_min: "成交额倍数 (AR≥)",
+      range_20_max: "20日振幅上限",
+      ret_20d_min: "20日涨幅下限",
+      vr_mode: "VR基准口径",
+      clean_only: "仅干净日线",
+      active_days_min: "20日活跃天数",
+    };
+    const groupedImp = new Map();
+    imp.forEach((r) => {
+      const k = r.param || "";
+      if (!groupedImp.has(k)) groupedImp.set(k, []);
+      groupedImp.get(k).push(r);
+    });
+    const sortedImp = [];
+    Array.from(groupedImp.entries())
+      .map(([param, rows]) => {
+        const vals = rows.map((r) => r.mean_excess_gross).filter(isFiniteNum);
+        const spread = vals.length >= 2 ? Math.max(...vals) - Math.min(...vals) : 0;
+        return { param, spread, rows };
+      })
+      .sort((a, b) => b.spread - a.spread)
+      .forEach(({ param, spread, rows }) => {
+        rows
+          .slice()
+          .sort((a, b) => (isFiniteNum(b.mean_excess_gross) ? b.mean_excess_gross : -999) - (isFiniteNum(a.mean_excess_gross) ? a.mean_excess_gross : -999))
+          .forEach((r) => sortedImp.push({ ...r, _paramLabel: paramLabels[param] || param, _spread: spread }));
+      });
+
+    $("mcImportanceTable").innerHTML = tableHtml(sortedImp, [
+      { key: "_paramLabel", label: "参数" },
+      { key: "_spread", label: "组内差幅", type: "pp", title: "同一参数最好取值与最差取值的平均超额差（越大说明影响越关键）" },
+      { key: "value", label: "取值", render: (v, r) => esc(r.param === "z_hkd" && isFiniteNum(Number(v)) ? fmtHkd(Number(v)) : (v === null || v === undefined || v === "" ? "不限" : String(v))) },
       { key: "signal_count", label: "次数", type: "int" },
       { key: "mean_excess_gross", label: "平均超额", type: "spct", cls: (v) => isFiniteNum(v) ? (v > 0 ? "pos" : "neg") : "neutral" },
       { key: "positive_signal_rate", label: "超额为正率", type: "pct" },

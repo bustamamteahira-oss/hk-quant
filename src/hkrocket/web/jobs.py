@@ -19,6 +19,8 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
+from ..config import hong_kong_today
+
 LOG = logging.getLogger(__name__)
 
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
@@ -206,13 +208,13 @@ def build_action_steps(
         return [("同步 Sina 复权因子 (qfq/hfq)", _cmd(*args))]
 
     if action == "sync_hkex_quotations":
-        today = date.today()
+        today = hong_kong_today()
         start_s = str(p.get("start") or (today - timedelta(days=7)).isoformat())
         start_v = validate_iso_date(start_s, label="start")
-        args = ["sync-hkex-quotations", "--start", start_v]
-        if p.get("end"):
-            args.extend(["--end", validate_iso_date(p.get("end"), label="end")])
-        return [(f"同步 HKEX 每日报价单 ({start_v} 起)", _cmd(*args))]
+        end_s = str(p.get("end") or today.isoformat())
+        end_v = validate_iso_date(end_s, label="end")
+        args = ["sync-hkex-quotations", "--start", start_v, "--end", end_v]
+        return [(f"同步 HKEX 每日报价单 ({start_v} ~ {end_v})", _cmd(*args))]
 
     if action == "backfill_bars":
         source = str(p.get("source") or "tencent").strip().lower()
@@ -341,7 +343,9 @@ def build_action_steps(
 
     if action == "daily_sync_and_scan":
         lookback = _validate_int(p.get("lookback_days"), label="lookback_days", lo=1, hi=60, default=10)
-        q_start = (date.today() - timedelta(days=max(7, lookback))).isoformat()
+        q_today = hong_kong_today()
+        q_start = (q_today - timedelta(days=max(7, lookback))).isoformat()
+        q_end = q_today.isoformat()
         exp_args = [
             "export-data-product",
             "--output-dir", str(bundle_root),
@@ -353,7 +357,7 @@ def build_action_steps(
         return [
             ("更新 Tencent 日线", _cmd("update-daily", "--source", "tencent", "--lookback-days", str(lookback))),
             ("更新 Sina 日线", _cmd("update-daily", "--source", "sina", "--lookback-days", str(lookback))),
-            (f"同步 HKEX 报价单 ({q_start} 起)", _cmd("sync-hkex-quotations", "--start", q_start)),
+            (f"同步 HKEX 报价单 ({q_start} ~ {q_end})", _cmd("sync-hkex-quotations", "--start", q_start, "--end", q_end)),
             ("同步 Sina 复权因子", _cmd("sync-factors")),
             (f"跨源对账生成主线 ({policy})", _cmd("reconcile-bars", "--build-canonical", "--policy-version", policy, "--ordinary-only")),
             (f"重建 tr_verified ({policy})", _cmd("build-adjusted-bars", "--policy-version", policy, "--ordinary-only")),

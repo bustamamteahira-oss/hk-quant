@@ -85,8 +85,15 @@ def test_build_action_steps_allowlist_and_guards(tmp_path: Path) -> None:
     )
     assert len(steps) == 8
     assert all(isinstance(argv, list) and "hkrocket.cli" in argv for _, argv in steps)
+    hkex_step = steps[2][1]
+    assert "sync-hkex-quotations" in hkex_step
+    assert "--start" in hkex_step and "--end" in hkex_step
     export_step = steps[6][1]
     assert "--overwrite" not in export_step
+
+    q_steps = build_action_steps("sync_hkex_quotations", {}, repo_root=repo)
+    assert len(q_steps) == 1
+    assert "--start" in q_steps[0][1] and "--end" in q_steps[0][1]
 
     steps_ow = build_action_steps(
         "export_bundle",
@@ -311,8 +318,10 @@ def test_tencent_hk_fundamentals_parser_and_api_cache(tmp_path: Path, monkeypatc
     f[60] = "2000"
     f[72] = "0.620"
     f[75] = "HKD"
+    from datetime import datetime, timezone
+
     raw = 'v_r_hk00517="' + "~".join(f) + '";\n'
-    parsed = parse_tencent_hk_quote_text(raw, fetched_at="2026-12-23T19:00:00+00:00")
+    parsed = parse_tencent_hk_quote_text(raw, fetched_at=datetime.now(timezone.utc).isoformat())
     item = parsed["00517"]
     assert item["name_zh"] == "中远海运国际"
     assert item["pe_ttm"] == pytest.approx(14.62)

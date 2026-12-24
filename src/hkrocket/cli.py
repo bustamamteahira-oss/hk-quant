@@ -397,10 +397,13 @@ def _run(args: argparse.Namespace) -> int:
         if args.codes_file:
             manifest_codes = read_codes_file(args.codes_file)
             stock_codes = manifest_codes
+        end_date = args.end
+        if args.from_dir is None and args.start is not None and end_date is None:
+            end_date = hong_kong_today()
         summary = sync_hkex_quotations(
             settings,
             start_date=args.start,
-            end_date=args.end,
+            end_date=end_date,
             boards=boards,
             local_dir=args.from_dir,
             stock_codes=stock_codes,
