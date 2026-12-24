@@ -289,6 +289,33 @@
           </article>
           <article class="panel table-panel">
             <div class="panel-head">
+              <div>
+                <h2>短中线暴涨触达概率矩阵（x 天内盘中曾涨过 +y%）</h2>
+                <p>回答「多少天内曾涨到过多少」：同时展示随机基准、锚点 G_DUAL_RV6 与每格最优可交易策略（成交额 &ge; 100万 HKD）的命中率 / Lift / 回撤</p>
+              </div>
+              <div class="inline-filters">
+                <select id="touchDirSelect" class="top-select hidden" title="切换 reports/touch_study_* 结果"></select>
+                <label>视图 <select id="touchMatrixMode"><option value="best_liq1m">最佳 &ge;100万</option><option value="g_dual_rv6">锚点 G双开+RV6</option><option value="base">随机基准</option></select></label>
+                <label>指标 <select id="touchMatrixMetric"><option value="test_hit">测试命中率</option><option value="test_lift">Lift 倍数</option><option value="test_excess_pp">超额 pp</option><option value="test_mae_med">MAE 中位</option></select></label>
+              </div>
+            </div>
+            <details class="audit-details" style="margin:0 0 12px;padding:10px 12px;background:var(--surface2);border:1px solid var(--line);border-radius:9px">
+              <summary>怎么看触达矩阵？（避开高波动与插针陷阱）</summary>
+              <div class="small muted" style="margin-top:8px;line-height:1.65">
+                <p style="margin:0 0 6px"><strong>「曾摸到 +y%」&ne; 保证按 +y% 卖出。</strong>放宽波动率（<code>rv20=None</code>）能同时放大冲高和暴跌概率，因此请同时盯三列：<strong>① <code>到期毛均</code> &gt; 0</strong>（证明不是纯高波赌博）；<strong>② <code>稳稳触达(clean)</code></strong>（摸 +y% 前未跌破 -15%）；<strong>③ <code>MAE 中位 / P10</code></strong>（过程中最大回撤代价）。</p>
+                <p style="margin:0">点击下方任意行的 <strong>「载入看板」</strong> 即可将该组参数一键带入 Tab 07 候选盯盘筛选（仍不含税费/滑点，存在退市幸存者偏差）。</p>
+              </div>
+            </details>
+            <div class="kpi-grid four" id="touchSummaryKpis"></div>
+            <div id="touchHeatmap" class="heatmap" style="margin-top:10px"></div>
+            <div class="heat-legend"><span>低值</span><i></i><span>高值</span><span class="muted">留出测试段（最干净样本外）</span></div>
+            <h3 style="font-size:11px;margin:14px 0 6px">每格 (x, y) 最优可交易策略（成交额 &ge; 100万 HKD，可一键载入 Tab 07）</h3>
+            <div class="table-scroll" id="touchBestTable"></div>
+            <h3 style="font-size:11px;margin:14px 0 6px">触达概率参数边际贡献（按组内差幅降序）</h3>
+            <div class="table-scroll" id="touchImportanceTable"></div>
+          </article>
+          <article class="panel table-panel">
+            <div class="panel-head">
               <div><h2>蒙特卡洛 10 万组参数挖掘（反过拟合 3 段净化切分）</h2><p>仅用训练段初筛 + 同障碍随机基准超额 + 多重检验门槛 √(2·ln N)，Top 200 去重后在验证/留出测试段复核</p></div>
               <select id="mcDirSelect" class="top-select hidden" title="切换 reports/monte_carlo_* 结果"></select>
             </div>
@@ -490,6 +517,17 @@
                     <label>随机种子 <input id="opMcSeed" type="number" min="0" max="2000000" value="42"></label>
                     <label>输出目录名 <input id="opMcOut" type="text" placeholder="留空自动按日期新建"></label>
                     <button class="btn btn-secondary" data-job="run_monte_carlo">开始 10 万组挖掘</button>
+                  </div>
+                </div>
+                <div class="ops-card">
+                  <div><h3>短中线暴涨触达概率挖掘（x&lt;30天, y&gt;10%）</h3><p>直接统计盘中最高（与收盘）曾涨过 +y% 的真实命中率、Lift、稳稳触达与回撤，完成后在 Tab 05 顶部查看矩阵</p></div>
+                  <div class="ops-form grid">
+                    <label>入场信号数 <input id="opTouchSignals" type="number" min="10" max="20000" value="5000"></label>
+                    <label>周期 x (日) <input id="opTouchHorizons" type="text" value="3,5,10,15,20,25"></label>
+                    <label>目标 y (小数) <input id="opTouchTargets" type="text" value="0.12,0.15,0.20,0.25,0.30,0.35,0.40,0.50"></label>
+                    <label>训练最少样本 <input id="opTouchMinN" type="number" min="10" max="5000" value="500"></label>
+                    <label>输出目录名 <input id="opTouchOut" type="text" placeholder="留空自动按日期新建"></label>
+                    <button class="btn btn-primary" data-job="run_touch_study">开始触达概率挖掘</button>
                   </div>
                 </div>
                 <div class="ops-card">

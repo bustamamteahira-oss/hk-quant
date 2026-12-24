@@ -1,8 +1,8 @@
 # HK Quant（港股小盘股启动研究平台）项目综合交接报告
 
-> **更新日期**：2026-12-24（基线：`main` @ `6476546`，PR #1–#16 已全部合并）  
+> **更新日期**：2026-12-24（基线：`main`，PR #1–#17 已全部合并，含平行对照规则、一键载入参数与 `touch-study` 仪表盘）  
 > **仓库**：`bustamamteahira-oss/hk-quant`  
-> **定位**：面向港股普通股的离线数据工程、复权研究、爆发规则挖掘、样本外验证、每日候选扫描与自动纸面跟踪台账系统。**不连接券商、不自动下单、不承诺收益。**  
+> **定位**：面向港股普通股的离线数据工程、复权研究、爆发规则与触达概率挖掘、样本外验证、每日候选扫描与自动纸面跟踪台账系统。**不连接券商、不自动下单、不承诺收益。**  
 > **配套阅读**：看板缩写与指标逐项解释见 [DASHBOARD_METRICS_GUIDE.md](DASHBOARD_METRICS_GUIDE.md)。
 
 ---
@@ -11,11 +11,11 @@
 
 | 维度 | 当前状态 |
 | --- | --- |
-| **核心能力** | 多源日 K 采集 → 跨源对账主线（`policy_v2`）→ 纯乘法 `tr_verified` 复权 → 独立只读 Parquet 数据包（`v1.0.0`）→ Phase 2A-5 研究套件（`A–J` + 真嵌套 WF + 市场开关 + 自适应障碍）→ 蒙特卡洛 10 万~70 万组挖掘 → 秒级 `daily-scan` 与自动纸面台账 → 零依赖本地网页工作台（`hkrocket serve`） |
-| **代码规模** | Python 3.10+（推荐 3.11），`src/hkrocket/` 单包架构，前端为纯原生 HTML/CSS/JS（无 Node 构建链、无外部 CDN） |
-| **测试 & CI** | `pytest` 178 条测试 + `ruff check src tests scripts` + `bash -n`（Ubuntu CI 全绿；`shell-macos` 仅手动 `workflow_dispatch` 触发） |
-| **已交付数据范围** | 本地实跑约 `2,727–2,748` 只在市普通股、`2020–2026` 约 `399 万` 行日线（注：本地 `data/`、`dist/`、`reports/` 均被 `.gitignore` 忽略，不在 Git 仓库中） |
-| **关键研究结论** | `G_HYBRID_FRESH_IGNITION`（配合 `dual_b45_ma60` 与 `rv20 < 6%`）是目前最稳健的固定锚点；大规模蒙特卡洛进一步证实 **持续放量（`p5 ≥ 3..4`）**、**市场状态开关** 与 **更宽退出窗口（`h30_pt50_sl20` / `h40_pt60_sl25`）** 是真实结构性杠杆 |
+| **核心能力** | 多源日 K 采集 → 跨源对账主线（`policy_v2`）→ 纯乘法 `tr_verified` 复权 → 独立只读 Parquet 数据包（`v1.0.0`）→ Phase 2A-5 研究套件（`A–J` + 真嵌套 WF + 市场开关 + 自适应障碍）→ Triple-Barrier 蒙特卡洛（50万~70万组）→ **`x<30天内曾涨+y%` 触达概率矩阵（48万组，6分钟）** → 秒级 `daily-scan`（含 `G宽30` / `MC200万` 平行对照）与自动纸面台账 → 零依赖本地网页工作台（`hkrocket serve`） |
+| **代码规模** | Python 3.10+（推荐 3.11），`src/hkrocket/` 单包架构，**24 个 CLI 子命令**、**24 个 pytest 测试文件**，前端为纯原生 HTML/CSS/JS（无 Node 构建链、无外部 CDN） |
+| **测试 & CI** | `pytest` + `ruff check src tests scripts` + `bash -n`（Ubuntu CI 全绿；`shell-macos` 仅手动 `workflow_dispatch` 触发） |
+| **已交付数据范围** | 本地实跑约 `2,727–2,748` 只在市普通股、`2020–2026` 约 `399.8 万` 行日线（注：本地 `data/`、`dist/`、`reports/` 均被 `.gitignore` 忽略，不在 Git 仓库中） |
+| **关键研究结论** | ① `G_HYBRID_FRESH_IGNITION` + `rv20 < 6%` + `dual_b45_ma60` 是最稳健低回撤锚点（`h20 +30/-15` 测毛均 `+1.75%`，`MAE中位 -4.9% ~ -8.4%`）；② Triple-Barrier 蒙特卡洛证实 **宽退出（`h30_pt50_sl20`/`h40_pt60_sl25`）+ `p5≥3..4` + 市场开关** 是结构杠杆；③ `touch_study` 进一步揭示 **`VR≥4..5` + `p5≥3..4` + `brk_40`** 能把 `10d_+15%` / `15d_+15%` / `15d_+30%` 命中率推高至随机基准 **2.2x–3.6x** 且到期毛均 **`+4.1% ~ +5.6%`**（`7/7` 年跑赢），但需警惕放宽波动带来的更大 MAE 回撤 |
 | **最核心已知边界** | ① **纯毛收益**（无佣金/印花税/滑点）；② **幸存者偏差**（仅含当前在市普通股，缺退市历史）；③ 公开免费源无交易所级 SLA；④ 腾讯快照 `PE/PB/股息率/市值` 仅作实时人工参考，**严禁**作为历史回测特征 |
 
 ---
@@ -65,9 +65,9 @@
 
 ---
 
-## 3. 版本演进与 PR 里程碑（PR #1–#16）
+## 3. 版本演进与 PR 里程碑（PR #1–#17 + main 集成）
 
-| PR | 合并提交 | 阶段 / 核心交付 |
+| PR / 提交 | 合并提交 | 阶段 / 核心交付 |
 | --- | --- | --- |
 | **#1–#2** | 早期基线 | 多源采集路由、DuckDB 连接修复、OHLC 质量诊断、44/50 只分层验证批与 `08218` 疑点发现 |
 | **#3–#6** | Phase 0 / 1 | `XHKG` 官方日历、append-only 版本账本、HKEX 报价单字节级 SHA-256 归档、Sina 因子、`cross_source_audit`、`canonical_daily_bars`、`policy_v2`（普通股口径） |
@@ -81,7 +81,12 @@
 | **#14** | 盯盘增强 | 候选与台账接入中文名、雪球跳转链接（`https://xueqiu.com/S/{code}`）、腾讯 HK 实时快照（6h TTL 缓存）、`股息率`/`PE(TTM)`/`PB`/`市值(亿)`/`最高RV20` 排序筛选 |
 | **#15** | Phase 2A-7 | 2 阶段向量化蒙特卡洛参数挖掘（`hkrocket monte-carlo`，Purged 3 段切分 + `√(2·ln N)` 多重检验门槛），Tab 08 启动卡片与 Tab 05 展示面板，新增 `ML_MODEL_ROADMAP.md` |
 | **#16** | `6476546` | 修复 `sync-hkex-quotations` 漏传 `--end` 崩溃（脚本/CLI/Web 任务三端齐修）、脚本支持 `SKIP_BARS=1` 续跑与非覆盖日期版本、修复硬编码时间戳导致 TTL 单测过期、Tab 05 蒙特卡洛新增通俗说明/悬停提示/`成交额≥`列并修复参数边际贡献表截断问题 |
+| **#17** | `1c2953c` | 刷新 `PROJECT_HANDOFF.md`、新增 `DASHBOARD_METRICS_GUIDE.md` 并在 `README.md` 挂接文档索引 |
+| **main** | `419094a` | `daily-scan` / `paper-track` 新增平行 30 日对照规则 `G_DUAL_RV6_H30_P50_S20`（`G宽30`）与 `MC_2M_BRK10_P4_H30_P50_S20`（`MC200万`），台账按障碍档位独立建账并补 `ret_30d_fwd`；Tab 05 支持一键 `载入看板` 联动 Tab 07 |
+| **main** | `d4111bd` | 新增极速向量化 `x<30天内曾涨+y%` 触达概率引擎 `touch_study.py`、CLI `hkrocket touch-study` 与 `scripts/run_touch_study_local.sh` |
+| **main** | 本次提交 | 将 `touch-study` 接入 Tab 05 交互式热力图/最优榜单/特征贡献表/一键 `载入看板` 与 Tab 08 启动卡片；补齐 `/api/workspace` `touch_dirs` 与 `run_touch_study` 任务；统一刷新可克隆文档 |
 
+> **分支状态说明**：截至 2026-12-24，GitHub 上 **PR #1–#17 已全部 `MERGED`，开放 PR 为 0**。全部本地分支及 `origin/feature/validation-batch-50` 均已完全包含在 `main` 中（`ahead=0`）；仅 `origin/feature/rocket-hunter-v0.1` 因 PR #1 采用 squash merge 显示 `ahead=107`，**切勿反向合并回 `main`**。  
 > 历史 PR #1–#2 阶段的详细验证批与 `08218` 问题原始记录见 [CASE_STUDY_08218_RECONCILIATION.md](CASE_STUDY_08218_RECONCILIATION.md) 和 [VALIDATION_BATCH.md](VALIDATION_BATCH.md)。
 
 ---
@@ -98,9 +103,10 @@ hk-quant/
 │   ├── run_daily_monitor_local.sh    # 每日扫描/续跑脚本（支持 UPDATE_DATA=1 / SKIP_BARS=1 / OVERWRITE=1）
 │   ├── run_full_local.sh / .command  # 全量历史回补与初始化脚本（含 Bash 3.2 静态守卫）
 │   ├── run_phase2a{3,4,5}_local.sh   # 各阶段研究复跑脚本
+│   ├── run_touch_study_local.sh      # x<30天内曾涨+y% 触达概率矩阵脚本（兼容 Bash 3.2）
 │   └── deep_audit_offline.py         # 离线深度数据审计脚本
 ├── src/hkrocket/
-│   ├── cli.py                        # 23 个 CLI 子命令统一入口
+│   ├── cli.py                        # 24 个 CLI 子命令统一入口
 │   ├── config.py                     # YAML/环境变量加载、hong_kong_today()、completed_hk_date()
 │   ├── calendar.py                   # XHKG 官方交易日历封装（session_index 稳定全局索引）
 │   ├── normalization.py              # 5 位证券代码补零、币种/字段标准化
@@ -136,13 +142,14 @@ hk-quant/
 │   │   ├── event_study.py            # 描述性放量事件研究
 │   │   ├── validation.py             # Purged Walk-Forward 切分与统一分母评估
 │   │   ├── surge_study.py            # Phase 2A-5 全量研究引擎（A–J、状态开关、自适应障碍、真嵌套 WF）
-│   │   ├── daily_monitor.py          # 秒级 daily-scan 与独立冷却 paper-track 自动台账
-│   │   └── monte_carlo.py            # 2 阶段向量化蒙特卡洛（信号 × 退出）3 段净化挖掘
+│   │   ├── daily_monitor.py          # 秒级 daily-scan（含 G宽30/MC200万）与按障碍档位独立建账的 paper-track
+│   │   ├── monte_carlo.py            # 2 阶段向量化蒙特卡洛（信号 × 退出）3 段净化挖掘
+│   │   └── touch_study.py            # 向量化 MFE_x >= y 触达概率矩阵挖掘引擎（48万组/6分钟）
 │   └── web/
 │       ├── server.py                 # 零依赖 HTTP 服务（127.0.0.1、严格 Host/Origin、静态资源、API）
 │       ├── jobs.py                   # 白名单子进程编排器、参数正则校验、fcntl.flock 锁
 │       └── static/{index.html,app.js,app.css}  # 8-Tab 纯原生前端（Schema 2.1.0）
-└── tests/                            # 23 个 pytest 测试文件（mock 无外网依赖）
+└── tests/                            # 24 个 pytest 测试文件（mock 无外网依赖）
 ```
 
 ---
@@ -167,16 +174,16 @@ hk-quant/
 
 ## 6. CLI 命令与 Web API 速查
 
-### 6.1 CLI 子命令（`hkrocket <cmd>` 或 `python -m hkrocket.cli <cmd>`）
+### 6.1 CLI 子命令（`hkrocket <cmd>` 或 `python -m hkrocket.cli <cmd>`，共 24 个）
 - **采集与维护**：`sync-universe`、`sync-hkex-quotations`（线上传 `--start` 未传 `--end` 时默认 `hong_kong_today()`）、`sync-factors`、`prepare-validation-batch`、`backfill-bars`、`update-daily`、`import-webbsite-registry`、`import-webbsite-quotes`、`status`
 - **对账与导出**：`reconcile-bars`、`audit-bars`、`build-adjusted-bars`、`export-data-product`
 - **基础特征与标签**：`build-features`、`build-labels`、`build-triple-barrier`、`event-study`、`scan`
-- **研究、挖掘与工作台**：`surge-study`、`monte-carlo`、`daily-scan`、`paper-track`、`serve`
+- **研究、挖掘与工作台**：`surge-study`、`monte-carlo`、`touch-study`、`daily-scan`、`paper-track`、`serve`
 
 ### 6.2 Web 工作台接口（`src/hkrocket/web/server.py`）
-- **GET**：`/api/health`、`/api/workspace`、`/api/jobs`（及 `/api/jobs/<id>`）、`/api/files`、`/api/study-bundle`、`/api/fundamentals`（腾讯快照 6h TTL 缓存）、`/api/paper-ledger`
+- **GET**：`/api/health`、`/api/workspace`（返回 `bundles` / `study_dirs` / `mc_dirs` / `touch_dirs` / `paper_ledger`）、`/api/jobs`（及 `/api/jobs/<id>`）、`/api/files`、`/api/study-bundle`、`/api/fundamentals`（腾讯快照 6h TTL 缓存）、`/api/paper-ledger`
 - **POST**（均受严格同源 `Host`/`Origin` 端口级校验保护）：`/api/jobs/run`、`/api/jobs/<id>/cancel`、`/api/notes`、`/api/manual-paper`
-- **任务白名单（`ACTION_LABELS`）**：`daily_sync_and_scan`、`daily_scan_only`、`paper_track_backfill`、`run_surge_study`、`run_monte_carlo`、`export_bundle`、`backfill_bars`、`sync_universe`、`sync_factors`、`sync_hkex_quotations`（全参数正则/边界校验，`subprocess` 参数列表执行，禁用 `shell=True`）。
+- **任务白名单（`ACTION_LABELS`）**：`daily_sync_and_scan`、`daily_scan_only`、`paper_track_backfill`、`run_surge_study`、`run_monte_carlo`、`run_touch_study`、`export_bundle`、`backfill_bars`、`sync_universe`、`sync_factors`、`sync_hkex_quotations`（全参数正则/边界校验，`subprocess` 参数列表执行，禁用 `shell=True`）。
 
 ### 6.3 环境变量
 `HKROCKET_DATA_DIR`、`HKROCKET_DB_PATH`、`HKROCKET_RAW_DIR`、`HKROCKET_REPORTS_DIR`、`HKROCKET_REQUEST_INTERVAL`（覆盖 `settings.yaml` 中的默认 `2.0s`）。
@@ -233,6 +240,26 @@ UPDATE_DATA=1 SKIP_BARS=1 ./scripts/run_daily_monitor_local.sh  # 跳过 Tencent
 - `ANCHOR_G_HYBRID`：测试 `n=1,159` / 毛均 `+0.91%`（超额 `+2.36%`，`u/(u+l)=35.76%`）
 - **`ANCHOR_G_DUAL_REGIME_RV6`**：测试 `n=556` / 毛均 **`+1.75%`**（超额 `+3.20%`，`u/(u+l)=38.61%`，`6/7` 年正收益）
 
+### 8.2 短中线触达概率矩阵（`touch_study_20261224`，480k 组 / 358.51s）
+
+基于本地数据包 `v20261224_p2`（`policy_v2`，`code_commit: d4111bd`，`3,997,613` 行日线、`1,708,017` 行合格样本），评估 **`10,000` 信号 × `6` 周期 (`3..25日`) × `8` 目标 (`+12%..+50%`) = `480,000` 组**（`min_train_signals = 500`，`466,856` 有效评估，`z_bar = 5.1096`，共 **`349` 组** `z≥100万` 规则通过全时段正超额 + 多重检验门槛）。时间切分：训练 `≤ 2024-03-07`、验证 `2024-03-08 ~ 2025-08-04`、**留出测试 `≥ 2025-08-05`**。
+
+**三组最扎实的高流动性（`≥100万–300万`）、`7/7` 年跑赢基准且到期毛均显著为正的代表组合（纯毛收益）：**
+
+| 格子 | 样本 `n`（测） | 测试命中率（基准 / Lift） | 收盘 / clean 命中 | 中位达标 | MAE 中位 / P10 | 到期毛均 | 规则摘要 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| **`10d_+15%`**（短线代表） | `355` | **`43.4%`**（`16.0%` / **`2.71x`**） | `29.6%` / `34.6%` | `3.0d` | `-11.6%` / `-31.6%` | **`+5.6%`** | `lb=5/mean vr≥5.0 ar≥3.0 z≥200w act≥15 brk_40 cp≥0.8 p5≥3 reg=breadth_40 clean` |
+| **`15d_+15%`**（大样本甜点） | `1,010` | **`46.9%`**（`20.9%` / **`2.25x`**） | `35.6%` / `40.2%` | `3.0d` | `-12.7%` / `-33.7%` | **`+4.9%`** | `lb=5/mean vr≥4.0 z≥100w act≥12 cp≥0.7 p5≥4 r20≥5%` |
+| **`15d_+30%`**（大波段主力） | `1,153` | **`28.1%`**（`7.7%` / **`3.64x`**） | `21.0%` / `22.3%` | `4.0d` | `-15.4%` / `-36.7%` | **`+4.1%`** | `lb=20/mean vr≥5.0 z≥300w act≥15 brk_40 p5≥4 clean`（同规则 `20d_+30%`: `30.6%` / `3.14x` / 到期 `+2.7%`；`5d_+12%`: `38.8%` / `2.94x` / 到期 `+1.0%`） |
+
+**核心警示与锚点对照（避免“只看摸高、忽略回撤”）：**
+1. **放宽波动率会同时放大插针与回撤**：参数边际贡献前三为 `range_20_max=None (+6.4pp)`、`ret_5d_max=None (+5.4pp)`、`rv20_max=None (+5.2pp)`，紧随其后才是真正有方向价值的 `vr_min≥5.0 (+4.3pp)` 与 `persist_5d_min≥4 (+2.8pp)`。
+2. **反例（典型冲高回落）**：`10d_+20%`（`z≥1000万`）虽摸到 `36.2%`（`3.42x`），但**到期毛均 `-2.7%`、`MAE P10 -38.7%`**——只看 `touch_hit` 会严重误判。
+3. **对比低回撤锚点（同测试段）**：
+   - `ANCHOR_G_DUAL_REGIME_RV6`：`10d_+15%` 命中 `23.8%` (`1.49x`) / `MAE -6.3%` / 到期 `+1.8%`；`15d_+15%` 命中 `30.6%` (`1.46x`) / `MAE -7.5%` / 到期 `+2.7%`；`20d_+30%` 命中 `14.3%` (`1.47x`) / `MAE -8.4%` / 到期 `+2.8%`。
+   - `ANCHOR_MC_2M_BRK10_P4`：`10d_+15%` 命中 `24.4%` (`1.52x`) / `MAE -7.1%` / 到期 `+2.3%`；`15d_+15%` 命中 `31.6%` (`1.51x`) / `MAE -8.7%` / 到期 `+2.6%`；`20d_+30%` 命中 `16.1%` (`1.65x`) / `MAE -9.8%` / 到期 `+3.4%`。
+   - 结论：**`G_DUAL_RV6` 胜在低回撤、`MAE` 减半；`VR≥4..5 + p5≥3..4 + brk_40` 新规则胜在命中率、`Lift` 与到期毛均，但必须承受约 `2x` 的盘中回撤。**
+
 ---
 
 ## 9. 已知缺陷、技术债与风险红线
@@ -242,7 +269,8 @@ UPDATE_DATA=1 SKIP_BARS=1 ./scripts/run_daily_monitor_local.sh  # 跳过 Tencent
 | **高** | `update-daily` 耗时过长（双源约 6.6 小时） | `config/settings.yaml` 默认 `request_interval_seconds=2.0`，且 `AkShareSinaProvider` 无服务端日期过滤、每只股都拉全量历史。建议：① 针对腾讯接口增加增量日线并发或安全降间隔开关；② 评估用 HKEX 官方每日报价单替代 Sina 做日常增量主源 |
 | **高** | 幸存者偏差 | 默认股票池来自当期 HKEX 在市清单，未拼接退市历史与 `issueID` 级点时面板（`historical_security_*` 表结构已备，需外部完整退市数据源） |
 | **高** | 未建模交易成本与盘口滑点 | 港股印花税、佣金、买卖价差与跳空冲击成本均未扣除；低流动性（`30万–50万` HKD）回测毛均极易失真 |
-| **中** | `daily-scan` / `paper-track` 尚未内置新退出对照组 | 建议并行追踪 `h30_pt50_sl20` / `h40_pt60_sl25`（搭配 `p5≥3..4` + `dual_b45_ma60`）与原 `G_DUAL_RV6`（`h20_pt30_sl15`） |
+| **中** | `touch_study` 高波动与 `MAE` 尾部风险 | 触达概率矩阵默认放宽波动过滤，虽有正到期毛均代表，但 `MAE P10` 可达 `-31% ~ -46%`；不能仅凭 `曾摸到 +y%` 判断可实盘盈利 |
+| **中** | `touch_study` 新规则尚未固化为日常独立台账规则 | `daily-scan`/`paper-track` 已内置 `G宽30`（`G_DUAL_RV6_H30_P50_S20`）与 `MC200万`（`MC_2M_BRK10_P4_H30_P50_S20`）；若验证 `VR≥5 + p5≥4 + brk_40` 长期稳定，可再独立接入平行对照 |
 | **中** | CI 缺 macOS 自动实跑与浏览器 E2E | `shell-macos` 为手动触发；前端改动目前依赖 `node --check` 与手工/浏览器代理验证 |
 | **中** | 腾讯/Sina 快照接口无 SLA | `tencent_fundamentals.py` 依赖公开行情接口字段下标，未来需留意字段漂移风险 |
 | **低** | 跨源差异历史遗留 | `08218` 曾报告腾讯零成交与雪球有成交的冲突，尚未导入雪球机读文件完成最终对齐 |
@@ -251,10 +279,10 @@ UPDATE_DATA=1 SKIP_BARS=1 ./scripts/run_daily_monitor_local.sh  # 跳过 Tencent
 
 ## 10. 接手研发的建议下一步（按 ROI 排序）
 
-1. **P0 — 前向验证对照升级**：在 `daily_monitor.py` 里锁定新增 1–2 个结构性对照组（如 `G_DUAL_RV6 @ h30_pt50_sl20` 与 `z≥100万, p5≥4, dual_b45_ma60 @ h30_pt50_sl20`），连续积累 `live_recorded` 样本（与历史 `seeded_replay` 严格分开）。
+1. **P0 — 积累真实前向样本（`live_recorded`）**：持续运行 `G_DUAL_RV6`、`G宽30` 与 `MC200万` 平行对照台账，严格区分 `live_recorded` 与历史 `seeded_replay`；按需把 `touch_study` 中的 `VR≥5 + p5≥4 + brk_40` 强放量规则加入额外对照并严控仓位与回撤。
 2. **P0 — 加速日常增量更新**：日常已归档 HKEX 每日报价单，评估 `UPDATE_DATA=1` 时跳过 Sina 全历史拉取或引入按日期增量方案，将 6.6 小时压到数分钟级别。
-3. **P1 — 引入交易成本敏感性模块**：在 `surge_study` 和 `paper-track` 增加可选净收益视图（如单边 `0.15%` 税费 + 按成交额分档滑点假设），避免研发误判 `30万` 小盘股收益。
-4. **P1 — 进入轻量 ML 实验（按 [ML_MODEL_ROADMAP.md](ML_MODEL_ROADMAP.md)）**：在可选 `[ml]` 依赖下用 **LightGBM 二分类（带样本唯一性权重 + Purged WF）** 与 **LambdaRank 横截面排序** 对比现有固定规则 `I5/G`。
+3. **P1 — 引入交易成本敏感性模块**：在 `surge_study`、`touch_study` 和 `paper-track` 增加可选净收益视图（如单边 `0.15%` 税费 + 按成交额分档滑点假设），避免研发误判 `30万` 小盘股收益。
+4. **P1 — 进入轻量 ML 实验（按 [ML_MODEL_ROADMAP.md](ML_MODEL_ROADMAP.md)）**：在可选 `[ml]` 依赖下用 **LightGBM 二分类（带样本唯一性权重 + Purged WF）** 与 **LambdaRank 横截面排序** 对比现有固定规则 `I5/G` 与高放量 `VR≥4..5` 规则。
 5. **P2 — 自动化质量与历史池**：补充 Playwright 烟雾测试、自动化的 macOS 壳脚本 CI 检查，并在获取退市数据源后推进 PIT 股票池拼接。
 
 ---

@@ -124,6 +124,20 @@ def test_build_action_steps_allowlist_and_guards(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="must be in"):
         build_action_steps("run_monte_carlo", {"dataset_version": "v20261223_p2", "n_exits": 999}, repo_root=repo)
 
+    touch_steps = build_action_steps(
+        "run_touch_study",
+        {"dataset_version": "v20261223_p2", "n_signals": 5000, "horizons": "3,5,10", "targets": "0.12,0.15"},
+        repo_root=repo,
+    )
+    assert len(touch_steps) == 1
+    assert "touch-study" in touch_steps[0][1]
+    assert "30,000" in touch_steps[0][0]
+    assert "touch_study_" in touch_steps[0][0]
+    with pytest.raises(ValueError, match="Invalid targets"):
+        build_action_steps("run_touch_study", {"dataset_version": "v20261223_p2", "targets": "bad"}, repo_root=repo)
+    with pytest.raises(ValueError, match="Invalid horizons"):
+        build_action_steps("run_touch_study", {"dataset_version": "v20261223_p2", "horizons": "3;rm -rf /"}, repo_root=repo)
+
 
 def test_job_manager_single_active_lock_and_logs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     jm = JobManager(tmp_path)

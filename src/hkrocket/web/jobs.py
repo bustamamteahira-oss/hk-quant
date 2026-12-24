@@ -26,6 +26,7 @@ LOG = logging.getLogger(__name__)
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _HORIZONS_RE = re.compile(r"^\d{1,3}(,\d{1,3}){0,5}$")
+_TARGETS_RE = re.compile(r"^\d+(\.\d+)?(,\d+(\.\d+)?){0,11}$")
 
 ALLOWED_POLICIES = frozenset({"policy_v2", "policy_v1"})
 ALLOWED_SOURCES = frozenset({"tencent", "sina", "auto", "yahoo", "eastmoney", "tickflow"})
@@ -51,6 +52,7 @@ ACTION_LABELS = {
     "paper_track_backfill": "回放预热纸面跟踪台账",
     "run_surge_study": "运行 Phase 2A-5 全量研究 / 训练评估",
     "run_monte_carlo": "蒙特卡洛 10 万组参数挖掘（反过拟合 3 段净化）",
+    "run_touch_study": "短中线暴涨触达概率挖掘（x天内曾涨+y%）",
     "export_bundle": "重建 tr_verified 并导出 Parquet 数据包",
     "backfill_bars": "历史日 K 回补",
     "sync_universe": "刷新 HKEX 当前证券清单",
@@ -132,6 +134,17 @@ def _new_dated_study_dir(repo_root: Path) -> str:
 def _new_dated_mc_dir(repo_root: Path) -> str:
     reports_root = repo_root / "reports"
     base = f"monte_carlo_{datetime.now(timezone.utc).strftime('%Y%m%d')}"
+    if not (reports_root / base).exists():
+        return base
+    idx = 2
+    while (reports_root / f"{base}_{idx}").exists():
+        idx += 1
+    return f"{base}_{idx}"
+
+
+def _new_dated_touch_dir(repo_root: Path) -> str:
+    reports_root = repo_root / "reports"
+    base = f"touch_study_{datetime.now(timezone.utc).strftime('%Y%m%d')}"
     if not (reports_root / base).exists():
         return base
     idx = 2
@@ -342,6 +355,41 @@ def build_action_steps(
             "--cooldown", str(cd),
         ]
         return [(f"运行蒙特卡洛 {n_sig * n_ex:,} 组参数挖掘 → reports/{out_name}", _cmd(*args))]
+
+    if action == "run_touch_study":
+        if not (bundle_dir / "manifest.json").exists():
+            raise ValueError(f"Bundle not found: {ds_ver} (missing manifest.json)")
+        raw_out = str(p.get("output_dir") or "").strip()
+        out_name = validate_safe_name(raw_out, label="output_dir") if raw_out else _new_dated_touch_dir(repo_root)
+        out_dir = _resolve_child_dir(reports_root, out_name, label="output_dir")
+        n_sig = _validate_int(p.get("n_signals"), label="n_signals", lo=10, hi=20000, default=5000)
+        horizons = str(p.get("horizons") or "3,5,10,15,20,25").strip()
+        if not _HORIZONS_RE.match(horizons):
+            raise ValueError(f"Invalid horizons: {horizons!r}")
+        targets = str(p.get("targets") or "0.12,0.15,0.20,0.25,0.30,0.35,0.40,0.50").strip()
+        if not _TARGETS_RE.match(targets):
+            raise ValueError(f"Invalid targets: {targets!r}")
+        min_n = _validate_int(p.get("min_train_signals"), label="min_train_signals", lo=10, hi=5000, default=500)
+        per_xy = _validate_int(p.get("per_xy_top"), label="per_xy_top", lo=1, hi=20, default=5)
+        seed = _validate_int(p.get("seed"), label="seed", lo=0, hi=2_000_000, default=42)
+        cd = _validate_int(p.get("cooldown"), label="cooldown", lo=1, hi=60, default=10)
+        cstop = _validate_float(p.get("clean_stop"), label="clean_stop", lo=-0.90, hi=-0.01, default=-0.15)
+        args = [
+            "touch-study",
+            "--bundle", str(bundle_dir),
+            "--output-dir", str(out_dir),
+            "--n-signals", str(n_sig),
+            "--horizons", horizons,
+            "--targets", targets,
+            "--min-train-signals", str(min_n),
+            "--per-xy-top", str(per_xy),
+            "--seed", str(seed),
+            "--cooldown", str(cd),
+            "--clean-stop", str(cstop),
+        ]
+        n_h = len(horizons.split(","))
+        n_y = len(targets.split(","))
+        return [(f"运行触达概率挖掘 {n_sig * n_h * n_y:,} 组 → reports/{out_name}", _cmd(*args))]
 
     if action == "daily_sync_and_scan":
         lookback = _validate_int(p.get("lookback_days"), label="lookback_days", lo=1, hi=60, default=10)

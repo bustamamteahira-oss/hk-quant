@@ -63,6 +63,10 @@
     "mc_top_strategies.csv",
     "mc_exit_frontier.csv",
     "mc_feature_importance.csv",
+    "touch_xy_frontier.csv",
+    "touch_best_by_xy.csv",
+    "touch_top_strategies.csv",
+    "touch_feature_importance.csv",
   ];
 
   const OOS_RULES = [
@@ -91,7 +95,7 @@
     "ca_prev_5s", "near_ca_5s_posthoc", "is_post_resume",
     "score_is_complete", "score_v2_is_complete", "ignition_score_is_complete",
     "regime_breadth_40", "regime_breadth_50", "regime_ew_ma60", "regime_on_dual",
-    "clean_only", "passes_mt_bar", "all_pos_splits",
+    "clean_only", "passes_mt_bar", "all_pos_splits", "all_pos_excess_splits",
     "embargo_applied", "is_adaptive", "in_cooldown_10s", "upper_hit_any_so_far",
     ...RULE_ORDER,
   ]);
@@ -104,6 +108,7 @@
     "config", "selector", "regime_filter", "regime_state", "pool_scope", "record_mode",
     "rules_triggered", "entry_status", "tb_status",
     "source_tag", "exit_label", "breakout_mode", "regime_filter", "param", "value", "params_json",
+    "xy_label", "liquidity_tier", "rule_desc", "best_liq1m_rule_desc",
   ]);
 
   const state = {
@@ -113,6 +118,9 @@
     activeMcDir: "",
     mcData: {},
     mcSummary: null,
+    activeTouchDir: "",
+    touchData: {},
+    touchSummary: null,
     activeMcPreset: loadJsonStorage(STORAGE_MC_PRESET_KEY, null),
     ignoreMcRegime: false,
     activeTab: "overview",
@@ -838,10 +846,15 @@
       updateBackendUi();
       populateStudyDirSelect(ws.study_dirs || []);
       populateMcDirSelect(ws.mc_dirs || []);
+      populateTouchDirSelect(ws.touch_dirs || []);
       renderOps();
       const mcDirs = ws.mc_dirs || [];
       if (mcDirs.length) {
         await loadMcDirFromBackend(state.activeMcDir || mcDirs[0].name);
+      }
+      const touchDirs = ws.touch_dirs || [];
+      if (touchDirs.length) {
+        await loadTouchDirFromBackend(state.activeTouchDir || touchDirs[0].name);
       }
 
       // Resume polling if a job is currently running.
@@ -947,6 +960,43 @@
       if (state.activeTab === "grids") renderMonteCarlo();
     } catch (err) {
       toast(`加载蒙特卡洛目录失败: ${err.message}`);
+    }
+  }
+
+  function populateTouchDirSelect(dirs) {
+    const sel = $("touchDirSelect");
+    if (!sel) return;
+    if (!dirs.length) {
+      sel.classList.add("hidden");
+      return;
+    }
+    sel.classList.remove("hidden");
+    sel.innerHTML = dirs.map((d) =>
+      `<option value="${esc(d.name)}">${esc(d.name)} (${fmtInt(d.n_trials_evaluated || d.n_trials_total)} 组)</option>`
+    ).join("");
+    if (state.activeTouchDir && dirs.some((d) => d.name === state.activeTouchDir)) {
+      sel.value = state.activeTouchDir;
+    }
+  }
+
+  async function loadTouchDirFromBackend(dirName) {
+    try {
+      const bundle = await apiGet(`/api/study-bundle?dir=${encodeURIComponent(dirName)}`);
+      state.activeTouchDir = bundle.dir;
+      if ($("touchDirSelect")) $("touchDirSelect").value = bundle.dir;
+      const files = bundle.files || {};
+      state.touchData = {};
+      ["touch_xy_frontier.csv", "touch_best_by_xy.csv", "touch_top_strategies.csv", "touch_feature_importance.csv"].forEach((k) => {
+        if (files[k]) state.touchData[k] = parseCsv(files[k]);
+      });
+      try {
+        state.touchSummary = files["touch_summary.json"] ? JSON.parse(files["touch_summary.json"]) : null;
+      } catch {
+        state.touchSummary = null;
+      }
+      if (state.activeTab === "grids") renderTouchStudy();
+    } catch (err) {
+      toast(`加载触达概率目录失败: ${err.message}`);
     }
   }
 
@@ -1622,7 +1672,138 @@
       { key: "gross_return_mean", label: "毛均收益", type: "spct", cls: (v) => isFiniteNum(v) ? (v >= 0 ? "pos" : "neg") : "neutral" },
       { key: "lift_vs_baseline", label: "Lift", type: "num2" },
     ]);
+    renderTouchStudy();
     renderMonteCarlo();
+  }
+
+  function renderTouchStudy() {
+    const s = state.touchSummary;
+    const frontier = state.touchData["touch_xy_frontier.csv"] || state.data["touch_xy_frontier.csv"] || [];
+    const bestRows = state.touchData["touch_best_by_xy.csv"] || state.data["touch_best_by_xy.csv"] || [];
+    const imp = state.touchData["touch_feature_importance.csv"] || state.data["touch_feature_importance.csv"] || [];
+
+    const bestPos = bestRows.filter((r) => isFiniteNum(r.test_end_ret_mean) && r.test_end_ret_mean > 0 && isFiniteNum(r.test_excess_pp));
+    const starRow = [...bestPos].sort((a, b) => (b.test_excess_pp || -9) - (a.test_excess_pp || -9))[0];
+    renderKpis("touchSummaryKpis", [
+      { label: "理论 / 实际评估组合", val: s ? `${fmtInt(s.n_trials_total)} / ${fmtInt(s.n_trials_evaluated)}` : "—", sub: s ? `${fmtInt(s.n_signals)} 信号 × ${s.horizons?.length || 0}x × ${s.targets?.length || 0}y` : "在 Tab 08 或脚本运行 touch-study" },
+      { label: "稳健可交易 (≥100万)", val: s ? String(s.robust_liquid_discovered_count ?? 0) : "—", sub: s ? `z_bar=${Number(s.bonferroni_z_bar || 0).toFixed(2)} · 耗时 ${s.elapsed_seconds}s` : "三段超额同正且过门槛" },
+      { label: "明星甜点 (到期毛均>0)", val: starRow ? `${starRow.xy_label} · ${fmtPct(starRow.test_hit_rate, 1)}` : "—", sub: starRow ? `Lift ${Number(starRow.test_lift || 0).toFixed(2)}x · 到期毛均 ${fmtPct(starRow.test_end_ret_mean, 1, true)}` : "同时看命中与到期收益" },
+      { label: "留出测试段起点", val: s?.test_start_date || "—", sub: s ? `clean 阈值 ${Math.round((s.clean_stop ?? -0.15) * 100)}%` : "严格净化 Purge" },
+    ]);
+
+    const heat = $("touchHeatmap");
+    if (heat) {
+      if (!frontier.length) {
+        heat.innerHTML = `<div class="empty-note">尚未加载 touch_study 结果：请在 Tab 08 点击「开始触达概率挖掘」或命令行运行 ./scripts/run_touch_study_local.sh</div>`;
+      } else {
+        const mode = $("touchMatrixMode")?.value || "best_liq1m";
+        const metric = $("touchMatrixMetric")?.value || "test_hit";
+        const hs = [...new Set(frontier.map((r) => Number(r.horizon)).filter(isFiniteNum))].sort((a, b) => a - b);
+        const ys = [...new Set(frontier.map((r) => Number(r.target_y)).filter(isFiniteNum))].sort((a, b) => a - b);
+        const lookup = new Map();
+        frontier.forEach((r) => lookup.set(`${Number(r.horizon)}|${Number(r.target_y)}`, r));
+
+        const getVal = (r) => {
+          if (!r) return null;
+          if (mode === "base") return metric === "test_hit" ? r.base_test_hit_rate : null;
+          const prefix = mode === "g_dual_rv6" ? "g_dual_rv6_" : "best_liq1m_";
+          if (metric === "test_hit") return r[`${prefix}test_hit`];
+          if (metric === "test_lift") return r[`${prefix}test_lift`];
+          if (metric === "test_excess_pp") return r[`${prefix}test_excess_pp`];
+          if (metric === "test_mae_med") return r[`${prefix}test_mae_med`];
+          return null;
+        };
+        const allVals = frontier.map(getVal).filter(isFiniteNum);
+        const lo = allVals.length ? Math.min(...allVals) : 0;
+        const hi = allVals.length ? Math.max(...allVals) : 1;
+        heat.style.setProperty("--cols", String(ys.length));
+        const fmtCell = (v, r) => {
+          if (!isFiniteNum(v)) return "—";
+          if (metric === "test_lift") return `${v.toFixed(2)}x`;
+          if (metric === "test_excess_pp") return `${(v * 100 > 0 ? "+" : "")}${(v * 100).toFixed(1)}pp`;
+          if (metric === "test_mae_med") return `${(v * 100).toFixed(1)}%`;
+          if (mode !== "base") {
+            const lf = r?.[`${mode === "g_dual_rv6" ? "g_dual_rv6_" : "best_liq1m_"}test_lift`];
+            return `${(v * 100).toFixed(1)}%${isFiniteNum(lf) ? ` (${lf.toFixed(1)}x)` : ""}`;
+          }
+          return `${(v * 100).toFixed(1)}%`;
+        };
+        let html = `<div class="heat-row"><div class="heat-cell header">x天 \\ 目标y</div>${ys.map((y) => `<div class="heat-cell header">+${Math.round(y * 100)}%</div>`).join("")}</div>`;
+        hs.forEach((h) => {
+          html += `<div class="heat-row"><div class="heat-cell row-head">${h}日</div>`;
+          ys.forEach((y) => {
+            const r = lookup.get(`${h}|${y}`);
+            const v = getVal(r);
+            if (!isFiniteNum(v)) {
+              html += `<div class="heat-cell empty">—</div>`;
+            } else {
+              const t = hi === lo ? 0.5 : (v - lo) / (hi - lo);
+              const cr = Math.round(185 - 144 * t);
+              const cg = Math.round(79 + 79 * t);
+              const cb = Math.round(95 + 50 * t);
+              const tip = mode === "best_liq1m" && r?.best_liq1m_rule_desc ? `规则: ${r.best_liq1m_rule_desc}` : "";
+              html += `<div class="heat-cell" title="${esc(tip)}" style="background:rgba(${cr},${cg},${cb},0.65);color:#fff">${esc(fmtCell(v, r))}</div>`;
+            }
+          });
+          html += `</div>`;
+        });
+        heat.innerHTML = html;
+      }
+    }
+
+    $("touchBestTable").innerHTML = tableHtml(bestRows, [
+      {
+        key: "xy_label",
+        label: "操作",
+        title: "一键将该组参数带入 Tab 07 候选看板",
+        render: (_, __, idx) => `<button class="mini-btn mc-apply-btn" data-touch-apply="${idx}">载入看板</button>`,
+      },
+      { key: "xy_label", label: "组合(x,y)" },
+      { key: "z_hkd", label: "成交额≥", type: "hkd" },
+      { key: "test_n", label: "测n", type: "int" },
+      { key: "test_hit_rate", label: "命中率", type: "pct", title: "x 个交易日内盘中最高曾≥+y%" },
+      { key: "test_base_rate", label: "基准", type: "pct", title: "同期随机入场命中率" },
+      { key: "test_excess_pp", label: "超额", type: "pp", cls: (v) => isFiniteNum(v) ? (v > 0 ? "pos" : "neg") : "neutral" },
+      { key: "test_lift", label: "Lift", render: (v) => esc(isFiniteNum(v) ? `${v.toFixed(2)}x` : "—") },
+      { key: "test_close_hit_rate", label: "收盘触达", type: "pct", title: "过滤盘中瞬间插针" },
+      { key: "test_clean_hit_rate", label: "稳稳触达", type: "pct", title: "摸+y%前未跌破止损阈值" },
+      { key: "test_days_to_hit_med", label: "中位天数", render: (v) => esc(isFiniteNum(v) ? `${v.toFixed(1)}d` : "—") },
+      { key: "test_mae_med", label: "MAE中位", type: "pct" },
+      { key: "test_mae_p10", label: "MAE P10", type: "pct", title: "最差 10% 样本最大回撤" },
+      { key: "test_end_ret_mean", label: "到期毛均", type: "spct", title: "拿到第x天收盘的平均毛收益（鉴别纯高波赌博）", cls: (v) => isFiniteNum(v) ? (v > 0 ? "pos" : "neg") : "neutral" },
+      { key: "yearly_pos_count", label: "正年", render: (_, r) => esc(`${r.yearly_pos_count ?? "—"}/${r.yearly_total_count ?? "—"}`) },
+      { key: "rule_desc", label: "规则条件" },
+    ], "等待 touch_best_by_xy.csv");
+
+    $("touchBestTable").querySelectorAll("[data-touch-apply]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const row = bestRows[Number(btn.dataset.touchApply)];
+        if (row) {
+          applyMcPresetToWatchlist({
+            ...row,
+            exit_label: row.xy_label,
+            profit_take: row.target_y,
+            stop_loss: state.touchSummary?.clean_stop ?? -0.15,
+          });
+        }
+      });
+    });
+
+    const tParamLabels = {
+      range_20_max: "20日振幅上限", ret_5d_max: "近5日涨幅上限", rv20_max: "波动率上限(RV20≤)",
+      vr_min: "成交量倍数(VR≥)", persist_5d_min: "5日放量天数", breakout_mode: "价格突破模式",
+      ar_min: "成交额倍数(AR≥)", ret_20d_min: "20日涨幅下限", regime_filter: "市场状态开关",
+      z_hkd: "成交额门槛(z)", lookback: "回看窗口(x日)", close_pos_min: "收盘位置下限",
+      vr_mode: "VR基准口径", clean_only: "仅干净日线", active_days_min: "20日活跃天数",
+    };
+    $("touchImportanceTable").innerHTML = tableHtml(imp.slice(0, 60), [
+      { key: "param", label: "参数", render: (v) => esc(tParamLabels[v] || v) },
+      { key: "spread_pp", label: "组内差幅", type: "pp" },
+      { key: "value", label: "取值", render: (v, r) => esc(r.param === "z_hkd" && isFiniteNum(Number(v)) ? fmtHkd(Number(v)) : (v === null || v === undefined || v === "" ? "不限" : String(v))) },
+      { key: "signal_count", label: "次数", type: "int" },
+      { key: "mean_excess_pp", label: "平均超额", type: "pp", cls: (v) => isFiniteNum(v) ? (v > 0 ? "pos" : "neg") : "neutral" },
+      { key: "positive_cell_rate", label: "正超额格率", type: "pct" },
+    ], "等待 touch_feature_importance.csv");
   }
 
   function renderMonteCarlo() {
@@ -2507,6 +2688,16 @@
         dataset_version: $("opSyncDataset")?.value?.trim() || "",
       };
     }
+    if (action === "run_touch_study") {
+      return {
+        n_signals: $("opTouchSignals")?.value || 5000,
+        horizons: $("opTouchHorizons")?.value?.trim() || "3,5,10,15,20,25",
+        targets: $("opTouchTargets")?.value?.trim() || "0.12,0.15,0.20,0.25,0.30,0.35,0.40,0.50",
+        min_train_signals: $("opTouchMinN")?.value || 500,
+        output_dir: $("opTouchOut")?.value?.trim() || "",
+        dataset_version: $("opSyncDataset")?.value?.trim() || "",
+      };
+    }
     if (action === "backfill_bars") {
       return {
         source: $("opBfSource")?.value || "tencent",
@@ -2613,6 +2804,10 @@
     $("mcDirSelect")?.addEventListener("change", (ev) => {
       if (ev.target.value) loadMcDirFromBackend(ev.target.value);
     });
+    $("touchDirSelect")?.addEventListener("change", (ev) => {
+      if (ev.target.value) loadTouchDirFromBackend(ev.target.value);
+    });
+    ["touchMatrixMode", "touchMatrixMetric"].forEach((id) => $(id)?.addEventListener("change", renderTouchStudy));
 
     // Recursive folder drag-and-drop
     window.addEventListener("dragover", (e) => e.preventDefault());

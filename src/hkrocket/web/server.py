@@ -51,6 +51,12 @@ ALLOWED_STUDY_FILES = frozenset({
     "mc_feature_importance.csv",
     "mc_summary.json",
     "mc_report.md",
+    "touch_xy_frontier.csv",
+    "touch_best_by_xy.csv",
+    "touch_top_strategies.csv",
+    "touch_feature_importance.csv",
+    "touch_summary.json",
+    "touch_report.md",
     "surge_study_latest.md",
 })
 
@@ -108,6 +114,7 @@ def _discover_workspace(repo_root: Path, jobs: JobManager, db_path: Path | None 
     reports_root = repo_root / "reports"
     study_dirs: list[dict[str, Any]] = []
     mc_dirs: list[dict[str, Any]] = []
+    touch_dirs: list[dict[str, Any]] = []
     if reports_root.exists():
         for p in sorted(reports_root.iterdir(), reverse=True):
             if p.is_dir() and (p / "ablation_abcd.csv").exists():
@@ -128,6 +135,15 @@ def _discover_workspace(repo_root: Path, jobs: JobManager, db_path: Path | None 
                     "n_trials_total": meta.get("n_trials_total"),
                     "n_trials_evaluated": meta.get("n_trials_evaluated"),
                     "robust_discovered_count": meta.get("robust_discovered_count"),
+                    "elapsed_seconds": meta.get("elapsed_seconds"),
+                })
+            if p.is_dir() and (p / "touch_xy_frontier.csv").exists():
+                meta = _read_json_file(p / "touch_summary.json", {})
+                touch_dirs.append({
+                    "name": p.name,
+                    "n_trials_total": meta.get("n_trials_total"),
+                    "n_trials_evaluated": meta.get("n_trials_evaluated"),
+                    "robust_liquid_discovered_count": meta.get("robust_liquid_discovered_count"),
                     "elapsed_seconds": meta.get("elapsed_seconds"),
                 })
 
@@ -185,6 +201,7 @@ def _discover_workspace(repo_root: Path, jobs: JobManager, db_path: Path | None 
         "bundles": bundles,
         "study_dirs": study_dirs,
         "mc_dirs": mc_dirs,
+        "touch_dirs": touch_dirs,
         "daily_monitor": daily_status,
         "db": db_info,
         "actions": ACTION_LABELS,
