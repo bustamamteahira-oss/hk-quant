@@ -1,0 +1,169 @@
+from __future__ import annotations
+
+from datetime import date, timedelta
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from hkrocket.cli import _run, build_parser
+from hkrocket.research.touch_study import (
+    _compute_forward_mfe_matrices,
+    _eval_path_quality,
+    run_touch_study,
+)
+
+
+def _make_synthetic_panel(n_stocks: int = 12, n_days: int = 180) -> tuple[pd.DataFrame, dict[int, date]]:
+    rng = np.random.default_rng(123)
+    start = date(2024, 1, 2)
+    dates = [start + timedelta(days=i) for i in range(n_days)]
+    sidx_to_date = {i: d for i, d in enumerate(dates)}
+
+    rows: list[dict] = []
+    for s in range(n_stocks):
+        code = f"{s + 1:05d}"
+        px = 2.0 + 0.1 * s
+        for i, d in enumerate(dates):
+            # Inject clean multi-day volume ignitions followed by real upside surges.
+            surge = (i % 25 == 10)
+            after_surge = (i % 25 in (11, 12, 13))
+            ret = rng.normal(0.0, 0.015)
+            if surge:
+                o, c = px, px * 1.03
+                h, low = c * 1.01, o * 0.99
+                vol, amt = 4_000_000.0, 8_000_000.0
+            elif after_surge:
+                o = px
+                c = px * 1.08
+                h = c * 1.02
+                low = o * 0.99
+                vol, amt = 2_000_000.0, 4_000_000.0
+            else:
+                o = px
+                c = max(0.2, px * (1.0 + ret))
+                h = max(o, c) * 1.01
+                low = min(o, c) * 0.99
+                vol, amt = 1_000_000.0, 2_000_000.0
+            px = c
+            rows.append({
+                "stock_code": code,
+                "trade_date": d,
+                "session_index": i,
+                "board": "Main Board",
+                "raw_open": o,
+                "raw_high": h,
+                "raw_low": low,
+                "raw_close": c,
+                "tr_open": o,
+                "tr_high": h,
+                "tr_low": low,
+                "tr_close": c,
+                "volume": vol,
+                "amount": amt,
+                "active_days_20": 20,
+                "vr5_mean": 3.5 if surge else 1.0,
+                "vr5_med": 3.5 if surge else 1.0,
+                "vr10_mean": 3.5 if surge else 1.0,
+                "vr10_med": 3.5 if surge else 1.0,
+                "vr20_mean": 3.5 if surge else 1.0,
+                "vr20_med": 3.5 if surge else 1.0,
+                "vr40_mean": 3.5 if surge else 1.0,
+                "vr40_med": 3.5 if surge else 1.0,
+                "ar5_med": 3.5 if surge else 1.0,
+                "ar10_med": 3.5 if surge else 1.0,
+                "ar20_med": 3.5 if surge else 1.0,
+                "ar40_med": 3.5 if surge else 1.0,
+                "amount_median_20": 2_000_000.0,
+                "breakout_10": bool(surge),
+                "breakout_20": bool(surge),
+                "breakout_40": bool(surge),
+                "high_max_10_prev": o * (0.99 if surge else 1.05),
+                "close_pos": 0.85 if surge else 0.50,
+                "range_20_prev": 0.20,
+                "persist_amt_5d": 4 if surge else 1,
+                "ret_1d": 0.03 if surge else ret,
+                "ret_5d": 0.05 if surge else 0.01,
+                "ret_20d": 0.04,
+                "above_ma20": True,
+                "rv_20_prev": 0.03,
+                "ca_prev_5s": False,
+                "is_post_resume": False,
+            })
+    return pd.DataFrame(rows), sidx_to_date
+
+
+def test_forward_mfe_uses_t_plus_1_open_and_excludes_t0() -> None:
+    dates = [date(2025, 1, 2) + timedelta(days=i) for i in range(6)]
+    sidx_to_date = {i: d for i, d in enumerate(dates)}
+    # Day 0 has huge intraday spike (high=10.0) that MUST NOT leak into T0->T+1 MFE!
+    panel = pd.DataFrame([
+        {"stock_code": "00001", "session_index": 0, "trade_date": dates[0], "tr_open": 1.0, "tr_high": 10.0, "tr_low": 1.0, "tr_close": 1.0, "volume": 1000.0},
+        {"stock_code": "00001", "session_index": 1, "trade_date": dates[1], "tr_open": 2.0, "tr_high": 2.20, "tr_low": 1.90, "tr_close": 2.10, "volume": 1000.0},
+        {"stock_code": "00001", "session_index": 2, "trade_date": dates[2], "tr_open": 2.10, "tr_high": 2.50, "tr_low": 1.60, "tr_close": 2.40, "volume": 1000.0},
+        {"stock_code": "00001", "session_index": 3, "trade_date": dates[3], "tr_open": 2.40, "tr_high": 2.60, "tr_low": 2.30, "tr_close": 2.50, "volume": 1000.0},
+    ])
+    elig = np.array([0], dtype=np.int64)
+    fwd = _compute_forward_mfe_matrices(panel, sidx_to_date, (1, 3), elig)
+    assert bool(fwd["is_valid"][0, 0]) and bool(fwd["is_valid"][0, 1])
+    # Day 1 only: entry=2.0, high=2.20 -> +10% (ignores Day 0's 10.0!)
+    assert np.isclose(fwd["mfe_high"][0, 0], 0.10, atol=1e-6)
+    assert np.isclose(fwd["mfe_close"][0, 0], 0.05, atol=1e-6)
+    # Days 1..3: max high=2.60 (+30%), max close=2.50 (+25%), min low=1.60 (-20%), end=2.50 (+25%)
+    assert np.isclose(fwd["mfe_high"][0, 1], 0.30, atol=1e-6)
+    assert np.isclose(fwd["mfe_close"][0, 1], 0.25, atol=1e-6)
+    assert np.isclose(fwd["mae_low"][0, 1], -0.20, atol=1e-6)
+    assert np.isclose(fwd["end_ret"][0, 1], 0.25, atol=1e-6)
+
+    # Path quality: Day 2 hits both +20% (2.40) and -15% (1.70), so NOT a clean hit!
+    pq = _eval_path_quality(
+        panel["tr_open"].to_numpy(), panel["tr_high"].to_numpy(),
+        panel["tr_low"].to_numpy(), panel["tr_close"].to_numpy(),
+        elig, horizon=3, target_y=0.20, clean_stop=-0.15,
+    )
+    assert pq["days_to_hit_med"] == 2.0
+    assert pq["clean_hit_rate"] == 0.0
+
+
+def test_run_touch_study_end_to_end_and_outputs(tmp_path: Path) -> None:
+    panel, sidx_to_date = _make_synthetic_panel(n_stocks=10, n_days=180)
+    out_dir = tmp_path / "touch_out"
+    res = run_touch_study(
+        tmp_path,
+        output_dir=out_dir,
+        n_signals=40,
+        horizons=(3, 5, 10),
+        targets=(0.12, 0.20, 0.30),
+        min_train_signals=5,
+        per_xy_top=2,
+        seed=7,
+        _panel_override=panel,
+        _sidx_to_date_override=sidx_to_date,
+    )
+    assert Path(res["report_md"]).exists()
+    assert (out_dir / "touch_summary.json").exists()
+    assert (out_dir / "touch_xy_frontier.csv").exists()
+    assert (out_dir / "touch_best_by_xy.csv").exists()
+    assert (out_dir / "touch_top_strategies.csv").exists()
+    assert (out_dir / "touch_feature_importance.csv").exists()
+
+    frontier = pd.read_csv(out_dir / "touch_xy_frontier.csv")
+    assert len(frontier) == 9  # 3 horizons x 3 targets
+    assert set(frontier["horizon"].unique()) == {3, 5, 10}
+    report_text = Path(res["report_md"]).read_text(encoding="utf-8")
+    assert "测试段随机基准命中率" in report_text
+    assert "ANCHOR_G_DUAL_REGIME_RV6" in report_text
+
+
+def test_touch_study_cli_parser_and_help() -> None:
+    parser = build_parser()
+    assert "touch-study" in parser.format_help()
+    args = parser.parse_args([
+        "touch-study", "--bundle", "dist/demo", "--output-dir", "reports/t_demo",
+        "--n-signals", "100", "--horizons", "3,5,10", "--targets", "0.12,0.20",
+    ])
+    assert args.command == "touch-study"
+    assert args.n_signals == 100
+    assert args.horizons == "3,5,10"
+    assert args.targets == "0.12,0.20"
+    assert callable(_run)

@@ -34,6 +34,7 @@ from .research.daily_monitor import DEFAULT_TRACKED_RULES, run_daily_scan, updat
 from .research.event_study import run_event_study, write_event_study_report
 from .research.monte_carlo import run_monte_carlo_search
 from .research.surge_study import run_surge_study
+from .research.touch_study import run_touch_study
 from .storage.duckdb_store import DuckDBStore, normalize_policy_version
 from .web.server import run_server
 
@@ -309,6 +310,23 @@ def build_parser() -> argparse.ArgumentParser:
     mc.add_argument("--cooldown", type=int, default=10, help="Causal cooldown sessions for Stage 2 dedup")
     mc.add_argument("--train-frac", type=float, default=0.60, help="Chronological train split fraction")
     mc.add_argument("--val-frac", type=float, default=0.20, help="Chronological validation split fraction")
+
+    ts = sub.add_parser(
+        "touch-study",
+        help="Fast Monte Carlo study for upside touch probability within x sessions (MFE_x >= y)",
+    )
+    ts.add_argument("--bundle", required=True, help="Exported HK market data bundle directory")
+    ts.add_argument("--output-dir", default="reports/touch_study_latest", help="Output directory for touch reports")
+    ts.add_argument("--n-signals", type=int, default=5000, help="Number of random causal entry signal configs")
+    ts.add_argument("--horizons", default="3,5,10,15,20,25", help="Comma-separated session horizons x (under 30)")
+    ts.add_argument("--targets", default="0.12,0.15,0.20,0.25,0.30,0.35,0.40,0.50", help="Comma-separated decimal upside targets y (e.g. 0.15 for +15pct)")
+    ts.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed")
+    ts.add_argument("--min-train-signals", type=int, default=500, help="Minimum valid training signals per trial")
+    ts.add_argument("--per-xy-top", type=int, default=5, help="Top discovered signals validated per (x, y) bucket")
+    ts.add_argument("--cooldown", type=int, default=10, help="Causal cooldown sessions for Stage 2 dedup")
+    ts.add_argument("--clean-stop", type=float, default=-0.15, help="Drawdown threshold used to measure clean_hit_rate")
+    ts.add_argument("--train-frac", type=float, default=0.60, help="Chronological train split fraction")
+    ts.add_argument("--val-frac", type=float, default=0.20, help="Chronological validation split fraction")
 
     scan = sub.add_parser("scan", help="Export latest rule-based volume/price candidates")
     scan.add_argument("--source", choices=SOURCE_CHOICES, default=None)
@@ -1081,6 +1099,32 @@ def _run(args: argparse.Namespace) -> int:
             f"Monte Carlo finished in {res['elapsed_seconds']}s: "
             f"{res['n_trials_evaluated']:,}/{res['n_trials_total']:,} evaluated, "
             f"z_bar={res['bonferroni_z_bar']}, robust_discovered={res['robust_discovered_count']}"
+        )
+        print(f"Report: {res['report_md']}")
+        return 0
+
+    if args.command == "touch-study":
+        horizons = tuple(int(x.strip()) for x in str(args.horizons).split(",") if x.strip())
+        targets = tuple(float(x.strip()) for x in str(args.targets).split(",") if x.strip())
+        res = run_touch_study(
+            args.bundle,
+            output_dir=args.output_dir,
+            n_signals=args.n_signals,
+            horizons=horizons,
+            targets=targets,
+            seed=args.seed,
+            min_train_signals=args.min_train_signals,
+            per_xy_top=args.per_xy_top,
+            cooldown_sessions=args.cooldown,
+            clean_stop=args.clean_stop,
+            train_frac=args.train_frac,
+            val_frac=args.val_frac,
+        )
+        s = res["summary"]
+        print(
+            f"Touch study finished in {s['elapsed_seconds']}s: "
+            f"{s['n_trials_evaluated']:,}/{s['n_trials_total']:,} evaluated, "
+            f"z_bar={s['bonferroni_z_bar']}, robust_liquid={s['robust_liquid_discovered_count']}"
         )
         print(f"Report: {res['report_md']}")
         return 0
