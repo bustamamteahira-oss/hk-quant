@@ -30,7 +30,16 @@ DEFAULT_TRACKED_RULES: tuple[str, ...] = (
     "G_HYBRID_FRESH_IGNITION",
     "I_IGNITION_RANK_TOP5",
     "F_PVB_40D_CLEAN",
+    "G_DUAL_RV6_H30_P50_S20",
+    "MC_2M_BRK10_P4_H30_P50_S20",
 )
+
+# Per-rule Triple-Barrier exit profiles: (horizon, profit_take, stop_loss).
+# Rules absent from this map inherit update_paper_track()'s default/CLI barrier args.
+RULE_EXIT_PROFILES: dict[str, tuple[int, float, float]] = {
+    "G_DUAL_RV6_H30_P50_S20": (30, 0.50, -0.20),
+    "MC_2M_BRK10_P4_H30_P50_S20": (30, 0.50, -0.20),
+}
 
 ALL_RULE_COLS: tuple[str, ...] = (
     "A_VAS_VR20_AMT",
@@ -41,9 +50,11 @@ ALL_RULE_COLS: tuple[str, ...] = (
     "F_PVB_40D_CLEAN",
     "F_CALM_POOL",
     "G_HYBRID_FRESH_IGNITION",
+    "G_DUAL_RV6_H30_P50_S20",
     "H_SURGE_SCORE_V2_TOP20",
     "I_IGNITION_RANK_TOP5",
     "J_IGNITION_RANK_TOP10",
+    "MC_2M_BRK10_P4_H30_P50_S20",
 )
 
 LEDGER_COLUMNS: tuple[str, ...] = (
@@ -89,6 +100,7 @@ LEDGER_COLUMNS: tuple[str, ...] = (
     "ret_5d_fwd",
     "ret_10d_fwd",
     "ret_20d_fwd",
+    "ret_30d_fwd",
     "latest_date",
     "latest_ret",
     "mfe_so_far",
@@ -256,6 +268,28 @@ def _compute_tail_panel(
         panel["regime_ew_ma60"] = False
         panel["regime_on_dual"] = False
 
+    reg_dual = panel["regime_on_dual"].fillna(False).to_numpy(dtype=bool)
+    brk10 = panel["breakout_10"].to_numpy(dtype=bool)
+    vr10_med = pd.to_numeric(panel["vr10_med"], errors="coerce").to_numpy(dtype="float64")
+    ar10_med = pd.to_numeric(panel["ar10_med"], errors="coerce").to_numpy(dtype="float64")
+
+    # Parallel control 1: ANCHOR_G_DUAL_REGIME_RV6 evaluated on wider 30d +50%/-20% exit.
+    g_dual_rv6_h30 = g_hybrid & np.isfinite(rv20) & (rv20 < 0.06) & reg_dual
+    # Parallel control 2: 2M HKD liquid Monte Carlo discovery (10d median VR/AR + brk_10 + p5>=4 + ret5<=25% + dual regime).
+    mc_2m_brk10_p4 = (
+        raw_ge_010
+        & np.isfinite(act20) & (act20 >= 12)
+        & np.isfinite(amt) & (amt >= 2_000_000.0)
+        & np.isfinite(vr10_med) & (vr10_med >= 2.5)
+        & np.isfinite(ar10_med) & (ar10_med >= 1.5)
+        & brk10
+        & np.isfinite(pers5) & (pers5 >= 4)
+        & np.isfinite(ret5) & (ret5 <= 0.25)
+        & reg_dual
+    )
+    panel["G_DUAL_RV6_H30_P50_S20"] = g_dual_rv6_h30
+    panel["MC_2M_BRK10_P4_H30_P50_S20"] = mc_2m_brk10_p4
+
     return panel, regime_daily
 
 
@@ -353,6 +387,7 @@ def _evaluate_ledger_row_forward(
         "ret_5d_fwd": np.nan,
         "ret_10d_fwd": np.nan,
         "ret_20d_fwd": np.nan,
+        "ret_30d_fwd": np.nan,
         "latest_date": None,
         "latest_ret": np.nan,
         "mfe_so_far": np.nan,
@@ -415,9 +450,9 @@ def _evaluate_ledger_row_forward(
     if np.isfinite(w_c[-1]) and w_c[-1] > 0:
         res["latest_ret"] = float(w_c[-1] / e_tr_o - 1.0)
 
-    # Exact session-offset checkpoint returns (3/5/10/20 XHKG sessions from entry_sidx).
+    # Exact session-offset checkpoint returns (3/5/10/20/30 XHKG sessions from entry_sidx).
     sidx_pos_map = {int(s): i for i, s in enumerate(w_sidx)}
-    for k_days, col in ((3, "ret_3d_fwd"), (5, "ret_5d_fwd"), (10, "ret_10d_fwd"), (20, "ret_20d_fwd")):
+    for k_days, col in ((3, "ret_3d_fwd"), (5, "ret_5d_fwd"), (10, "ret_10d_fwd"), (20, "ret_20d_fwd"), (30, "ret_30d_fwd")):
         if k_days <= horizon:
             p = sidx_pos_map.get(entry_sidx + k_days - 1)
             if p is not None and np.isfinite(w_c[p]) and w_c[p] > 0:
@@ -609,8 +644,22 @@ def update_paper_track(
     else:
         existing = pd.DataFrame(columns=list(LEDGER_COLUMNS))
 
-    # Build lookup of existing keys (preserve live_recorded rows over seeded_replay).
-    existing_keys = set(zip(existing["signal_date"].tolist(), existing["stock_code"].tolist())) if not existing.empty else set()
+    def _row_exit_key(rec_like: dict) -> tuple[int, float, float]:
+        h_val = rec_like.get("horizon")
+        pt_val = rec_like.get("profit_take")
+        sl_val = rec_like.get("stop_loss")
+        eff_h = int(float(h_val)) if pd.notna(h_val) else int(horizon)
+        eff_pt = round(float(pt_val), 4) if pd.notna(pt_val) else round(float(profit_take), 4)
+        eff_sl = round(float(sl_val), 4) if pd.notna(sl_val) else round(float(stop_loss), 4)
+        return (eff_h, eff_pt, eff_sl)
+
+    # Build lookup of existing keys (signal_date, stock_code, horizon, pt, sl) preserving live_recorded rows.
+    existing_keys: set[tuple[date, str, int, float, float]] = set()
+    if not existing.empty:
+        for _, er in existing.iterrows():
+            eh, ept, esl = _row_exit_key(er)
+            existing_keys.add((er["signal_date"], er["stock_code"], eh, ept, esl))
+
     # Track last fresh signal sidx independently per (rule, stock_code).
     last_fresh_by_rule: dict[str, dict[str, int]] = {rn: {} for rn in valid_rules}
     if not existing.empty:
@@ -636,6 +685,13 @@ def update_paper_track(
                 if s_i > prev:
                     last_fresh_by_rule[rn][sc] = s_i
 
+    default_profile = (int(horizon), round(float(profit_take), 4), round(float(stop_loss), 4))
+    rules_by_profile: dict[tuple[int, float, float], list[str]] = {}
+    for rn in valid_rules:
+        prof = RULE_EXIT_PROFILES.get(rn, default_profile)
+        prof_key = (int(prof[0]), round(float(prof[1]), 4), round(float(prof[2]), 4))
+        rules_by_profile.setdefault(prof_key, []).append(rn)
+
     new_rows: list[dict] = []
     if not panel.empty:
         if backfill_sessions > 0:
@@ -654,53 +710,56 @@ def update_paper_track(
         for _, pr in sub.iterrows():
             sd = pr["trade_date"]
             sc = str(pr["stock_code"]).zfill(5)
-            if (sd, sc) in existing_keys:
-                continue
             s_i = int(pr["session_index"])
-            trig_list = [rn for rn in valid_rules if bool(pr[rn])]
-            fresh_list: list[str] = []
-            for rn in trig_list:
-                prev_f = last_fresh_by_rule[rn].get(sc, -10**9)
-                if (s_i - prev_f) >= cooldown_sessions:
-                    fresh_list.append(rn)
-                    last_fresh_by_rule[rn][sc] = s_i
-            triggered = "|".join(trig_list)
-            fresh_rules_str = "|".join(fresh_list)
-            in_cd = len(fresh_list) == 0
-            new_rows.append({
-                "signal_date": sd,
-                "stock_code": sc,
-                "board": pr.get("board"),
-                "record_mode": eff_mode,
-                "rules_triggered": triggered,
-                "fresh_rules": fresh_rules_str,
-                "in_cooldown_10s": bool(in_cd),
-                "dataset_version": dataset_version,
-                "policy_version": policy_version,
-                "code_commit": code_commit,
-                "data_as_of_date": str(target_date),
-                "calculated_at": calc_ts,
-                "ignition_rank": pr.get("ignition_rank"),
-                "ignition_rank_score": pr.get("ignition_rank_score"),
-                "raw_close_sig": pr.get("raw_close"),
-                "tr_close_sig": pr.get("tr_close"),
-                "board_lot_notional": pr.get("board_lot_notional"),
-                "amount_sig": pr.get("amount"),
-                "vr20_mean": pr.get("vr20_mean"),
-                "vr40_mean": pr.get("vr40_mean"),
-                "ret_5d_sig": pr.get("ret_5d"),
-                "rv_20_prev": pr.get("rv_20_prev"),
-                "range_20_prev": pr.get("range_20_prev"),
-                "persist_amt_5d": pr.get("persist_amt_5d"),
-                "close_pos": pr.get("close_pos"),
-                "ca_prev_5s": bool(pr.get("ca_prev_5s", False)),
-                "is_post_resume": bool(pr.get("is_post_resume", False)),
-                "mkt_breadth_above_ma20": pr.get("mkt_breadth_above_ma20"),
-                "regime_on_dual": _parse_bool(pr.get("regime_on_dual", False)),
-                "profit_take": float(profit_take),
-                "stop_loss": float(stop_loss),
-                "horizon": int(horizon),
-            })
+            for (p_h, p_pt, p_sl), prof_rules in rules_by_profile.items():
+                trig_list = [rn for rn in prof_rules if bool(pr[rn])]
+                if not trig_list:
+                    continue
+                if (sd, sc, p_h, p_pt, p_sl) in existing_keys:
+                    continue
+                fresh_list: list[str] = []
+                for rn in trig_list:
+                    prev_f = last_fresh_by_rule[rn].get(sc, -10**9)
+                    if (s_i - prev_f) >= cooldown_sessions:
+                        fresh_list.append(rn)
+                        last_fresh_by_rule[rn][sc] = s_i
+                triggered = "|".join(trig_list)
+                fresh_rules_str = "|".join(fresh_list)
+                in_cd = len(fresh_list) == 0
+                new_rows.append({
+                    "signal_date": sd,
+                    "stock_code": sc,
+                    "board": pr.get("board"),
+                    "record_mode": eff_mode,
+                    "rules_triggered": triggered,
+                    "fresh_rules": fresh_rules_str,
+                    "in_cooldown_10s": bool(in_cd),
+                    "dataset_version": dataset_version,
+                    "policy_version": policy_version,
+                    "code_commit": code_commit,
+                    "data_as_of_date": str(target_date),
+                    "calculated_at": calc_ts,
+                    "ignition_rank": pr.get("ignition_rank"),
+                    "ignition_rank_score": pr.get("ignition_rank_score"),
+                    "raw_close_sig": pr.get("raw_close"),
+                    "tr_close_sig": pr.get("tr_close"),
+                    "board_lot_notional": pr.get("board_lot_notional"),
+                    "amount_sig": pr.get("amount"),
+                    "vr20_mean": pr.get("vr20_mean"),
+                    "vr40_mean": pr.get("vr40_mean"),
+                    "ret_5d_sig": pr.get("ret_5d"),
+                    "rv_20_prev": pr.get("rv_20_prev"),
+                    "range_20_prev": pr.get("range_20_prev"),
+                    "persist_amt_5d": pr.get("persist_amt_5d"),
+                    "close_pos": pr.get("close_pos"),
+                    "ca_prev_5s": bool(pr.get("ca_prev_5s", False)),
+                    "is_post_resume": bool(pr.get("is_post_resume", False)),
+                    "mkt_breadth_above_ma20": pr.get("mkt_breadth_above_ma20"),
+                    "regime_on_dual": _parse_bool(pr.get("regime_on_dual", False)),
+                    "profit_take": float(p_pt),
+                    "stop_loss": float(p_sl),
+                    "horizon": int(p_h),
+                })
 
     combined = pd.concat([existing, pd.DataFrame(new_rows)], ignore_index=True) if new_rows else existing.copy()
     if combined.empty:
@@ -743,7 +802,7 @@ def update_paper_track(
     for c in LEDGER_COLUMNS:
         if c not in out_df.columns:
             out_df[c] = np.nan
-    out_df = out_df[list(LEDGER_COLUMNS)].sort_values(["signal_date", "stock_code"], ascending=[False, True]).reset_index(drop=True)
+    out_df = out_df[list(LEDGER_COLUMNS)].sort_values(["signal_date", "stock_code", "horizon"], ascending=[False, True, True]).reset_index(drop=True)
     _atomic_write_csv(out_df, lpath)
 
     sum_df = _summarize_paper_ledger(out_df, valid_rules)
@@ -760,9 +819,10 @@ def update_paper_track(
         "",
         f"- 台账文件：`{lpath.name}` | 总记录：**{len(out_df):,}** | 本次新增：**{len(new_rows):,}** | 当前数据包：`{dataset_version}` (`{policy_version}` / `{code_commit}`)",
         "- 口径说明：信号后下一条有效日线开盘入场（数据缺失时最多容许 5 个 XHKG 交易日延迟），纯毛收益（不含佣金/印花税/滑点），开盘跳空穿障按实际开盘价结算。",
+        "- 平行退出规则：`G`/`I5`/`F` 默认使用 `20日 +30%/-15%`；`G_DUAL_RV6_H30_P50_S20` 与 `MC_2M_BRK10_P4_H30_P50_S20` 使用 `30日 +50%/-20%`。**比较表现请看各规则独立行，不要混看 `ALL_TRACKED`。**",
         "- 指标提示：`u/(u+l)` 为**上下障碍条件比例**（不含超时与同日双向歧义单），不是总体胜率；判断总体期望请优先看**完结毛均**。",
         "- 验证提示：`seeded_replay` 为历史回放预热，仅用于校验口径一致性，不能视为前向跟踪；真正前向验证只看 `live_recorded`。",
-        "- 冷却规则：各策略（`G`/`I5`/`F` 等）分别维护独立 10 个交易日冷却状态（`fresh_rules`），互不遮挡。",
+        "- 冷却规则：各策略分别维护独立 10 个交易日冷却状态（`fresh_rules`），互不遮挡。",
         "",
         "| 分组 | 总数 | 待入场 | 持仓中 | 已完结 | 暴涨 | 止损 | 超时 | u/(u+l)条件比 | 完结毛均 | 完结中位 | 在仓浮盈 | 平均开盘跳空 |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
@@ -827,16 +887,25 @@ def run_daily_scan(
     latest = panel[panel["trade_date"] == latest_date].copy()
     cand_cols = (
         "C_PVB_20D", "D_A2I_RNG30_P2", "F_PVB_40D_CLEAN",
-        "G_HYBRID_FRESH_IGNITION", "H_SURGE_SCORE_V2_TOP20",
-        "I_IGNITION_RANK_TOP5", "J_IGNITION_RANK_TOP10",
+        "G_HYBRID_FRESH_IGNITION", "G_DUAL_RV6_H30_P50_S20", "H_SURGE_SCORE_V2_TOP20",
+        "I_IGNITION_RANK_TOP5", "J_IGNITION_RANK_TOP10", "MC_2M_BRK10_P4_H30_P50_S20",
     )
     cand_any = np.zeros(len(latest), dtype=bool)
     for cc in cand_cols:
         cand_any |= latest[cc].to_numpy(dtype=bool)
 
+    extra_mc_cols = [
+        c for c in (
+            "tr_close", "high_max_10_prev",
+            "vr5_mean", "vr5_med", "vr10_mean", "vr10_med", "vr20_med", "vr40_med",
+            "ar5_med", "ar10_med", "ar40_med",
+        )
+        if c in latest.columns
+    ]
     keep_cols = [
         "stock_code", "trade_date", "board", "raw_close", "board_lot_notional", "amount",
         "active_days_20", "win_cov_20_status", "vr20_mean", "vr20_med", "vr40_mean", "ar20_med",
+        *extra_mc_cols,
         "ret_5d", "ret_20d", "rv_20_prev", "close_pos", "breakout_10", "breakout_20", "breakout_40",
         "range_20_prev", "persist_amt_5d", "ca_prev_5s", "is_post_resume",
         "mkt_breadth_pos20", "mkt_breadth_above_ma20", "regime_ew_ma60", "regime_on_dual",
@@ -845,9 +914,15 @@ def run_daily_scan(
         "ignition_rank_score", "ignition_rank", "ignition_score_is_complete",
         *ALL_RULE_COLS,
     ]
+    # Deduplicate while preserving column order.
+    keep_cols = list(dict.fromkeys(keep_cols))
     cands = latest.loc[cand_any, keep_cols].sort_values(
-        ["G_HYBRID_FRESH_IGNITION", "I_IGNITION_RANK_TOP5", "F_PVB_40D_CLEAN", "D_A2I_RNG30_P2", "ignition_rank_score", "surge_score"],
-        ascending=[False, False, False, False, False, False],
+        [
+            "G_DUAL_RV6_H30_P50_S20", "MC_2M_BRK10_P4_H30_P50_S20",
+            "G_HYBRID_FRESH_IGNITION", "I_IGNITION_RANK_TOP5", "F_PVB_40D_CLEAN",
+            "D_A2I_RNG30_P2", "ignition_rank_score", "surge_score",
+        ],
+        ascending=[False, False, False, False, False, False, False, False],
         na_position="last",
     ).reset_index(drop=True)
 
@@ -869,8 +944,16 @@ def run_daily_scan(
             "| 代码 | 规则 | 收盘(HKD) | 一手(HKD) | 成交额(万) | VR20 | VR40 | 5日涨跌 | rv20 | 振幅20 | 持续5日 | 池内排/分 | 因果警示 |",
             "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
         ]
+        tag_defs = (
+            ("G宽30", "G_DUAL_RV6_H30_P50_S20"),
+            ("MC200万", "MC_2M_BRK10_P4_H30_P50_S20"),
+            ("G", "G_HYBRID_FRESH_IGNITION"),
+            ("I5", "I_IGNITION_RANK_TOP5"),
+            ("F", "F_PVB_40D_CLEAN"),
+            ("D", "D_A2I_RNG30_P2"),
+        )
         for _, r in df.iterrows():
-            rtags = ",".join([lbl for lbl, col in (("G", "G_HYBRID_FRESH_IGNITION"), ("I5", "I_IGNITION_RANK_TOP5"), ("F", "F_PVB_40D_CLEAN"), ("D", "D_A2I_RNG30_P2")) if bool(r[col])])
+            rtags = ",".join([lbl for lbl, col in tag_defs if bool(r[col])])
             warns = []
             if bool(r["ca_prev_5s"]):
                 warns.append("近5日CA")
@@ -898,6 +981,8 @@ def run_daily_scan(
             )
         return lines
 
+    g_dual_h30_sub = cands[cands["G_DUAL_RV6_H30_P50_S20"]]
+    mc_2m_sub = cands[cands["MC_2M_BRK10_P4_H30_P50_S20"]]
     g_sub = cands[cands["G_HYBRID_FRESH_IGNITION"]]
     i_sub = cands[cands["I_IGNITION_RANK_TOP5"]]
     f_sub = cands[cands["F_PVB_40D_CLEAN"] & (~cands["G_HYBRID_FRESH_IGNITION"]) & (~cands["I_IGNITION_RANK_TOP5"])]
@@ -907,9 +992,17 @@ def run_daily_scan(
         "",
         f"- Study schema：`{STUDY_SCHEMA_VERSION}` | 数据包：`{bdir.name}` (`{manifest.get('policy_version')}`)",
         f"- 市场状态（严格因果）：{reg_str}",
-        f"- 当日触发统计：`G={len(g_sub)}` | `I_TOP5={len(i_sub)}` | `F_PVB_40D_CLEAN={int(cands['F_PVB_40D_CLEAN'].sum())}` | `D={int(cands['D_A2I_RNG30_P2'].sum())}` | 全池=`{len(cands)}`",
+        f"- 当日触发统计：`G宽30={len(g_dual_h30_sub)}` | `MC200万={len(mc_2m_sub)}` | `G={len(g_sub)}` | `I_TOP5={len(i_sub)}` | `F_PVB_40D_CLEAN={int(cands['F_PVB_40D_CLEAN'].sum())}` | `D={int(cands['D_A2I_RNG30_P2'].sum())}` | 全池=`{len(cands)}`",
         "",
-        "## 一线主推：`G_HYBRID_FRESH_IGNITION`",
+        "## 平行对照 1：`G_DUAL_RV6_H30_P50_S20`（双开+RV6 · 退出 `30日 +50%/-20%`）",
+        "",
+        *_short_tbl(g_dual_h30_sub),
+        "",
+        "## 平行对照 2：`MC_2M_BRK10_P4_H30_P50_S20`（200万 10日突破 · 退出 `30日 +50%/-20%`）",
+        "",
+        *_short_tbl(mc_2m_sub),
+        "",
+        "## 一线主推：`G_HYBRID_FRESH_IGNITION`（退出 `20日 +30%/-15%`）",
         "",
         *_short_tbl(g_sub),
         "",
@@ -927,7 +1020,7 @@ def run_daily_scan(
         "2. 次日竞价相对昨收大幅高开（如 > +5%~8%）时谨慎放弃，避免破坏盈亏比。",
         "3. 核查买卖盘口一档价差与成交活跃度。",
         "4. 按 `board_lot_notional` 控制单票仓位分散度。",
-        "5. 预设 `-15%` 止损线与 20 个交易日超时复盘纪律。",
+        "5. 按对应规则预设止损与超时纪律（`G`/`I5`/`F`: `-15% / 20日`；`G宽30`/`MC200万`: `-20% / 30日`）。",
     ]
     latest_md = out_dir / "daily_scan_latest.md"
     latest_md.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
@@ -938,6 +1031,8 @@ def run_daily_scan(
         "dated_csv": str(dated_csv),
         "latest_md": str(latest_md),
         "candidates_total": int(len(cands)),
+        "g_dual_h30_count": int(len(g_dual_h30_sub)),
+        "mc_2m_h30_count": int(len(mc_2m_sub)),
         "g_count": int(len(g_sub)),
         "i_top5_count": int(len(i_sub)),
         "f_count": int(cands["F_PVB_40D_CLEAN"].sum()),

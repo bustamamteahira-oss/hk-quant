@@ -239,3 +239,117 @@ def test_paper_track_independent_rule_cooldown_and_provenance(tmp_path):
     sum_df = pd.read_csv(tmp_path / "monitor" / "paper_track_summary.csv").set_index("slice")
     assert int(sum_df.loc["G_HYBRID_FRESH_IGNITION_FRESH", "total_rows"]) == 3
     assert int(sum_df.loc["F_PVB_40D_CLEAN_FRESH", "total_rows"]) == 3  # 00001@68 + 00002@70 + 00003@70
+
+
+def test_parallel_h30_exit_profiles_and_mc2m_rule(tmp_path):
+    cfg = tmp_path / "config_p.yaml"
+    cfg.write_text(
+        f"""
+data_dir: "{tmp_path / 'data_p'}"
+reports_dir: "{tmp_path / 'reports_p'}"
+provider:
+  name: canonical
+  adjustment: raw
+""",
+        encoding="utf-8",
+    )
+    settings = load_settings(cfg)
+    cal = HKEXCalendar()
+    sessions = cal.sessions_in_range(date(2025, 1, 2), date(2026, 9, 30))[:140]
+    sig_idx = 90
+    sig_date = sessions[sig_idx]
+
+    rows = []
+    for code, mode in (("00001", "g_dual_only"), ("00002", "mc_2m_hit")):
+        for i, d in enumerate(sessions):
+            px = 2.0 + 0.002 * i
+            o, h, low, c = px, px * 1.01, px * 0.99, px * 1.005
+            vol, amt = 1_000_000, 2_000_000.0
+            if mode == "g_dual_only" and i in (sig_idx - 2, sig_idx - 1):
+                vol, amt = 2_000_000, 4_000_000.0
+            if mode == "mc_2m_hit" and i in (sig_idx - 3, sig_idx - 2, sig_idx - 1):
+                vol, amt = 1_800_000, 3_600_000.0
+            if i == sig_idx:
+                o, h, low, c = px + 0.02, px + 0.16, px + 0.01, px + 0.15
+                vol, amt = 5_000_000, 11_500_000.0
+            elif i > sig_idx:
+                # Sideways drift post-signal so both 20d and 30d resolve cleanly via timeout.
+                o, h, low, c = 2.33, 2.45, 2.25, 2.38
+                vol, amt = 1_200_000, 2_800_000.0
+            rows.append({
+                "stock_code": code, "trade_date": d,
+                "open": o, "high": h, "low": low, "close": c,
+                "volume": vol, "amount": amt, "turnover_rate": 0.2,
+            })
+
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        store.save_universe(
+            pd.DataFrame({
+                "stock_code": ["00001", "00002"],
+                "name": ["GDUAL", "MC2M"],
+                "board": ["Main Board", "Main Board"],
+                "currency": ["HKD", "HKD"],
+                "board_lot": pd.Series([1000, 1000], dtype="Int64"),
+                "instrument_type": ["ordinary", "ordinary"],
+            }),
+            sessions[-1],
+            "hkex_securities_list",
+            "current_survivors_backfill",
+        )
+        store.save_trading_calendar(cal.build_calendar_frame(sessions[0], sessions[-1]))
+        df_all = pd.DataFrame(rows)
+        store.save_bars(df_all, "canonical", "raw", provider_used="tencent_finance", currency="HKD", policy_version="policy_v2")
+        tr_df = df_all.copy()
+        tr_df["currency"] = "HKD"
+        tr_df["provider_used"] = "tr_verified_qfq"
+        store.replace_adjusted_daily_bars_scope(tr_df, adjustment_type="tr_verified", source="canonical", policy_version="policy_v2")
+    bdir = Path(export_data_product(settings, output_dir=tmp_path / "dist_p", version="v_par", policy_version="policy_v2")["bundle_dir"])
+
+    out_dir = tmp_path / "parallel_mon"
+    ledger = out_dir / "paper_track_ledger.csv"
+
+    scan = run_daily_scan(bdir, output_dir=out_dir, as_of=sig_date, lookback_calendar_days=220, update_ledger=True, ledger_path=ledger)
+    assert scan["g_dual_h30_count"] == 2
+    assert scan["mc_2m_h30_count"] == 1  # Only 00002 has persist_amt_5d >= 4!
+    scan_df = pd.read_csv(out_dir / "daily_scan_latest.csv", dtype={"stock_code": str}).set_index("stock_code")
+    for col in ("vr10_med", "ar10_med", "tr_close", "high_max_10_prev", "G_DUAL_RV6_H30_P50_S20", "MC_2M_BRK10_P4_H30_P50_S20"):
+        assert col in scan_df.columns
+    assert bool(scan_df.loc["00001", "G_DUAL_RV6_H30_P50_S20"])
+    assert not bool(scan_df.loc["00001", "MC_2M_BRK10_P4_H30_P50_S20"])
+    assert bool(scan_df.loc["00002", "MC_2M_BRK10_P4_H30_P50_S20"])
+
+    # Ledger keeps separate parallel rows for 20d (+30/-15) and 30d (+50/-20) on same (signal_date, stock_code).
+    df_sig = pd.read_csv(ledger, dtype={"stock_code": str})
+    s002 = df_sig[(df_sig["stock_code"] == "00002") & (pd.to_datetime(df_sig["signal_date"]).dt.date == sig_date)]
+    assert sorted(s002["horizon"].astype(int).tolist()) == [20, 30]
+    row_20 = s002[s002["horizon"].astype(int) == 20].iloc[0]
+    row_30 = s002[s002["horizon"].astype(int) == 30].iloc[0]
+    assert "G_HYBRID_FRESH_IGNITION" in str(row_20["rules_triggered"])
+    assert "G_DUAL_RV6_H30_P50_S20" in str(row_30["rules_triggered"])
+    assert "MC_2M_BRK10_P4_H30_P50_S20" in str(row_30["rules_triggered"])
+    assert float(row_30["profit_take"]) == 0.50 and float(row_30["stop_loss"]) == -0.20
+
+    # Idempotent re-run adds 0 duplicate rows across either exit profile.
+    dup = update_paper_track(bdir, ledger_path=ledger, as_of=sig_date, lookback_calendar_days=220)
+    assert dup["added_rows"] == 0
+
+    # Advance past 20d (session 112): 20d row resolves complete_timeout while 30d row stays open!
+    update_paper_track(bdir, ledger_path=ledger, as_of=sessions[sig_idx + 22], lookback_calendar_days=220)
+    df_mid = pd.read_csv(ledger, dtype={"stock_code": str})
+    s002_mid = df_mid[(df_mid["stock_code"] == "00002") & (pd.to_datetime(df_mid["signal_date"]).dt.date == sig_date)].set_index("horizon")
+    assert s002_mid.loc[20, "tb_status"] == "complete_timeout"
+    assert s002_mid.loc[30, "tb_status"] == "open"
+
+    # Advance past 30d (session 125): 30d row resolves complete_timeout with ret_30d_fwd populated.
+    update_paper_track(bdir, ledger_path=ledger, as_of=sessions[sig_idx + 35], lookback_calendar_days=220)
+    df_end = pd.read_csv(ledger, dtype={"stock_code": str})
+    s002_end = df_end[(df_end["stock_code"] == "00002") & (pd.to_datetime(df_end["signal_date"]).dt.date == sig_date)].set_index("horizon")
+    assert s002_end.loc[30, "tb_status"] == "complete_timeout"
+    assert int(s002_end.loc[30, "tb_holding_sessions"]) == 30
+    assert pd.notna(s002_end.loc[30, "ret_30d_fwd"])
+    assert pd.isna(s002_end.loc[20, "ret_30d_fwd"])
+
+    sum_df = pd.read_csv(out_dir / "paper_track_summary.csv").set_index("slice")
+    assert int(sum_df.loc["G_DUAL_RV6_H30_P50_S20_FRESH", "total_rows"]) == 2
+    assert int(sum_df.loc["MC_2M_BRK10_P4_H30_P50_S20_FRESH", "total_rows"]) == 1
+

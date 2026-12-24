@@ -13,12 +13,16 @@
     F_PVB_40D_CLEAN: { short: "F", name: "40 日清洁突破", role: "备选", cls: "f" },
     F_CALM_POOL: { short: "F冷静", name: "冷静突破池 (RV<6%)", role: "候选池", cls: "f" },
     G_HYBRID_FRESH_IGNITION: { short: "G", name: "新鲜点火 (主推)", role: "主推", cls: "g" },
+    G_DUAL_RV6_H30_P50_S20: { short: "G宽30", name: "G双开+RV6 (30d+50/-20)", role: "平行对照", cls: "w" },
     H_SURGE_SCORE_V2_TOP20: { short: "H", name: "全局评分 v2 Top20", role: "旧排名", cls: "" },
     I_IGNITION_RANK_TOP5: { short: "I5", name: "池内排序 Top5", role: "池内排序", cls: "i" },
     J_IGNITION_RANK_TOP10: { short: "J10", name: "池内排序 Top10", role: "池内排序", cls: "i" },
+    MC_2M_BRK10_P4_H30_P50_S20: { short: "MC200万", name: "MC200万 10日突破 (30d+50/-20)", role: "平行对照", cls: "m" },
   };
 
   const RULE_ORDER = [
+    "G_DUAL_RV6_H30_P50_S20",
+    "MC_2M_BRK10_P4_H30_P50_S20",
     "G_HYBRID_FRESH_IGNITION",
     "I_IGNITION_RANK_TOP5",
     "J_IGNITION_RANK_TOP10",
@@ -80,6 +84,7 @@
   const STORAGE_NOTES_KEY = "hkq_wb_notes_v2";
   const STORAGE_MANUAL_KEY = "hkq_wb_manual_paper_v2";
   const STORAGE_THEME_KEY = "hkq_wb_theme";
+  const STORAGE_MC_PRESET_KEY = "hkq_wb_active_mc_preset_v1";
 
   const BOOL_COLS = new Set([
     "breakout_10", "breakout_20", "breakout_40",
@@ -108,6 +113,8 @@
     activeMcDir: "",
     mcData: {},
     mcSummary: null,
+    activeMcPreset: loadJsonStorage(STORAGE_MC_PRESET_KEY, null),
+    ignoreMcRegime: false,
     activeTab: "overview",
     data: {},
     dailyData: {},
@@ -115,7 +122,7 @@
     notes: loadJsonStorage(STORAGE_NOTES_KEY, {}),
     manualObs: loadJsonStorage(STORAGE_MANUAL_KEY, {}),
     selectedCodes: new Set(),
-    watchPreset: "all",
+    watchPreset: loadJsonStorage(STORAGE_MC_PRESET_KEY, null) ? "mc_custom" : "all",
     watchSource: "daily_scan_latest.csv",
     watchSort: { key: "default", dir: "desc" },
     fundamentals: {},
@@ -343,9 +350,9 @@
       }
       return `<th${tipAttr}>${esc(c.label)}</th>`;
     }).join("");
-    const body = rows.map((r) => {
+    const body = rows.map((r, idx) => {
       const tds = cols.map((c) => {
-        if (c.render) return `<td>${c.render(r[c.key], r)}</td>`;
+        if (c.render) return `<td>${c.render(r[c.key], r, idx)}</td>`;
         const raw = r[c.key];
         const cls = typeof c.cls === "function" ? c.cls(raw, r) : (c.cls || "");
         const txt = c.type ? fmtVal(raw, c.type) : (raw === null || raw === undefined || raw === "" ? "—" : String(raw));
@@ -1631,15 +1638,24 @@
       { label: "测试留出段起点", val: s?.test_start_date || "—", sub: s ? `训练至 ${s.train_end_date}` : "严格净化 Purge" },
     ]);
 
-    $("mcTopTable").innerHTML = tableHtml(topRows.slice(0, 60), [
+    const shownTopRows = topRows.slice(0, 60);
+    $("mcTopTable").innerHTML = tableHtml(shownTopRows, [
+      {
+        key: "exit_label",
+        label: "操作",
+        title: "一键把该行参数载入 Tab 07 候选看板进行筛选与盯盘",
+        render: (_, __, idx) => `<button class="mini-btn mc-apply-btn" data-mc-apply="${idx}">载入看板</button>`,
+      },
       { key: "source_tag", label: "来源", title: "锚点对照策略或蒙特卡洛新发现", render: (v) => `<span class="badge ${v === "mc_discovered" ? "badge-purple" : "badge-blue"}">${esc(v)}</span>` },
       { key: "exit_label", label: "退出障碍", title: "h=持有交易日，pt=止盈%，sl=止损%" },
       { key: "z_hkd", label: "成交额≥", type: "hkd", title: "当日原始港元成交额门槛（30万为极低流动性，注意实盘滑点）" },
       { key: "lookback", label: "回看x", type: "int", title: "量额放大的回看 XHKG 交易日窗口" },
+      { key: "vr_mode", label: "口径", title: "VR 基准口径：mean=均值 / median=中位数" },
       { key: "vr_min", label: "VR≥", type: "num2", title: "成交量相对前 x 日均/中位倍数" },
       { key: "ar_min", label: "AR≥", type: "num2", title: "港元成交额相对前 x 日倍数" },
       { key: "breakout_mode", label: "突破", title: "价格突破条件" },
       { key: "persist_5d_min", label: "5日≥天", type: "int", title: "近 5 个交易日中成交额达到前 20 日中位数 1.5 倍的天数" },
+      { key: "ret_5d_max", label: "5日涨≤", type: "pct", title: "近 5 日累计涨幅上限（防追高）" },
       { key: "range_20_max", label: "振幅≤", type: "pct", title: "过去 20 日高低振幅上限" },
       { key: "rv20_max", label: "RV20≤", type: "pct", title: "过去 20 日实现日波动率上限" },
       { key: "regime_filter", label: "状态开关", title: "因果市场状态过滤：dual_b45_ma60=广度+合成均线双开，ew_ma60=合成均线" },
@@ -1655,6 +1671,14 @@
       { key: "test_u_over_ul", label: "测u/(u+l)比", type: "pct", title: "仅统计先止盈/先止损的条件比例（剔除了超时单，非总胜率）" },
       { key: "all_pos_splits", label: "三段同正", type: "bool", title: "训练 / 验证 / 测试三段超额是否全为正（不代表毛均全正）" },
     ], "尚未运行蒙特卡洛挖掘：请在 Tab 08 点击「开始 10 万组挖掘」或命令行运行 hkrocket monte-carlo");
+
+    $("mcTopTable").querySelectorAll("[data-mc-apply]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.dataset.mcApply);
+        const row = shownTopRows[idx];
+        if (row) applyMcPresetToWatchlist(row);
+      });
+    });
 
     $("mcFrontierTable").innerHTML = tableHtml(frontier.slice(0, 50), [
       { key: "exit_label", label: "障碍" },
@@ -1772,11 +1796,204 @@
   }
 
   function candidatePriority(r) {
-    if (r.G_HYBRID_FRESH_IGNITION === true) return 0;
-    if (r.I_IGNITION_RANK_TOP5 === true) return 1;
-    if (r.F_PVB_40D_CLEAN === true) return 2;
-    if (r.D_A2I_RNG30_P2 === true) return 3;
-    return 4;
+    if (r.G_DUAL_RV6_H30_P50_S20 === true) return 0;
+    if (r.MC_2M_BRK10_P4_H30_P50_S20 === true) return 1;
+    if (r.G_HYBRID_FRESH_IGNITION === true) return 2;
+    if (r.I_IGNITION_RANK_TOP5 === true) return 3;
+    if (r.F_PVB_40D_CLEAN === true) return 4;
+    if (r.D_A2I_RNG30_P2 === true) return 5;
+    return 6;
+  }
+
+  function _normalizeMcPreset(row) {
+    const numOrNull = (v) => (v !== null && v !== undefined && v !== "" && Number.isFinite(Number(v))) ? Number(v) : null;
+    const strOrNull = (v) => {
+      if (v === null || v === undefined || v === "") return null;
+      const s = String(v).trim();
+      return (!s || s.toLowerCase() === "none" || s.toLowerCase() === "nan" || s.toLowerCase() === "null") ? null : s;
+    };
+    return {
+      source_tag: strOrNull(row.source_tag) || "mc_discovered",
+      exit_label: strOrNull(row.exit_label) || "—",
+      horizon: numOrNull(row.horizon),
+      profit_take: numOrNull(row.profit_take),
+      stop_loss: numOrNull(row.stop_loss),
+      lookback: numOrNull(row.lookback),
+      vr_mode: strOrNull(row.vr_mode) || "mean",
+      vr_min: numOrNull(row.vr_min),
+      ar_min: numOrNull(row.ar_min),
+      z_hkd: numOrNull(row.z_hkd),
+      active_days_min: numOrNull(row.active_days_min),
+      breakout_mode: strOrNull(row.breakout_mode),
+      close_pos_min: numOrNull(row.close_pos_min),
+      range_20_max: numOrNull(row.range_20_max),
+      persist_5d_min: numOrNull(row.persist_5d_min),
+      ret_5d_max: numOrNull(row.ret_5d_max),
+      ret_20d_min: numOrNull(row.ret_20d_min),
+      rv20_max: numOrNull(row.rv20_max),
+      regime_filter: strOrNull(row.regime_filter),
+      test_n: numOrNull(row.test_n),
+      test_gross_mean: numOrNull(row.test_gross_mean),
+      test_excess_gross: numOrNull(row.test_excess_gross),
+    };
+  }
+
+  function clearMcPreset(nextPreset = "all") {
+    state.activeMcPreset = null;
+    state.ignoreMcRegime = false;
+    state.watchPreset = nextPreset;
+    try { localStorage.removeItem(STORAGE_MC_PRESET_KEY); } catch (_) { /* ignore */ }
+    $("watchChips")?.querySelectorAll(".chip").forEach((x) => x.classList.toggle("active", x.dataset.preset === nextPreset));
+  }
+
+  function applyMcPresetToWatchlist(row) {
+    const preset = _normalizeMcPreset(row);
+    state.activeMcPreset = preset;
+    state.ignoreMcRegime = false;
+    state.watchPreset = "mc_custom";
+    saveJsonStorage(STORAGE_MC_PRESET_KEY, preset);
+
+    // Clear unrelated manual filters and mirror supported fields visibly in the filter panel.
+    ["searchCode", "boardFilter", "minAmount", "minVr", "minPersist", "maxRv20", "minDivYield", "maxPe", "maxPb", "minMcap", "maxMcap", "maxLot"].forEach((id) => {
+      if ($(id)) $(id).value = "";
+    });
+    if ($("hideWarnings")) $("hideWarnings").checked = false;
+    if ($("onlyProfitable")) $("onlyProfitable").checked = false;
+    if ($("minAmount") && isFiniteNum(preset.z_hkd)) $("minAmount").value = String(preset.z_hkd);
+    if ($("minVr") && isFiniteNum(preset.vr_min) && preset.lookback === 20 && preset.vr_mode !== "median") $("minVr").value = String(preset.vr_min);
+    if ($("minPersist") && isFiniteNum(preset.persist_5d_min) && preset.persist_5d_min > 0) $("minPersist").value = String(preset.persist_5d_min);
+    if ($("maxRv20") && isFiniteNum(preset.rv20_max)) $("maxRv20").value = String(Number((preset.rv20_max * 100).toFixed(2)));
+    $("watchChips")?.querySelectorAll(".chip").forEach((x) => x.classList.remove("active"));
+
+    activateTab("watchlist");
+    renderWatchlist();
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    toast(`已载入参数：${preset.exit_label}${isFiniteNum(preset.z_hkd) ? ` · 成交额≥${fmtHkd(preset.z_hkd)}` : ""}`);
+  }
+
+  function rowMatchesMcPreset(r, preset, ignoreRegime, missingCols) {
+    const hasCol = (k) => Object.prototype.hasOwnProperty.call(r, k);
+    if (isFiniteNum(preset.z_hkd) && !(isFiniteNum(r.amount) && r.amount >= preset.z_hkd)) return false;
+    if (isFiniteNum(preset.active_days_min)) {
+      if (!hasCol("active_days_20")) missingCols.add("active_days_20");
+      else if (!(isFiniteNum(r.active_days_20) && r.active_days_20 >= preset.active_days_min)) return false;
+    }
+    const lb = preset.lookback || 20;
+    const vrCol = `vr${lb}_${preset.vr_mode === "median" ? "med" : "mean"}`;
+    if (isFiniteNum(preset.vr_min)) {
+      if (!hasCol(vrCol)) missingCols.add(vrCol);
+      else if (!(isFiniteNum(r[vrCol]) && r[vrCol] >= preset.vr_min)) return false;
+    }
+    const arCol = `ar${lb}_med`;
+    if (isFiniteNum(preset.ar_min)) {
+      if (!hasCol(arCol)) missingCols.add(arCol);
+      else if (!(isFiniteNum(r[arCol]) && r[arCol] >= preset.ar_min)) return false;
+    }
+    if (preset.breakout_mode && preset.breakout_mode !== "none") {
+      if (preset.breakout_mode === "brk_10" || preset.breakout_mode === "brk_20" || preset.breakout_mode === "brk_40") {
+        const bCol = `breakout_${preset.breakout_mode.split("_")[1]}`;
+        if (!hasCol(bCol)) missingCols.add(bCol);
+        else if (r[bCol] !== true) return false;
+      } else if (preset.breakout_mode === "near_brk_10") {
+        if (!hasCol("tr_close") || !hasCol("high_max_10_prev")) missingCols.add("tr_close/high_max_10_prev");
+        else if (!(isFiniteNum(r.tr_close) && isFiniteNum(r.high_max_10_prev) && r.high_max_10_prev > 0 && r.tr_close >= 0.95 * r.high_max_10_prev)) return false;
+      }
+    }
+    if (isFiniteNum(preset.close_pos_min)) {
+      if (!hasCol("close_pos")) missingCols.add("close_pos");
+      else if (!(isFiniteNum(r.close_pos) && r.close_pos >= preset.close_pos_min)) return false;
+    }
+    if (isFiniteNum(preset.range_20_max)) {
+      if (!hasCol("range_20_prev")) missingCols.add("range_20_prev");
+      else if (!(isFiniteNum(r.range_20_prev) && r.range_20_prev <= preset.range_20_max)) return false;
+    }
+    if (isFiniteNum(preset.persist_5d_min) && preset.persist_5d_min > 0) {
+      if (!hasCol("persist_amt_5d")) missingCols.add("persist_amt_5d");
+      else if (!(isFiniteNum(r.persist_amt_5d) && r.persist_amt_5d >= preset.persist_5d_min)) return false;
+    }
+    if (isFiniteNum(preset.ret_5d_max)) {
+      if (!hasCol("ret_5d")) missingCols.add("ret_5d");
+      else if (!(isFiniteNum(r.ret_5d) && r.ret_5d <= preset.ret_5d_max)) return false;
+    }
+    if (isFiniteNum(preset.ret_20d_min)) {
+      if (!hasCol("ret_20d")) missingCols.add("ret_20d");
+      else if (!(isFiniteNum(r.ret_20d) && r.ret_20d >= preset.ret_20d_min)) return false;
+    }
+    if (isFiniteNum(preset.rv20_max)) {
+      if (!hasCol("rv_20_prev")) missingCols.add("rv_20_prev");
+      else if (!(isFiniteNum(r.rv_20_prev) && r.rv_20_prev <= preset.rv20_max)) return false;
+    }
+    if (preset.regime_filter && preset.regime_filter !== "none" && !ignoreRegime) {
+      if (preset.regime_filter === "dual_b45_ma60") {
+        if (!hasCol("regime_on_dual")) missingCols.add("regime_on_dual");
+        else if (r.regime_on_dual !== true) return false;
+      } else if (preset.regime_filter === "ew_ma60") {
+        if (!hasCol("regime_ew_ma60")) missingCols.add("regime_ew_ma60");
+        else if (r.regime_ew_ma60 !== true) return false;
+      } else if (preset.regime_filter === "breadth_40") {
+        if (!hasCol("mkt_breadth_above_ma20")) missingCols.add("mkt_breadth_above_ma20");
+        else if (!(isFiniteNum(r.mkt_breadth_above_ma20) && r.mkt_breadth_above_ma20 >= 0.40)) return false;
+      } else if (preset.regime_filter === "breadth_50") {
+        if (!hasCol("mkt_breadth_above_ma20")) missingCols.add("mkt_breadth_above_ma20");
+        else if (!(isFiniteNum(r.mkt_breadth_above_ma20) && r.mkt_breadth_above_ma20 >= 0.50)) return false;
+      }
+    }
+    return true;
+  }
+
+  function renderActiveMcBanner(all, missingCols) {
+    const el = $("activeMcBanner");
+    if (!el) return;
+    const p = state.activeMcPreset;
+    if (state.watchPreset !== "mc_custom" || !p) {
+      el.classList.add("hidden");
+      el.innerHTML = "";
+      return;
+    }
+    const chips = [
+      `<span class="badge badge-purple">已应用蒙特卡洛参数</span>`,
+      `<span class="mc-param-chip">退出 ${esc(p.exit_label)}</span>`,
+    ];
+    if (isFiniteNum(p.z_hkd)) chips.push(`<span class="mc-param-chip ${p.z_hkd < 1_000_000 ? "warn" : ""}">成交额≥${esc(fmtHkd(p.z_hkd))}${p.z_hkd < 1_000_000 ? " (低流动性)" : ""}</span>`);
+    if (isFiniteNum(p.lookback)) chips.push(`<span class="mc-param-chip">回看${p.lookback}日/${esc(p.vr_mode)}</span>`);
+    if (isFiniteNum(p.vr_min)) chips.push(`<span class="mc-param-chip">VR≥${p.vr_min}</span>`);
+    if (isFiniteNum(p.ar_min)) chips.push(`<span class="mc-param-chip">AR≥${p.ar_min}</span>`);
+    if (p.breakout_mode && p.breakout_mode !== "none") chips.push(`<span class="mc-param-chip">突破 ${esc(p.breakout_mode)}</span>`);
+    if (isFiniteNum(p.persist_5d_min) && p.persist_5d_min > 0) chips.push(`<span class="mc-param-chip">5日≥${p.persist_5d_min}天</span>`);
+    if (isFiniteNum(p.ret_5d_max)) chips.push(`<span class="mc-param-chip">5日涨≤${(p.ret_5d_max * 100).toFixed(0)}%</span>`);
+    if (isFiniteNum(p.range_20_max)) chips.push(`<span class="mc-param-chip">振幅≤${(p.range_20_max * 100).toFixed(0)}%</span>`);
+    if (isFiniteNum(p.rv20_max)) chips.push(`<span class="mc-param-chip">RV20≤${(p.rv20_max * 100).toFixed(1)}%</span>`);
+    if (isFiniteNum(p.active_days_min)) chips.push(`<span class="mc-param-chip">活跃≥${p.active_days_min}天</span>`);
+    if (p.regime_filter && p.regime_filter !== "none") chips.push(`<span class="mc-param-chip">开关 ${esc(p.regime_filter)}</span>`);
+    if (isFiniteNum(p.test_gross_mean)) chips.push(`<span class="mc-param-chip">历史测毛均 ${esc(fmtPct(p.test_gross_mean, 2, true))}</span>`);
+    if (missingCols.size) {
+      chips.push(`<span class="mc-param-chip warn">当前文件缺列: ${esc([...missingCols].join(", "))}（请先点「秒级刷新扫描」）</span>`);
+    }
+    if (state.watchSource === "daily_scan_latest.csv") {
+      chips.push(`<span class="muted small">提示：仅在已触发扫描池内匹配，宽松条件可切换「全市场研究候选池」</span>`);
+    }
+
+    const latestReg = all[0];
+    const regOff = p.regime_filter && p.regime_filter !== "none" && latestReg && (
+      (p.regime_filter === "dual_b45_ma60" && latestReg.regime_on_dual === false)
+      || (p.regime_filter === "ew_ma60" && latestReg.regime_ew_ma60 === false)
+      || (p.regime_filter === "breadth_40" && isFiniteNum(latestReg.mkt_breadth_above_ma20) && latestReg.mkt_breadth_above_ma20 < 0.40)
+      || (p.regime_filter === "breadth_50" && isFiniteNum(latestReg.mkt_breadth_above_ma20) && latestReg.mkt_breadth_above_ma20 < 0.50)
+    );
+    const regToggleBtn = (p.regime_filter && p.regime_filter !== "none" && (regOff || state.ignoreMcRegime))
+      ? `<button class="btn btn-quiet" id="toggleMcRegimeBtn">${state.ignoreMcRegime ? "恢复严格开关" : "忽略今日开关预览 (当前 OFF)"}</button>`
+      : "";
+
+    el.classList.remove("hidden");
+    el.innerHTML = `<div class="mc-meta">${chips.join("")}</div>${regToggleBtn}<button class="btn btn-quiet" id="clearMcPresetBtn">清除参数</button>`;
+    $("clearMcPresetBtn")?.addEventListener("click", () => {
+      clearMcPreset("all");
+      renderWatchlist();
+    });
+    $("toggleMcRegimeBtn")?.addEventListener("click", () => {
+      state.ignoreMcRegime = !state.ignoreMcRegime;
+      renderWatchlist();
+    });
   }
 
   function parseOptionalFilterNum(id) {
@@ -1916,9 +2133,15 @@
     const hideWarn = Boolean($("hideWarnings")?.checked);
     const onlyProf = Boolean($("onlyProfitable")?.checked);
 
+    const missingMcCols = new Set();
     const filtered = sortWatchRows(all.filter((r) => {
-      if (state.watchPreset === "clean" && hasAnyWarning(r)) return false;
-      if (state.watchPreset !== "all" && state.watchPreset !== "clean" && r[state.watchPreset] !== true) return false;
+      if (state.watchPreset === "mc_custom" && state.activeMcPreset) {
+        if (!rowMatchesMcPreset(r, state.activeMcPreset, state.ignoreMcRegime, missingMcCols)) return false;
+      } else if (state.watchPreset === "clean" && hasAnyWarning(r)) {
+        return false;
+      } else if (state.watchPreset !== "all" && state.watchPreset !== "clean" && r[state.watchPreset] !== true) {
+        return false;
+      }
       if (q) {
         const hay = `${r.stock_code || ""} ${r.name_zh || ""} ${r.name_en || ""}`.toLowerCase();
         if (!hay.includes(q)) return false;
@@ -1939,6 +2162,10 @@
       if (hideWarn && hasAnyWarning(r)) return false;
       return true;
     }));
+    renderActiveMcBanner(all, missingMcCols);
+    $("watchChips")?.querySelectorAll(".chip").forEach((x) => {
+      x.classList.toggle("active", state.watchPreset !== "mc_custom" && x.dataset.preset === state.watchPreset);
+    });
 
     $("watchCount").textContent = `${filtered.length} / ${all.length} 个候选`;
 
@@ -1965,7 +2192,11 @@
         key: "G_HYBRID_FRESH_IGNITION",
         label: "触发策略",
         render: (_, r) => {
-          const pills = ["G_HYBRID_FRESH_IGNITION", "I_IGNITION_RANK_TOP5", "J_IGNITION_RANK_TOP10", "F_PVB_40D_CLEAN", "F_CALM_POOL", "D_A2I_RNG30_P2", "C_PVB_20D"]
+          const pills = [
+            "G_DUAL_RV6_H30_P50_S20", "MC_2M_BRK10_P4_H30_P50_S20",
+            "G_HYBRID_FRESH_IGNITION", "I_IGNITION_RANK_TOP5", "J_IGNITION_RANK_TOP10",
+            "F_PVB_40D_CLEAN", "F_CALM_POOL", "D_A2I_RNG30_P2", "C_PVB_20D",
+          ]
             .filter((k) => r[k] === true)
             .map(rulePill)
             .join("");
@@ -2081,18 +2312,31 @@
       { key: "avg_entry_gap_pct", label: "平均跳空", type: "spct" },
     ], "暂无自动纸面汇总（点击「⚡ 秒级刷新扫描」或「预热回放 40 日」）");
 
-    const recent = [...led].sort((a, b) => String(b.signal_date || "").localeCompare(String(a.signal_date || ""))).slice(0, 80);
+    const recent = [...led].sort((a, b) => String(b.signal_date || "").localeCompare(String(a.signal_date || "")) || Number(a.horizon || 20) - Number(b.horizon || 20)).slice(0, 100);
     $("autoPaperTable").innerHTML = tableHtml(recent, [
       { key: "signal_date", label: "信号日" },
       { key: "stock_code", label: "代码 / 名称(雪球)", render: (v) => `<span class="table-code">${esc(v)}</span> ${xueqiuLinkHtml(v, state.fundamentals[v]?.name_zh || "雪球")}` },
       { key: "record_mode", label: "模式" },
       { key: "rules_triggered", label: "触发规则" },
+      {
+        key: "horizon",
+        label: "障碍",
+        title: "该行结算使用的持有期 / 止盈 / 止损",
+        render: (_, r) => {
+          const h = isFiniteNum(r.horizon) ? `${r.horizon}d` : "—";
+          const pt = isFiniteNum(r.profit_take) ? `+${Math.round(r.profit_take * 100)}` : "—";
+          const sl = isFiniteNum(r.stop_loss) ? `${Math.round(r.stop_loss * 100)}` : "—";
+          const cls = isFiniteNum(r.horizon) && r.horizon >= 30 ? "badge-warning" : "badge-blue";
+          return `<span class="badge ${cls}">${esc(`${h} ${pt}/${sl}`)}</span>`;
+        },
+      },
       { key: "entry_date", label: "入场日" },
       { key: "entry_raw_open", label: "入场开盘", type: "num2" },
       { key: "entry_gap_pct", label: "跳空", type: "spct" },
       { key: "elapsed_sessions", label: "已历日", type: "int" },
       { key: "ret_5d_fwd", label: "5日", type: "spct" },
       { key: "ret_10d_fwd", label: "10日", type: "spct" },
+      { key: "ret_30d_fwd", label: "30日", type: "spct" },
       { key: "latest_ret", label: "最新毛收益", type: "spct", cls: (v) => isFiniteNum(v) ? (v >= 0 ? "pos" : "neg") : "neutral" },
       { key: "mfe_so_far", label: "MFE", type: "spct" },
       { key: "mae_so_far", label: "MAE", type: "spct" },
@@ -2391,8 +2635,7 @@
     });
     $("watchChips")?.querySelectorAll(".chip").forEach((ch) => {
       ch.addEventListener("click", () => {
-        state.watchPreset = ch.dataset.preset;
-        $("watchChips").querySelectorAll(".chip").forEach((x) => x.classList.toggle("active", x === ch));
+        clearMcPreset(ch.dataset.preset);
         renderWatchlist();
       });
     });
@@ -2404,9 +2647,8 @@
       ["searchCode", "boardFilter", "minAmount", "minVr", "minPersist", "maxRv20", "minDivYield", "maxPe", "maxPb", "minMcap", "maxMcap", "maxLot"].forEach((id) => { if ($(id)) $(id).value = ""; });
       if ($("hideWarnings")) $("hideWarnings").checked = false;
       if ($("onlyProfitable")) $("onlyProfitable").checked = false;
-      state.watchPreset = "all";
+      clearMcPreset("all");
       state.watchSort = { key: "default", dir: "desc" };
-      $("watchChips")?.querySelectorAll(".chip").forEach((x) => x.classList.toggle("active", x.dataset.preset === "all"));
       renderWatchlist();
     });
     $("refreshFundamentalsBtn")?.addEventListener("click", () => {
@@ -2419,7 +2661,7 @@
     $("exportSelected")?.addEventListener("click", () => {
       const rows = getCandidateRows().filter((r) => state.selectedCodes.has(r.stock_code)).map(enrichRowWithFundamentals);
       if (!rows.length) { toast("请先勾选候选股"); return; }
-      const cols = ["stock_code", "name_zh", "trade_date", "board", "raw_close", "amount", "pe_ttm", "pb", "dividend_yield_pct", "market_cap_hkd_yi", "vr20_mean", "ar20_med", "persist_amt_5d", "rv_20_prev", "ca_prev_5s", "G_HYBRID_FRESH_IGNITION", "I_IGNITION_RANK_TOP5", "F_PVB_40D_CLEAN", "xueqiu_url"];
+      const cols = ["stock_code", "name_zh", "trade_date", "board", "raw_close", "amount", "pe_ttm", "pb", "dividend_yield_pct", "market_cap_hkd_yi", "vr20_mean", "ar20_med", "persist_amt_5d", "rv_20_prev", "ca_prev_5s", "G_DUAL_RV6_H30_P50_S20", "MC_2M_BRK10_P4_H30_P50_S20", "G_HYBRID_FRESH_IGNITION", "I_IGNITION_RANK_TOP5", "F_PVB_40D_CLEAN", "xueqiu_url"];
       downloadCsv("selected_candidates.csv", cols, rows);
     });
     $("addSelectedPaper")?.addEventListener("click", async () => {
