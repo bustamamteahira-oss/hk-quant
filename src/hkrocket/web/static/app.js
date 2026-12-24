@@ -112,7 +112,7 @@
     "board", "win_cov_20_status", "rule", "scope", "scope_note", "tier", "rv20_tier",
     "tr_status", "slice", "evaluation_scope", "score_version", "filter", "vr_mode",
     "config", "selector", "regime_filter", "regime_state", "pool_scope", "record_mode",
-    "rules_triggered", "entry_status", "tb_status",
+    "rules_triggered", "fresh_rules", "hit_reason", "entry_status", "tb_status",
     "source_tag", "exit_label", "breakout_mode", "regime_filter", "param", "value", "params_json",
     "xy_label", "liquidity_tier", "rule_desc", "best_liq1m_rule_desc",
   ]);
@@ -139,6 +139,8 @@
     watchPreset: loadJsonStorage(STORAGE_MC_PRESET_KEY, null) ? "mc_custom" : "all",
     watchSource: "daily_scan_latest.csv",
     watchSort: { key: "default", dir: "desc" },
+    ledPage: 1,
+    ledFilteredRows: [],
     fundamentals: {},
     fundLoading: false,
     fundAttempted: new Set(),
@@ -310,6 +312,36 @@
     const hit = map[st];
     if (!hit) return esc(st || "—");
     return hit[1] ? `<span class="badge ${hit[1]}" title="${esc(st)}">${esc(hit[0])}</span>` : `<span class="badge" title="${esc(st)}">${esc(hit[0])}</span>`;
+  }
+
+  function buildHitReasonFallback(r, rulesOverride) {
+    if (r.hit_reason && String(r.hit_reason).trim()) return String(r.hit_reason).trim();
+    const rules = rulesOverride || String(r.rules_triggered || "").split("|").filter(Boolean);
+    const amt = isFiniteNum(r.amount) ? r.amount : (isFiniteNum(r.amount_sig) ? r.amount_sig : null);
+    const amtS = amt !== null ? `${Math.round(amt / 1e4)}万` : "—";
+    const vr5S = isFiniteNum(r.vr5_mean) ? `${r.vr5_mean.toFixed(1)}倍` : "—";
+    const vr20S = isFiniteNum(r.vr20_mean) ? `${r.vr20_mean.toFixed(1)}倍` : "—";
+    const ar5S = isFiniteNum(r.ar5_med) ? `${r.ar5_med.toFixed(1)}倍` : "—";
+    const p5S = isFiniteNum(r.persist_amt_5d) ? `${Math.round(r.persist_amt_5d)}天` : "—";
+    const cpS = isFiniteNum(r.close_pos) ? `${Math.round(r.close_pos * 100)}%` : "—";
+    const rvS = isFiniteNum(r.rv_20_prev) ? `${(r.rv_20_prev * 100).toFixed(1)}%` : "—";
+    const brS = isFiniteNum(r.mkt_breadth_above_ma20) ? `${Math.round(r.mkt_breadth_above_ma20 * 100)}%` : "—";
+    const ret5 = isFiniteNum(r.ret_5d) ? r.ret_5d : (isFiniteNum(r.ret_5d_sig) ? r.ret_5d_sig : null);
+    const ret5S = ret5 !== null ? `${ret5 >= 0 ? "+" : ""}${(ret5 * 100).toFixed(1)}%` : "—";
+    const ret20 = isFiniteNum(r.ret_20d) ? r.ret_20d : (isFiniteNum(r.ret_20d_sig) ? r.ret_20d_sig : null);
+    const ret20S = ret20 !== null ? `${ret20 >= 0 ? "+" : ""}${(ret20 * 100).toFixed(1)}%` : "—";
+    const cleanS = (r.ca_prev_5s === true || r.is_post_resume === true) ? "含复牌或近5日公告" : "无复牌/公告";
+    const out = [];
+    rules.forEach((rn) => {
+      if (rn === "TOUCH_10D_P15_VR5_P3") out.push(`【10天冲+15%】成交额${amtS}(≥200万) · 5日量比${vr5S}(≥5) · 5日额比${ar5S}(≥3) · 突破40日高 · 收盘位置${cpS}(≥80%) · 5日内${p5S}放量(≥3) · 市场MA20占比${brS}(≥40%) · ${cleanS}`);
+      else if (rn === "TOUCH_15D_P15_VR4_P4") out.push(`【15天冲+15%】成交额${amtS}(≥100万) · 5日量比${vr5S}(≥4) · 收盘位置${cpS}(≥70%) · 5日内${p5S}放量(≥4) · 20日涨${ret20S}(≥+5%)`);
+      else if (rn === "TOUCH_15D_P30_VR5_P4") out.push(`【15天冲+30%】成交额${amtS}(≥300万) · 20日量比${vr20S}(≥5) · 突破40日高 · 5日内${p5S}放量(≥4) · ${cleanS}`);
+      else if (rn === "G_DUAL_RV6_H30_P50_S20") out.push(`【稳健30天】成交额${amtS} · 20日量比${vr20S} · 波动率${rvS}(<6%) · 5日涨${ret5S}(≤35%) · 5日内${p5S}放量`);
+      else if (rn === "MC_2M_BRK10_P4_H30_P50_S20") out.push(`【200万30天】成交额${amtS}(≥200万) · 突破10日高 · 5日内${p5S}放量(≥4) · 5日涨${ret5S}(≤25%)`);
+      else if (rn === "G_HYBRID_FRESH_IGNITION") out.push(`【主推20天】成交额${amtS} · 20日量比${vr20S} · 突破40日高 · 收盘位置${cpS}(≥70%) · 5日内${p5S}放量(≥3)`);
+      else out.push(RULE_META[rn]?.name || rn);
+    });
+    return out.length ? out.join("；") : "—";
   }
 
   function parseCsv(text) {
@@ -858,6 +890,7 @@
     $("opsOfflineWarn").classList.toggle("hidden", state.backendOnline);
     $("quickScanBtn").classList.toggle("hidden", !state.backendOnline);
     $("refreshFundamentalsBtn")?.classList.toggle("hidden", !state.backendOnline);
+    $("backfillDaysSelect")?.classList.toggle("hidden", !state.backendOnline);
     $("backfill40Btn").classList.toggle("hidden", !state.backendOnline);
     $("notesSyncTag").textContent = state.backendOnline ? "备注自动同步至本地 JSON" : "备注保存在浏览器 localStorage";
     document.querySelectorAll("[data-job]").forEach((btn) => {
@@ -2454,6 +2487,20 @@
       { key: "ret_5d", label: "5日涨跌", type: "spct", sortable: true },
       { key: "ca_prev_5s", label: "风险提示", render: (_, r) => warningBadges(r) },
       {
+        key: "hit_reason",
+        label: "触发原因明细",
+        render: (_, r) => {
+          const hitRules = [
+            "TOUCH_10D_P15_VR5_P3", "TOUCH_15D_P15_VR4_P4", "TOUCH_15D_P30_VR5_P4",
+            "G_DUAL_RV6_H30_P50_S20", "MC_2M_BRK10_P4_H30_P50_S20",
+            "G_HYBRID_FRESH_IGNITION", "I_IGNITION_RANK_TOP5", "J_IGNITION_RANK_TOP10",
+            "F_PVB_40D_CLEAN", "D_A2I_RNG30_P2", "C_PVB_20D",
+          ].filter((k) => r[k] === true);
+          const txt = buildHitReasonFallback(r, hitRules);
+          return `<div class="reason-cell" title="${esc(txt)}">${esc(txt)}</div>`;
+        },
+      },
+      {
         key: "stock_code",
         label: "备注",
         render: (v) => `<input class="note-input" data-note-key="${esc(v)}" value="${esc(state.notes[v] || "")}" placeholder="添加观察备注">`,
@@ -2547,13 +2594,105 @@
       { key: "closed_gross_ret_mean", label: "已结平均毛收益", type: "spct", cls: (v) => isFiniteNum(v) ? (v >= 0 ? "pos" : "neg") : "neutral" },
       { key: "open_unrealized_ret_mean", label: "持仓平均浮盈", type: "spct" },
       { key: "avg_entry_gap_pct", label: "次日平均高开", type: "spct" },
-    ], "暂无自动纸面汇总（点击「⚡ 秒级刷新扫描 + 更新台账」或「预热回放 40 日」）");
+    ], "暂无自动纸面汇总（点击「⚡ 秒级刷新扫描 + 更新台账」或「回填历史并重算走势」）");
 
-    const recent = [...led].sort((a, b) => String(b.signal_date || "").localeCompare(String(a.signal_date || "")) || Number(a.horizon || 20) - Number(b.horizon || 20)).slice(0, 100);
-    $("autoPaperTable").innerHTML = tableHtml(recent, [
-      { key: "signal_date", label: "信号日" },
-      { key: "stock_code", label: "代码 / 名称(雪球)", render: (v) => `<span class="table-code">${esc(v)}</span> ${xueqiuLinkHtml(v, state.fundamentals[v]?.name_zh || "雪球")}` },
+    const fRule = $("ledRuleFilter")?.value || "";
+    const fMode = $("ledModeFilter")?.value || "";
+    const fFresh = $("ledFreshFilter")?.value || "";
+    const fStatus = $("ledStatusFilter")?.value || "";
+    const fStart = $("ledStartDate")?.value || "";
+    const fEnd = $("ledEndDate")?.value || "";
+    const fQuery = ($("ledSearch")?.value || "").trim().toLowerCase();
+    const pageSize = Number($("ledPageSize")?.value || 0);
+
+    const enrichedAll = led.map((r) => {
+      const f = state.fundamentals[r.stock_code] || {};
+      const reason = buildHitReasonFallback(r);
+      return { ...r, name_zh: f.name_zh || "", _reason_display: reason };
+    });
+
+    const filtered = enrichedAll
+      .filter((r) => {
+        const trigSet = String(r.rules_triggered || "").split("|").filter(Boolean);
+        const freshSet = String(r.fresh_rules || "").split("|").filter(Boolean);
+        if (fRule && !trigSet.includes(fRule)) return false;
+        if (fMode && r.record_mode !== fMode) return false;
+        if (fFresh === "fresh") {
+          if (fRule) {
+            if (!freshSet.includes(fRule)) return false;
+          } else if (r.in_cooldown_10s === true) {
+            return false;
+          }
+        }
+        if (fStatus === "touched_target") {
+          if (r.upper_hit_any_so_far !== true) return false;
+        } else if (fStatus && r.tb_status !== fStatus) {
+          return false;
+        }
+        const sd = String(r.signal_date || "");
+        if (fStart && sd < fStart) return false;
+        if (fEnd && sd > fEnd) return false;
+        if (fQuery) {
+          const hay = `${r.stock_code || ""} ${r.name_zh || ""} ${r._reason_display || ""} ${r.rules_triggered || ""}`.toLowerCase();
+          if (!hay.includes(fQuery)) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => String(b.signal_date || "").localeCompare(String(a.signal_date || "")) || Number(a.horizon || 20) - Number(b.horizon || 20) || String(a.stock_code || "").localeCompare(String(b.stock_code || "")));
+
+    state.ledFilteredRows = filtered;
+
+    // Live verification stats for the exact filtered slice.
+    const liveCnt = filtered.filter((r) => r.record_mode === "live_recorded").length;
+    const replayCnt = filtered.filter((r) => r.record_mode === "seeded_replay").length;
+    const closedStatuses = new Set(["complete_upper_hit", "complete_lower_hit", "complete_ambiguous_same_day", "complete_timeout"]);
+    const closedRows = filtered.filter((r) => closedStatuses.has(r.tb_status));
+    const touchedBase = filtered.filter((r) => r.entry_date && r.tb_status !== "pending_entry");
+    const touchedHit = touchedBase.filter((r) => r.upper_hit_any_so_far === true).length;
+    const uCnt = filtered.filter((r) => r.tb_status === "complete_upper_hit").length;
+    const lCnt = filtered.filter((r) => r.tb_status === "complete_lower_hit").length;
+    const tCnt = filtered.filter((r) => r.tb_status === "complete_timeout").length;
+    const retVals = closedRows.map((r) => r.tb_exit_ret).filter(isFiniteNum);
+    const meanRet = retVals.length ? retVals.reduce((s, v) => s + v, 0) / retVals.length : null;
+    const statsEl = $("autoPaperFilterStats");
+    if (statsEl) {
+      statsEl.innerHTML = [
+        `当前显示 <b>${filtered.length}</b> / ${led.length} 条`,
+        `（实盘前向 <b>${liveCnt}</b> · 历史回放 <b>${replayCnt}</b>）`,
+        `已结算 <b>${closedRows.length}</b> 条`,
+        `期间曾摸目标 <b>${touchedBase.length ? `${((touchedHit / touchedBase.length) * 100).toFixed(1)}%` : "—"}</b> (${touchedHit}/${touchedBase.length})`,
+        `止盈 <b>${uCnt}</b> / 止损 <b>${lCnt}</b> / 到期 <b>${tCnt}</b>`,
+        `已结平均毛收益 <b class="${isFiniteNum(meanRet) ? (meanRet >= 0 ? "pos" : "neg") : ""}">${isFiniteNum(meanRet) ? fmtPct(meanRet, 2, true) : "—"}</b>`,
+        `<span class="muted">（纯毛收益，不含税费滑点）</span>`,
+      ].join(" · ");
+    }
+
+    let pageRows = filtered;
+    const pagerEl = $("ledPager");
+    if (pageSize > 0 && filtered.length > pageSize) {
+      const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+      state.ledPage = Math.min(Math.max(1, state.ledPage), totalPages);
+      const startIdx = (state.ledPage - 1) * pageSize;
+      pageRows = filtered.slice(startIdx, startIdx + pageSize);
+      pagerEl?.classList.remove("hidden");
+      if ($("ledPageInfo")) $("ledPageInfo").textContent = `第 ${state.ledPage} / ${totalPages} 页（共 ${filtered.length} 条）`;
+      if ($("ledPrevBtn")) $("ledPrevBtn").disabled = state.ledPage <= 1;
+      if ($("ledNextBtn")) $("ledNextBtn").disabled = state.ledPage >= totalPages;
+    } else {
+      state.ledPage = 1;
+      pagerEl?.classList.add("hidden");
+    }
+
+    $("autoPaperTable").innerHTML = tableHtml(pageRows, [
+      { key: "signal_date", label: "挖出日期" },
+      { key: "stock_code", label: "代码 / 名称(雪球)", render: (v, r) => `<span class="table-code">${esc(v)}</span> ${xueqiuLinkHtml(v, r.name_zh || "雪球")}` },
       { key: "record_mode", label: "来源", render: (v) => formatRecordMode(v) },
+      {
+        key: "in_cooldown_10s",
+        label: "去重",
+        title: "同一只股票同一策略 10 个交易日内重复触发时标记为冷却重复",
+        render: (v) => v === true ? `<span class="badge">冷却重复</span>` : `<span class="badge badge-good">新信号</span>`,
+      },
       {
         key: "rules_triggered",
         label: "触发策略",
@@ -2574,18 +2713,32 @@
           return `<span class="badge ${cls}">${esc(`${h} ${pt}/${sl}`)}</span>`;
         },
       },
+      {
+        key: "_reason_display",
+        label: "命中原因明细（实际值 vs 门槛）",
+        render: (v) => `<div class="reason-cell" title="${esc(v)}">${esc(v || "—")}</div>`,
+      },
       { key: "entry_date", label: "次日入场" },
       { key: "entry_raw_open", label: "入场开盘价", type: "num2" },
       { key: "entry_gap_pct", label: "开盘跳空", type: "spct" },
-      { key: "elapsed_sessions", label: "已持有天", type: "int" },
+      { key: "elapsed_sessions", label: "已持天", type: "int" },
+      { key: "ret_3d_fwd", label: "3日涨跌", type: "spct" },
       { key: "ret_5d_fwd", label: "5日涨跌", type: "spct" },
       { key: "ret_10d_fwd", label: "10日涨跌", type: "spct" },
+      { key: "ret_20d_fwd", label: "20日涨跌", type: "spct" },
       { key: "ret_30d_fwd", label: "30日涨跌", type: "spct" },
-      { key: "latest_ret", label: "最新毛收益", type: "spct", cls: (v) => isFiniteNum(v) ? (v >= 0 ? "pos" : "neg") : "neutral" },
-      { key: "mfe_so_far", label: "期间最高", type: "spct", title: "入场以来盘中最大涨幅（MFE）" },
-      { key: "mae_so_far", label: "期间最差", type: "spct", title: "入场以来盘中最大回撤（MAE）" },
+      { key: "mfe_so_far", label: "期间最高涨", type: "spct", title: "入场以来盘中最大涨幅（MFE）" },
+      { key: "mae_so_far", label: "期间最大跌", type: "spct", title: "入场以来盘中最大回撤（MAE）" },
+      {
+        key: "upper_hit_any_so_far",
+        label: "曾摸目标",
+        title: "持有期内盘中是否曾经触及过目标涨幅（即使此前先跌破过止损）",
+        render: (v) => v === true ? `<span class="badge badge-good">是</span>` : `<span class="muted">否</span>`,
+      },
       { key: "tb_status", label: "结算状态", render: (v) => formatTbStatus(v) },
-    ], "暂无 paper_track_ledger.csv 记录");
+      { key: "tb_exit_date", label: "结算日" },
+      { key: "tb_exit_ret", label: "结算毛收益", type: "spct", cls: (v) => isFiniteNum(v) ? (v >= 0 ? "pos" : "neg") : "neutral" },
+    ], "暂无符合筛选条件的记录（可点右上角「回填历史并重算走势」拉取近 120 / 250 / 500 天历史）");
   }
 
   function renderManualPaper() {
@@ -2935,9 +3088,49 @@
       toast(`已加入 ${rows.length} 条手工观察`);
     });
     $("exportAutoPaper")?.addEventListener("click", () => {
-      const rows = state.dailyData["paper_track_ledger.csv"] || [];
-      if (!rows.length) { toast("暂无自动台账数据"); return; }
-      downloadCsv("paper_track_ledger.csv", Object.keys(rows[0]), rows);
+      const srcRows = state.ledFilteredRows || [];
+      if (!srcRows.length) { toast("当前筛选暂无可导出记录"); return; }
+      const exportRows = srcRows.map((r) => {
+        const copy = { ...r, hit_reason: r._reason_display || r.hit_reason || "" };
+        delete copy._reason_display;
+        return copy;
+      });
+      const prefCols = [
+        "signal_date", "stock_code", "name_zh", "record_mode", "in_cooldown_10s",
+        "rules_triggered", "horizon", "profit_take", "stop_loss", "hit_reason",
+        "entry_date", "entry_raw_open", "entry_gap_pct", "elapsed_sessions",
+        "ret_3d_fwd", "ret_5d_fwd", "ret_10d_fwd", "ret_20d_fwd", "ret_30d_fwd",
+        "mfe_so_far", "mae_so_far", "upper_hit_any_so_far",
+        "tb_status", "tb_exit_date", "tb_exit_ret",
+      ];
+      const extraCols = Object.keys(exportRows[0]).filter((c) => !prefCols.includes(c));
+      downloadCsv("paper_track_ledger_filtered.csv", [...prefCols, ...extraCols], exportRows);
+    });
+    ["ledRuleFilter", "ledModeFilter", "ledFreshFilter", "ledStatusFilter", "ledStartDate", "ledEndDate", "ledPageSize"].forEach((id) => {
+      $(id)?.addEventListener("change", () => {
+        state.ledPage = 1;
+        renderAutoPaper();
+      });
+    });
+    $("ledSearch")?.addEventListener("input", () => {
+      state.ledPage = 1;
+      renderAutoPaper();
+    });
+    $("ledPrevBtn")?.addEventListener("click", () => {
+      state.ledPage = Math.max(1, state.ledPage - 1);
+      renderAutoPaper();
+    });
+    $("ledNextBtn")?.addEventListener("click", () => {
+      state.ledPage += 1;
+      renderAutoPaper();
+    });
+    $("ledResetBtn")?.addEventListener("click", () => {
+      ["ledRuleFilter", "ledModeFilter", "ledFreshFilter", "ledStatusFilter", "ledStartDate", "ledEndDate", "ledSearch"].forEach((id) => {
+        if ($(id)) $(id).value = "";
+      });
+      if ($("ledPageSize")) $("ledPageSize").value = "0";
+      state.ledPage = 1;
+      renderAutoPaper();
     });
     $("exportPaper")?.addEventListener("click", () => {
       const rows = Object.entries(state.manualObs).map(([key, v]) => ({ key, ...v }));
@@ -2957,8 +3150,9 @@
       launchJob("daily_scan_only");
     });
     $("backfill40Btn")?.addEventListener("click", () => {
+      const days = Number($("backfillDaysSelect")?.value || 120);
       activateTab("ops");
-      launchJob("paper_track_backfill", { backfill_sessions: 40 });
+      launchJob("paper_track_backfill", { backfill_sessions: days });
     });
     $("refreshWorkspaceBtn")?.addEventListener("click", () => bootstrapBackend());
     document.querySelectorAll("[data-job]").forEach((btn) => {

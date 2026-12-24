@@ -85,17 +85,26 @@ LEDGER_COLUMNS: tuple[str, ...] = (
     "tr_close_sig",
     "board_lot_notional",
     "amount_sig",
+    "active_days_20",
+    "vr5_mean",
+    "ar5_med",
+    "vr10_med",
+    "ar10_med",
     "vr20_mean",
     "vr40_mean",
     "ret_5d_sig",
+    "ret_20d_sig",
     "rv_20_prev",
     "range_20_prev",
     "persist_amt_5d",
     "close_pos",
+    "breakout_10",
+    "breakout_40",
     "ca_prev_5s",
     "is_post_resume",
     "mkt_breadth_above_ma20",
     "regime_on_dual",
+    "hit_reason",
     "profit_take",
     "stop_loss",
     "horizon",
@@ -120,6 +129,94 @@ LEDGER_COLUMNS: tuple[str, ...] = (
     "tb_exit_ret",
     "tb_holding_sessions",
 )
+
+
+def _fmt_num_or_dash(val: object, fmt: str) -> str:
+    if val is None or pd.isna(val):
+        return "—"
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return "—"
+    return fmt.format(fv) if np.isfinite(fv) else "—"
+
+
+def format_hit_reasons(row: object, rules: list[str] | tuple[str, ...]) -> str:
+    """Build a plain-Chinese explanation showing actual values vs rule thresholds."""
+    get = row.get if hasattr(row, "get") else (lambda k, d=None: d)
+
+    def _pick(*keys: str) -> object:
+        for k in keys:
+            v = get(k)
+            if v is not None and pd.notna(v):
+                return v
+        return None
+
+    amt_raw = _pick("amount", "amount_sig")
+    amt_w = _fmt_num_or_dash(float(amt_raw) / 1e4 if amt_raw is not None else np.nan, "{:,.0f}万")
+    act20 = _fmt_num_or_dash(_pick("active_days_20"), "{:.0f}天")
+    vr5 = _fmt_num_or_dash(_pick("vr5_mean"), "{:.1f}倍")
+    ar5 = _fmt_num_or_dash(_pick("ar5_med"), "{:.1f}倍")
+    vr10 = _fmt_num_or_dash(_pick("vr10_med"), "{:.1f}倍")
+    ar10 = _fmt_num_or_dash(_pick("ar10_med"), "{:.1f}倍")
+    vr20 = _fmt_num_or_dash(_pick("vr20_mean"), "{:.1f}倍")
+    ar20 = _fmt_num_or_dash(_pick("ar20_med"), "{:.1f}倍")
+    cp_raw = _pick("close_pos")
+    cp = _fmt_num_or_dash(float(cp_raw) * 100.0 if cp_raw is not None else np.nan, "{:.0f}%")
+    p5 = _fmt_num_or_dash(_pick("persist_amt_5d"), "{:.0f}天")
+    ret5_raw = _pick("ret_5d", "ret_5d_sig")
+    ret5 = _fmt_num_or_dash(float(ret5_raw) * 100.0 if ret5_raw is not None else np.nan, "{:+.1f}%")
+    ret20_raw = _pick("ret_20d", "ret_20d_sig")
+    ret20 = _fmt_num_or_dash(float(ret20_raw) * 100.0 if ret20_raw is not None else np.nan, "{:+.1f}%")
+    rng_raw = _pick("range_20_prev")
+    rng20 = _fmt_num_or_dash(float(rng_raw) * 100.0 if rng_raw is not None else np.nan, "{:.0f}%")
+    rv_raw = _pick("rv_20_prev")
+    rv20 = _fmt_num_or_dash(float(rv_raw) * 100.0 if rv_raw is not None else np.nan, "{:.1f}%")
+    br_raw = _pick("mkt_breadth_above_ma20")
+    breadth = _fmt_num_or_dash(float(br_raw) * 100.0 if br_raw is not None else np.nan, "{:.0f}%")
+    ig_rk = _fmt_num_or_dash(_pick("ignition_rank"), "#{:.0f}")
+    dual_on = "开" if _parse_bool(_pick("regime_on_dual")) else "关"
+    clean_txt = "无复牌/公告" if (not _parse_bool(_pick("ca_prev_5s")) and not _parse_bool(_pick("is_post_resume"))) else "含复牌或近5日公告"
+
+    parts: list[str] = []
+    for rn in rules:
+        if rn == "TOUCH_10D_P15_VR5_P3":
+            parts.append(
+                f"【10天冲+15%】成交额{amt_w}(≥200万) · 5日量比{vr5}(≥5) · 5日额比{ar5}(≥3) · 活跃{act20}(≥15) · 突破40日高 · 收盘位置{cp}(≥80%) · 5日内{p5}放量(≥3) · 市场MA20占比{breadth}(≥40%) · {clean_txt}"
+            )
+        elif rn == "TOUCH_15D_P15_VR4_P4":
+            parts.append(
+                f"【15天冲+15%】成交额{amt_w}(≥100万) · 5日量比{vr5}(≥4) · 活跃{act20}(≥12) · 收盘位置{cp}(≥70%) · 5日内{p5}放量(≥4) · 20日涨幅{ret20}(≥+5%)"
+            )
+        elif rn == "TOUCH_15D_P30_VR5_P4":
+            parts.append(
+                f"【15天冲+30%】成交额{amt_w}(≥300万) · 20日量比{vr20}(≥5) · 活跃{act20}(≥15) · 突破40日高 · 5日内{p5}放量(≥4) · {clean_txt}"
+            )
+        elif rn == "G_DUAL_RV6_H30_P50_S20":
+            parts.append(
+                f"【稳健30天】成交额{amt_w}(≥100万) · 20日量比{vr20}(≥2) · 突破40日高 · 5日内{p5}放量(≥3) · 振幅{rng20}(≤40%) · 5日涨{ret5}(≤35%) · 波动率{rv20}(<6%) · 市场双开关{dual_on}"
+            )
+        elif rn == "MC_2M_BRK10_P4_H30_P50_S20":
+            parts.append(
+                f"【200万30天】成交额{amt_w}(≥200万) · 10日中位量比{vr10}(≥2.5) · 10日中位额比{ar10}(≥1.5) · 突破10日高 · 5日内{p5}放量(≥4) · 5日涨{ret5}(≤25%) · 市场双开关{dual_on}"
+            )
+        elif rn == "G_HYBRID_FRESH_IGNITION":
+            parts.append(
+                f"【主推20天】成交额{amt_w}(≥100万) · 20日量比{vr20}(≥2) · 突破40日高 · 收盘位置{cp}(≥70%) · 5日内{p5}放量(≥3) · 振幅{rng20}(≤40%) · 5日涨{ret5}(≤35%)"
+            )
+        elif rn == "I_IGNITION_RANK_TOP5":
+            parts.append(f"【低波Top5】冷静突破池(波动率{rv20}<6%)当日排第{ig_rk}(≤5)")
+        elif rn == "J_IGNITION_RANK_TOP10":
+            parts.append(f"【低波Top10】冷静突破池(波动率{rv20}<6%)当日排第{ig_rk}(≤10)")
+        elif rn == "F_PVB_40D_CLEAN":
+            parts.append(f"【40日突破】成交额{amt_w}(≥100万) · 20日量比{vr20}(≥2) · 突破40日高 · 收盘位置{cp}(≥70%)")
+        elif rn == "D_A2I_RNG30_P2":
+            parts.append(f"【低位整理】成交额{amt_w}(≥100万) · 20日量比{vr20}(≥2) · 20日额比{ar20}(≥2) · 振幅{rng20}(≤30%) · 收盘位置{cp}(≥70%) · 5日内{p5}放量(≥2)")
+        elif rn == "C_PVB_20D":
+            parts.append(f"【20日突破】成交额{amt_w}(≥100万) · 20日量比{vr20}(≥2) · 20日额比{ar20}(≥2) · 突破20日高 · 收盘位置{cp}(≥70%)")
+        else:
+            parts.append(rn)
+    return "；".join(parts)
 
 
 def _current_git_commit() -> str:
@@ -800,17 +897,26 @@ def update_paper_track(
                     "tr_close_sig": pr.get("tr_close"),
                     "board_lot_notional": pr.get("board_lot_notional"),
                     "amount_sig": pr.get("amount"),
+                    "active_days_20": pr.get("active_days_20"),
+                    "vr5_mean": pr.get("vr5_mean"),
+                    "ar5_med": pr.get("ar5_med"),
+                    "vr10_med": pr.get("vr10_med"),
+                    "ar10_med": pr.get("ar10_med"),
                     "vr20_mean": pr.get("vr20_mean"),
                     "vr40_mean": pr.get("vr40_mean"),
                     "ret_5d_sig": pr.get("ret_5d"),
+                    "ret_20d_sig": pr.get("ret_20d"),
                     "rv_20_prev": pr.get("rv_20_prev"),
                     "range_20_prev": pr.get("range_20_prev"),
                     "persist_amt_5d": pr.get("persist_amt_5d"),
                     "close_pos": pr.get("close_pos"),
+                    "breakout_10": bool(pr.get("breakout_10", False)),
+                    "breakout_40": bool(pr.get("breakout_40", False)),
                     "ca_prev_5s": bool(pr.get("ca_prev_5s", False)),
                     "is_post_resume": bool(pr.get("is_post_resume", False)),
                     "mkt_breadth_above_ma20": pr.get("mkt_breadth_above_ma20"),
                     "regime_on_dual": _parse_bool(pr.get("regime_on_dual", False)),
+                    "hit_reason": format_hit_reasons(pr, trig_list),
                     "profit_take": float(p_pt),
                     "stop_loss": float(p_sl),
                     "horizon": int(p_h),
@@ -829,13 +935,58 @@ def update_paper_track(
             "closed_rows": 0,
         }
 
+    # Build lightweight lookup only if existing rows need snapshot/hit_reason enrichment.
+    panel_lookup: dict[tuple[date, str], dict] = {}
+    needs_enrich = (
+        not panel.empty
+        and (
+            "hit_reason" not in combined.columns
+            or combined["hit_reason"].isna().any()
+            or (combined["hit_reason"].fillna("").astype(str).str.strip() == "").any()
+        )
+    )
+    if needs_enrich:
+        enrich_cols = [
+            "trade_date", "stock_code", "amount", "active_days_20",
+            "vr5_mean", "ar5_med", "vr10_med", "ar10_med", "vr20_mean", "ar20_med",
+            "ret_5d", "ret_20d", "rv_20_prev", "range_20_prev", "persist_amt_5d",
+            "close_pos", "breakout_10", "breakout_40", "ca_prev_5s", "is_post_resume",
+            "mkt_breadth_above_ma20", "regime_on_dual", "ignition_rank",
+        ]
+        keep_ec = [c for c in enrich_cols if c in panel.columns]
+        sig_pairs = set(zip(combined["signal_date"], combined["stock_code"].astype(str).str.zfill(5)))
+        sub_e = panel[panel["trade_date"].isin({d for d, _ in sig_pairs})][keep_ec]
+        for er in sub_e.to_dict(orient="records"):
+            key = (er["trade_date"], str(er["stock_code"]).zfill(5))
+            if key in sig_pairs:
+                panel_lookup[key] = er
+
     # Backfill realized forward outcomes across all ledger rows up to target_date.
     min_sig = min(combined["signal_date"])
     codes_needed = combined["stock_code"].astype(str).unique().tolist()
     bars_by_code, d_to_s, _, eff_max_date = _load_forward_bars(bdir, codes_needed, min_sig, target_date)
 
     updated_records = []
+    snap_map = (
+        ("active_days_20", "active_days_20"),
+        ("vr5_mean", "vr5_mean"),
+        ("ar5_med", "ar5_med"),
+        ("vr10_med", "vr10_med"),
+        ("ar10_med", "ar10_med"),
+        ("ret_20d_sig", "ret_20d"),
+        ("breakout_10", "breakout_10"),
+        ("breakout_40", "breakout_40"),
+    )
     for rec in combined.to_dict(orient="records"):
+        if not rec.get("hit_reason") or pd.isna(rec.get("hit_reason")) or not str(rec.get("hit_reason")).strip():
+            sc_z = str(rec["stock_code"]).zfill(5)
+            pr_hit = panel_lookup.get((rec["signal_date"], sc_z))
+            if pr_hit is not None:
+                for dst_c, src_c in snap_map:
+                    if (rec.get(dst_c) is None or pd.isna(rec.get(dst_c))) and src_c in pr_hit:
+                        rec[dst_c] = pr_hit[src_c]
+            t_rules = [x for x in str(rec.get("rules_triggered") or "").split("|") if x]
+            rec["hit_reason"] = format_hit_reasons(pr_hit if pr_hit is not None else rec, t_rules)
         fwd = _evaluate_ledger_row_forward(
             rec, bars_by_code.get(str(rec["stock_code"]).zfill(5)),
             d_to_s, eff_max_date, max_entry_session_gap=max_entry_session_gap,
@@ -982,6 +1133,17 @@ def run_daily_scan(
         ascending=[False] * 11,
         na_position="last",
     ).reset_index(drop=True)
+
+    reason_rule_order = (
+        "TOUCH_10D_P15_VR5_P3", "TOUCH_15D_P15_VR4_P4", "TOUCH_15D_P30_VR5_P4",
+        "G_DUAL_RV6_H30_P50_S20", "MC_2M_BRK10_P4_H30_P50_S20",
+        "G_HYBRID_FRESH_IGNITION", "I_IGNITION_RANK_TOP5", "J_IGNITION_RANK_TOP10",
+        "F_PVB_40D_CLEAN", "D_A2I_RNG30_P2", "C_PVB_20D",
+    )
+    cands["hit_reason"] = [
+        format_hit_reasons(r, [rn for rn in reason_rule_order if bool(r.get(rn, False))])
+        for r in cands.to_dict(orient="records")
+    ]
 
     latest_csv = out_dir / "daily_scan_latest.csv"
     dated_csv = out_dir / f"daily_scan_{latest_date.isoformat()}.csv"

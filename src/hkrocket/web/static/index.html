@@ -423,21 +423,126 @@
               <button class="btn btn-secondary" id="addSelectedPaper">加入本地手工跟踪</button>
             </div>
           </div>
+          <details class="rule-guide-box" open>
+            <summary>📖 点此收起/展开：各策略是怎么挖出来的 &amp; 命中了什么具体规则？</summary>
+            <div class="rule-guide-grid">
+              <div class="rule-guide-item">
+                <strong>🟠 10天冲+15%（短线爆破）</strong>
+                来源：从 <b>48 万组</b>触达概率挖掘（训练≤2024-03-07 筛出、留出测试 2025-08-05+ 验证：命中 <b>43.4%</b> vs 随机 16.0%，到期毛均 <b>+5.6%</b>，7/7 年跑赢；回撤中位 -11.6%）。<br>
+                规则：成交额≥200万 · 5日均量≥5倍 · 5日额比≥3倍 · 20日活跃≥15天 · 突破40日高 · 收盘在当日高点前20% · 5日内≥3天放量 · 市场≥40%站上20日线 · 排除复牌/近5日公告。
+              </div>
+              <div class="rule-guide-item">
+                <strong>🔵 15天冲+15%（大样本主力）</strong>
+                来源：同上 48 万组挖掘（留出测试命中 <b>46.9%</b> vs 随机 20.9%，到期毛均 <b>+4.9%</b>，7/7 年跑赢；回撤中位 -12.7%）。<br>
+                规则：成交额≥100万 · 5日均量≥4倍 · 20日活跃≥12天 · 收盘在当日高点前30% · 5日内≥4天放量 · 近20日涨幅≥+5%。
+              </div>
+              <div class="rule-guide-item">
+                <strong>🟣 15天冲+30%（大波段主力）</strong>
+                来源：同上 48 万组挖掘（留出测试命中 <b>28.1%</b> vs 随机 7.7%，到期毛均 <b>+4.1%</b>，7/7 年跑赢；回撤中位 -15.4%）。<br>
+                规则：成交额≥300万 · 20日均量≥5倍 · 20日活跃≥15天 · 突破40日高 · 5日内≥4天放量 · 排除复牌/近5日公告。
+              </div>
+              <div class="rule-guide-item">
+                <strong>🟡 稳健长波·30天（低回撤对照）</strong>
+                来源：主推规则叠加低波动与市场开关（退出 30日 +50%/-20%，历史回撤仅新冲刺策略约一半）。<br>
+                规则：成交额≥100万 · 20日均量≥2倍 · 突破40日高 · 收盘前30% · 5日内≥3天放量 · 20日振幅≤40% · 5日涨≤35% · 20日波动率&lt;6% · 市场双开关开启。
+              </div>
+              <div class="rule-guide-item">
+                <strong>🩷 200万突破·30天（高流动对照）</strong>
+                来源：蒙特卡洛 50 万组高流动性挖掘（退出 30日 +50%/-20%，历史回撤中位 -9.8%）。<br>
+                规则：成交额≥200万 · 20日活跃≥12天 · 10日中位量比≥2.5倍 · 10日中位额比≥1.5倍 · 突破10日高 · 5日内≥4天放量 · 5日涨≤25% · 市场双开关开启。
+              </div>
+              <div class="rule-guide-item">
+                <strong>🟢 主推低波·20天（经典主推）</strong>
+                来源：前期研究阶段锁定并经嵌套滚动验证（退出 20日 +30%/-15%）。<br>
+                规则：成交额≥100万 · 20日均量≥2倍 · 突破40日高 · 收盘前30% · 5日内≥3天放量 · 20日振幅≤40% · 5日涨≤35%。<br>
+                <span class="muted">提示：所有回测均为纯毛收益（未扣印花税/佣金/滑点），存在退市幸存者偏差。</span>
+              </div>
+            </div>
+          </details>
+
           <article class="panel table-panel watch-table-panel">
-            <div class="panel-head"><div><h2>每日候选股票（点击列头排序 · 悬停标签看条件 · 点击名称跳雪球）</h2><p>已覆盖全部策略（含 10天冲+15% / 15天冲+15% / 15天冲+30% 零遗漏全市场扫描）；注：这三条短中线冲刺策略波动和回撤约为稳健策略的 2 倍</p></div><span class="tag" id="notesSyncTag">备注保存在本地</span></div>
+            <div class="panel-head"><div><h2>每日候选股票（点击列头排序 · 悬停标签看条件 · 点击名称跳雪球）</h2><p>已覆盖全部策略（含 10天冲+15% / 15天冲+15% / 15天冲+30% 零遗漏全市场扫描）；右侧「触发原因明细」写明了实际值与门槛对照</p></div><span class="tag" id="notesSyncTag">备注保存在本地</span></div>
             <div class="table-scroll" id="watchTable"></div>
           </article>
 
           <article class="panel paper-panel">
             <div class="panel-head">
-              <div><h2>自动模拟盘跟踪台账（paper_track_ledger.csv）</h2><p>每条策略独立计算 10 个交易日冷却期并自动记录后续涨跌；真正前向验证只看「实盘前向」记录（「历史回放」仅用于核对算法）</p></div>
+              <div>
+                <h2>历史挖掘全量记录 &amp; 后续走势对照台账（paper_track_ledger.csv）</h2>
+                <p>完整展示历史上每一天挖出的标的、触发原因明细与后续 3/5/10/20/30 日涨跌/最高/最差/结算结果（无 100 条截断；「实盘前向」为真跟踪，「历史回放」供对照复核）</p>
+              </div>
               <div class="paper-actions">
-                <button class="btn btn-quiet hidden" id="backfill40Btn">预热回放 40 日</button>
-                <button class="btn btn-quiet" id="exportAutoPaper">导出自动台账</button>
+                <select id="backfillDaysSelect" class="top-select hidden" title="选择回填最近多少个交易日的历史挖掘记录（同时补全旧行的触发原因明细）">
+                  <option value="40">回填近 40 天</option>
+                  <option value="120" selected>回填近 120 天 (~半年)</option>
+                  <option value="250">回填近 250 天 (~1年)</option>
+                  <option value="500">回填近 500 天 (~2年)</option>
+                </select>
+                <button class="btn btn-secondary hidden" id="backfill40Btn">回填历史并重算走势</button>
+                <button class="btn btn-quiet" id="exportAutoPaper">导出当前筛选 CSV</button>
               </div>
             </div>
             <div class="table-scroll" id="autoPaperSummary"></div>
-            <div class="table-scroll" id="autoPaperTable" style="margin-top:10px"></div>
+            <div class="ledger-filter-bar">
+              <label>筛选策略
+                <select id="ledRuleFilter">
+                  <option value="">全部策略</option>
+                  <option value="TOUCH_10D_P15_VR5_P3">10天冲+15%</option>
+                  <option value="TOUCH_15D_P15_VR4_P4">15天冲+15%</option>
+                  <option value="TOUCH_15D_P30_VR5_P4">15天冲+30%</option>
+                  <option value="G_DUAL_RV6_H30_P50_S20">稳健长波·30天</option>
+                  <option value="MC_2M_BRK10_P4_H30_P50_S20">200万突破·30天</option>
+                  <option value="G_HYBRID_FRESH_IGNITION">主推低波·20天</option>
+                  <option value="I_IGNITION_RANK_TOP5">低波优选Top5</option>
+                  <option value="F_PVB_40D_CLEAN">40日放量突破</option>
+                </select>
+              </label>
+              <label>记录来源
+                <select id="ledModeFilter">
+                  <option value="">全部来源</option>
+                  <option value="live_recorded">实盘前向</option>
+                  <option value="seeded_replay">历史回放</option>
+                </select>
+              </label>
+              <label>冷却去重
+                <select id="ledFreshFilter">
+                  <option value="">全部（含冷却重复）</option>
+                  <option value="fresh">仅新信号（10日去重）</option>
+                </select>
+              </label>
+              <label>后续走势结果
+                <select id="ledStatusFilter">
+                  <option value="">全部状态</option>
+                  <option value="pending_entry">待入场</option>
+                  <option value="open">持仓中</option>
+                  <option value="touched_target">期间曾摸到目标</option>
+                  <option value="complete_upper_hit">触及止盈</option>
+                  <option value="complete_lower_hit">触及止损</option>
+                  <option value="complete_timeout">到期结算</option>
+                </select>
+              </label>
+              <label>挖出日期起<input id="ledStartDate" type="date"></label>
+              <label>挖出日期止<input id="ledEndDate" type="date"></label>
+              <label>搜索代码 / 名称 / 原因<input id="ledSearch" type="search" placeholder="如 00517 / 突破40日"></label>
+            </div>
+            <div class="ledger-stats-bar">
+              <span id="autoPaperFilterStats">等待加载台账...</span>
+              <span class="toolbar-spacer"></span>
+              <label class="small muted">每页显示
+                <select id="ledPageSize" style="background:var(--surface2);border:1px solid var(--line);color:var(--text);border-radius:5px;padding:2px 6px;font:inherit;font-size:10px">
+                  <option value="100">100 条</option>
+                  <option value="500">500 条</option>
+                  <option value="0" selected>全部不分页</option>
+                </select>
+              </label>
+              <button class="btn btn-quiet" id="ledResetBtn">重置</button>
+            </div>
+            <div class="table-scroll" id="autoPaperTable" style="margin-top:6px;max-height:680px"></div>
+            <div class="pager-row hidden" id="ledPager">
+              <button class="btn btn-quiet" id="ledPrevBtn">上一页</button>
+              <span id="ledPageInfo">1 / 1</span>
+              <button class="btn btn-quiet" id="ledNextBtn">下一页</button>
+            </div>
           </article>
 
           <article class="panel paper-panel">
@@ -487,10 +592,10 @@
                   </div>
                 </div>
                 <div class="ops-card">
-                  <div><h3>回放预热纸面台账</h3><p>将最近 N 个交易日的 G/I5/F 历史信号写入台账（标为 seeded_replay），快速检验口径一致性（非前向验证）</p></div>
+                  <div><h3>回放历史挖掘并补全原因明细</h3><p>将最近 N 个交易日全部策略（含 10天冲+15% / 15天冲+15% / 15天冲+30% / 稳健30天 / 200万30天 / 主推20天）的历史信号写入台账（标为「历史回放」，不覆盖「实盘前向」），并自动重算后续走势</p></div>
                   <div class="ops-form">
-                    <label>回放交易日数 <input id="opBackfillN" type="number" min="1" max="250" value="40"></label>
-                    <button class="btn btn-quiet" data-job="paper_track_backfill">执行预热</button>
+                    <label>回填交易日数 <input id="opBackfillN" type="number" min="1" max="1000" value="120"></label>
+                    <button class="btn btn-quiet" data-job="paper_track_backfill">执行回填</button>
                   </div>
                 </div>
               </div>

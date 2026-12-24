@@ -291,7 +291,7 @@ def build_action_steps(
     if action == "paper_track_backfill":
         if not (bundle_dir / "manifest.json").exists():
             raise ValueError(f"Bundle not found: {ds_ver} (missing manifest.json)")
-        n_sess = _validate_int(p.get("backfill_sessions"), label="backfill_sessions", lo=1, hi=250, default=40)
+        n_sess = _validate_int(p.get("backfill_sessions"), label="backfill_sessions", lo=1, hi=1000, default=120)
         args = [
             "paper-track",
             "--bundle", str(bundle_dir),

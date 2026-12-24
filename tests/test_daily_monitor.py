@@ -358,8 +358,11 @@ def test_touch_star_rules_zero_miss_scan_and_live_ledger(tmp_path: Path) -> None
     cfg = tmp_path / "config_t.yaml"
     cfg.write_text(
         f"""
-data_dir: "{tmp_path / 'data_t'}"
-reports_dir: "{tmp_path / 'reports_t'}"
+data:
+  directory: "{tmp_path / 'data_t'}"
+  database: "{tmp_path / 'data_t' / 'research.duckdb'}"
+  raw_directory: "{tmp_path / 'data_t' / 'raw'}"
+  reports_directory: "{tmp_path / 'reports_t'}"
 provider:
   name: canonical
   adjustment: raw
@@ -477,5 +480,25 @@ provider:
     assert int(sum_df.loc["TOUCH_10D_P15_VR5_P3_FRESH", "total_rows"]) == 1
     assert int(sum_df.loc["TOUCH_15D_P15_VR4_P4_FRESH", "total_rows"]) == 3
     assert int(sum_df.loc["TOUCH_15D_P30_VR5_P4_FRESH", "total_rows"]) == 1
+
+    # hit_reason is populated on both daily scan and paper ledger with exact threshold explanations.
+    assert "【10天冲+15%】" in str(scan_df.loc["00010", "hit_reason"])
+    assert "【15天冲+15%】" in str(scan_df.loc["00011", "hit_reason"])
+    r10 = s010[s010["horizon"].astype(int) == 10].iloc[0]
+    assert "【10天冲+15%】" in str(r10["hit_reason"])
+    assert "5日量比" in str(r10["hit_reason"])
+    assert pd.notna(r10["vr5_mean"]) and float(r10["vr5_mean"]) >= 5.0
+
+    # Legacy ledger rows missing hit_reason get enriched while keeping record_mode == live_recorded.
+    legacy = led.copy()
+    legacy["hit_reason"] = ""
+    legacy["vr5_mean"] = float("nan")
+    legacy.to_csv(ledger, index=False)
+    update_paper_track(bdir, ledger_path=ledger, as_of=sig_date, lookback_calendar_days=220)
+    enriched = pd.read_csv(ledger, dtype={"stock_code": str})
+    assert (enriched["record_mode"] == "live_recorded").all()
+    e10 = enriched[(enriched["stock_code"] == "00010") & (enriched["horizon"].astype(int) == 10)].iloc[0]
+    assert "【10天冲+15%】" in str(e10["hit_reason"])
+    assert pd.notna(e10["vr5_mean"]) and float(e10["vr5_mean"]) >= 5.0
 
 
