@@ -292,11 +292,19 @@
               <div><h2>蒙特卡洛 10 万组参数挖掘（反过拟合 3 段净化切分）</h2><p>仅用训练段初筛 + 同障碍随机基准超额 + 多重检验门槛 √(2·ln N)，Top 200 去重后在验证/留出测试段复核</p></div>
               <select id="mcDirSelect" class="top-select hidden" title="切换 reports/monte_carlo_* 结果"></select>
             </div>
+            <details class="audit-details" style="margin:6px 0 12px;padding:10px 12px;background:var(--surface2);border:1px solid var(--line);border-radius:9px">
+              <summary>看板怎么看？（通俗说明 · 有用吗？）</summary>
+              <div class="small muted" style="margin-top:8px;line-height:1.65">
+                <p style="margin:0 0 6px"><strong>核心用途：</strong>不是让你照抄第 1 行参数，而是回答两个结构性问题：<strong>① 哪个卖出窗口更合适</strong>（见左下「退出障碍前沿」）；<strong>② 哪个过滤条件真正拉高超额</strong>（见右下「参数边际贡献」，已按组内差幅从高到低排序）。</p>
+                <p style="margin:0 0 6px"><strong>数据怎么切：</strong>严格按时间先后分三段并做 Purge 净化——训练段初筛（&le; 训练截止）&rarr; 验证段复核 &rarr; <strong>留出测试段（最干净的样本外）</strong>。<strong>超额</strong> = 策略毛均 &minus; 同一退出障碍下的随机基准毛均；<strong>训t值 &gt; z 门槛</strong>（<code>&radic;(2&middot;ln N)</code>）用于防几十万次瞎试碰运气；<strong>测毛均</strong>才是测试期未扣成本的平均收益；<strong>测u/(u+l)比</strong>只是先止盈与先止损之间的条件比例（剔除了超时单，<strong>不等于总胜率</strong>）。</p>
+                <p style="margin:0"><strong>风险红线：</strong>结果均不含佣金/印花税/滑点且存在退市股缺失幸存者偏差。小成交额（如 <code>30万</code>）容易靠极差流动性抬高回测毛均，实盘滑点极大；请重点看 <strong>成交额 &ge; 100万</strong> 且 <strong>三段同正</strong>、<strong>测毛均 &gt; 0</strong> 的组合，并先用纸面台账前向验证。</p>
+              </div>
+            </details>
             <div class="kpi-grid four" id="mcSummaryKpis"></div>
             <div class="table-scroll" id="mcTopTable"></div>
             <div class="grid-2" style="margin-top:12px">
-              <div><h3 style="font-size:11px;margin:0 0 6px">退出障碍前沿（按周期 / 止盈 / 止损）</h3><div class="table-scroll" id="mcFrontierTable"></div></div>
-              <div><h3 style="font-size:11px;margin:0 0 6px">参数边际贡献（全样本 10 万次平均）</h3><div class="table-scroll" id="mcImportanceTable"></div></div>
+              <div><h3 style="font-size:11px;margin:0 0 6px">退出障碍前沿（按周期 / 止盈 / 止损，全部 50 组）</h3><div class="table-scroll" id="mcFrontierTable"></div></div>
+              <div><h3 style="font-size:11px;margin:0 0 6px">参数边际贡献（按组内差幅降序 · 全部参数）</h3><div class="table-scroll" id="mcImportanceTable"></div></div>
             </div>
           </article>
         </section>
