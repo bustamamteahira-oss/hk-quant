@@ -438,6 +438,21 @@ tbody tr:last-child td { border-bottom: 0; }
   margin: 6px 0 10px; font-size: 10px; color: var(--muted);
 }
 .ledger-stats-bar b { color: var(--text); }
+.custom-eval-bar {
+  display: flex; align-items: flex-end; gap: 8px; flex-wrap: wrap;
+  margin: 0 0 8px; padding: 9px 10px;
+  border: 1px dashed color-mix(in srgb, var(--purple) 45%, var(--line));
+  border-radius: 8px; background: color-mix(in srgb, var(--purple) 6%, var(--surface2));
+}
+.custom-eval-bar label {
+  display: flex; flex-direction: column; gap: 3px;
+  font-size: 9px; color: var(--muted);
+}
+.custom-eval-bar input {
+  width: 96px; background: var(--surface); border: 1px solid var(--line); color: var(--text);
+  border-radius: 5px; padding: 5px 6px; font: inherit; font-size: 10px;
+}
+.custom-eval-bar .custom-eval-note { font-size: 9.5px; color: var(--muted); line-height: 1.4; }
 .pager-row {
   display: flex; align-items: center; gap: 8px; justify-content: flex-end;
   margin-top: 8px; font-size: 10px; color: var(--muted);

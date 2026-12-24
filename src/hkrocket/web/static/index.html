@@ -373,9 +373,14 @@
           </div>
           <div class="offline-notice">
             <span class="pulse-dot"></span>
-            <div><strong id="watchFreshness">尚未载入每日候选文件</strong><small>收盘后全市场扫描 · 非实时行情 · 点击股票名称跳雪球（估值来自腾讯行情快照，仅供参考）</small></div>
+            <div><strong id="watchFreshness">尚未载入每日候选文件</strong><small>策略信号按收盘数据确认 · 盘中可刷新腾讯公开报价（开/低/高/现价/成交额，免费源可能有延迟，用于观察盘中回调买点；非交易所专线，不重算未收盘日线信号）</small></div>
             <div class="toolbar-spacer"></div>
-            <button class="btn btn-quiet hidden" id="refreshFundamentalsBtn" title="从腾讯行情刷新候选股中文名、市盈率、市净率、股息率与市值">刷新中文名/估值</button>
+            <button class="btn btn-quiet hidden" id="refreshFundamentalsBtn" title="立刻向腾讯行情刷新盘中现价、开高低、成交额、中文名与估值">🔄 盘中刷新报价</button>
+            <select id="autoQuoteInterval" class="top-select hidden" title="盘中自动定时刷新报价（仅在本机在线时运行）">
+              <option value="0">自动刷新：关</option>
+              <option value="30">自动刷新：30秒</option>
+              <option value="60">自动刷新：60秒</option>
+            </select>
             <button class="btn btn-secondary hidden" id="quickScanBtn">⚡ 秒级刷新扫描 + 更新台账</button>
             <select id="candidateSource" title="数据来源说明：日常盯盘选第1项即可；第2项只在跑完研究时刷新；第3项是早期旧版评分前50名">
               <option value="daily_scan_latest.csv">每日全市场扫描（推荐·每天更新）</option>
@@ -524,6 +529,14 @@
               <label>挖出日期起<input id="ledStartDate" type="date"></label>
               <label>挖出日期止<input id="ledEndDate" type="date"></label>
               <label>搜索代码 / 名称 / 原因<input id="ledSearch" type="search" placeholder="如 00517 / 突破40日"></label>
+            </div>
+            <div class="custom-eval-bar">
+              <label>自定义目标涨幅 (%)<input id="customPtPct" type="number" min="0.5" max="500" step="0.5" value="5" placeholder="如 5"></label>
+              <label>自定义观察天数<input id="customHorizon" type="number" min="1" max="120" step="1" value="5" placeholder="如 5"></label>
+              <label>止损 (%) <span style="opacity:.7">留空=不设止损</span><input id="customSlPct" type="number" min="-95" max="-0.5" step="0.5" placeholder="如 -15"></label>
+              <button class="btn btn-primary" id="customEvalBtn" title="不修改磁盘原台账，基于本地日线数据即时重算全部历史标的在新目标/天数/止损下的命中率与收益">按自定义参数重算</button>
+              <button class="btn btn-quiet hidden" id="customEvalResetBtn">恢复各策略默认目标</button>
+              <span class="custom-eval-note" id="customEvalStatus">可搭配上方「筛选策略」任意测试（如选「15天冲+30%」再填 5% / 5天 看短线快跑命中率；不改原台账）</span>
             </div>
             <div class="ledger-stats-bar">
               <span id="autoPaperFilterStats">等待加载台账...</span>

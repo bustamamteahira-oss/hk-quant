@@ -17,8 +17,9 @@ import duckdb
 import pandas as pd
 
 from ..providers.tencent_fundamentals import fetch_tencent_hk_fundamentals, normalize_hk_codes
+from ..research.daily_monitor import evaluate_ledger_custom_params
 from ..research.surge_study import STUDY_SCHEMA_VERSION
-from .jobs import ACTION_LABELS, JobManager, validate_safe_name
+from .jobs import ACTION_LABELS, JobManager, _default_dataset_version, _resolve_child_dir, validate_safe_name
 
 LOG = logging.getLogger(__name__)
 
@@ -410,6 +411,50 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, {"ok": True, "key": key, "observation": cur})
             except ValueError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+
+        if path == "/api/custom-eval":
+            try:
+                body = self._read_json_body()
+                h_raw = body.get("horizon")
+                pt_raw = body.get("profit_take_pct")
+                sl_raw = body.get("stop_loss_pct")
+                if h_raw is None or pt_raw is None or str(pt_raw).strip() == "":
+                    raise ValueError("请填写观察天数与目标涨幅（例如 5 天、5%）")
+                horizon = int(h_raw)
+                pt_pct = float(pt_raw)
+                if not (1 <= horizon <= 120):
+                    raise ValueError("观察天数需在 1 ~ 120 之间")
+                if not (0.5 <= pt_pct <= 500.0):
+                    raise ValueError("目标涨幅需在 0.5% ~ 500% 之间")
+                stop_loss: float | None = None
+                if sl_raw is not None and str(sl_raw).strip() != "":
+                    sl_pct = float(sl_raw)
+                    if sl_pct > 0:
+                        sl_pct = -sl_pct
+                    if not (-95.0 <= sl_pct <= -0.5):
+                        raise ValueError("止损幅度需在 -95% ~ -0.5% 之间（留空表示不设止损）")
+                    stop_loss = sl_pct / 100.0
+                raw_ds = str(body.get("dataset_version") or "").strip()
+                ds_ver = validate_safe_name(raw_ds, label="dataset_version") if raw_ds else _default_dataset_version(self.repo_root)
+                if not ds_ver:
+                    raise ValueError("未找到可用的 Parquet 数据包，请先在 08 导出数据包")
+                bundle_root = self.repo_root / "dist" / "hk_market_data"
+                bundle_dir = _resolve_child_dir(bundle_root, ds_ver, label="dataset_version")
+                ledger_path = self.repo_root / "reports" / "daily_monitor" / "paper_track_ledger.csv"
+                res = evaluate_ledger_custom_params(
+                    bundle_dir,
+                    ledger_path,
+                    horizon=horizon,
+                    profit_take=pt_pct / 100.0,
+                    stop_loss=stop_loss,
+                )
+                self._send_json(HTTPStatus.OK, res)
+            except (ValueError, TypeError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            except Exception as exc:
+                LOG.exception("custom-eval failed")
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
             return
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown POST endpoint: {path}"})

@@ -501,4 +501,23 @@ provider:
     assert "【10天冲+15%】" in str(e10["hit_reason"])
     assert pd.notna(e10["vr5_mean"]) and float(e10["vr5_mean"]) >= 5.0
 
+    # Custom parameter evaluation (5d, +5%, no stop-loss / -15% stop-loss) never mutates the CSV on disk.
+    from hkrocket.research.daily_monitor import evaluate_ledger_custom_params
+
+    before_bytes = ledger.read_bytes()
+    ce_nostop = evaluate_ledger_custom_params(bdir, ledger, horizon=5, profit_take=0.05, stop_loss=None)
+    assert ce_nostop["horizon"] == 5 and ce_nostop["stop_loss"] is None
+    assert ce_nostop["evaluated_count"] == len(enriched)
+    k10 = f"{sig_date.isoformat()}|00010|10|0.1500|-0.1500"
+    k15_15 = f"{sig_date.isoformat()}|00010|15|0.1500|-0.1500"
+    k15_30 = f"{sig_date.isoformat()}|00010|15|0.3000|-0.1500"
+    assert k10 in ce_nostop["rows"]
+    assert k15_15 in ce_nostop["rows"] and k15_30 in ce_nostop["rows"]
+    assert ce_nostop["rows"][k10]["horizon"] == 5
+    assert ce_nostop["rows"][k10]["stop_loss"] is None
+    assert ce_nostop["rows"][k10]["tb_status"] in ("complete_upper_hit", "complete_timeout", "open")
+    ce_stop = evaluate_ledger_custom_params(bdir, ledger, horizon=5, profit_take=0.05, stop_loss=-0.15)
+    assert ce_stop["rows"][k10]["stop_loss"] == -0.15
+    assert ledger.read_bytes() == before_bytes
+
 

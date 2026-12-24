@@ -141,6 +141,8 @@
     watchSort: { key: "default", dir: "desc" },
     ledPage: 1,
     ledFilteredRows: [],
+    customEval: null,
+    autoQuoteTimer: null,
     fundamentals: {},
     fundLoading: false,
     fundAttempted: new Set(),
@@ -890,8 +892,10 @@
     $("opsOfflineWarn").classList.toggle("hidden", state.backendOnline);
     $("quickScanBtn").classList.toggle("hidden", !state.backendOnline);
     $("refreshFundamentalsBtn")?.classList.toggle("hidden", !state.backendOnline);
+    $("autoQuoteInterval")?.classList.toggle("hidden", !state.backendOnline);
     $("backfillDaysSelect")?.classList.toggle("hidden", !state.backendOnline);
     $("backfill40Btn").classList.toggle("hidden", !state.backendOnline);
+    if ($("customEvalBtn")) $("customEvalBtn").disabled = !state.backendOnline;
     $("notesSyncTag").textContent = state.backendOnline ? "备注自动同步至本地 JSON" : "备注保存在浏览器 localStorage";
     document.querySelectorAll("[data-job]").forEach((btn) => {
       btn.disabled = !state.backendOnline || Boolean(state.activeJobId);
@@ -2289,6 +2293,16 @@
       market_cap_hkd_yi: isFiniteNum(f.market_cap_hkd_yi) ? f.market_cap_hkd_yi : null,
       week52_high: isFiniteNum(f.week52_high) ? f.week52_high : null,
       week52_low: isFiniteNum(f.week52_low) ? f.week52_low : null,
+      quote_price: isFiniteNum(f.quote_price) ? f.quote_price : null,
+      quote_prev_close: isFiniteNum(f.quote_prev_close) ? f.quote_prev_close : null,
+      quote_open: isFiniteNum(f.quote_open) ? f.quote_open : null,
+      quote_high: isFiniteNum(f.quote_high) ? f.quote_high : null,
+      quote_low: isFiniteNum(f.quote_low) ? f.quote_low : null,
+      quote_volume: isFiniteNum(f.quote_volume) ? f.quote_volume : null,
+      quote_amount: isFiniteNum(f.quote_amount) ? f.quote_amount : null,
+      quote_pct_chg: isFiniteNum(f.quote_pct_chg) ? f.quote_pct_chg : null,
+      intraday_vs_open_pct: (isFiniteNum(f.quote_price) && isFiniteNum(f.quote_open) && f.quote_open > 0) ? (f.quote_price / f.quote_open - 1.0) : null,
+      intraday_low_vs_open_pct: (isFiniteNum(f.quote_low) && isFiniteNum(f.quote_open) && f.quote_open > 0) ? (f.quote_low / f.quote_open - 1.0) : null,
       quote_time: f.quote_time || null,
       xueqiu_url: f.xueqiu_url || xueqiuUrl(r.stock_code),
     };
@@ -2303,19 +2317,29 @@
     return isFiniteNum(v) ? `${v.toFixed(2)}%` : "—";
   }
 
+  function latestQuoteTimeLabel() {
+    let best = "";
+    Object.values(state.fundamentals || {}).forEach((f) => {
+      const t = String(f?.quote_time || "");
+      if (t && t > best) best = t;
+    });
+    return best ? `最新报价 ${best}（免费延迟参考）` : "";
+  }
+
   async function ensureFundamentals(codes, forceRefresh = false) {
     if (!state.backendOnline || state.fundLoading) return;
     const uniq = [...new Set((codes || []).filter((c) => /^\d{5}$/.test(c)))];
-    const target = forceRefresh
+    const filtered = forceRefresh
       ? uniq
       : uniq.filter((c) => !state.fundamentals[c] && !state.fundAttempted.has(c));
+    const target = filtered.slice(0, 200);
     if (!target.length) {
-      if ($("fundStatusText") && !state.fundLoading) $("fundStatusText").textContent = "";
+      if ($("fundStatusText") && !state.fundLoading) $("fundStatusText").textContent = latestQuoteTimeLabel();
       return;
     }
     state.fundLoading = true;
     const statusEl = $("fundStatusText");
-    if (statusEl) statusEl.textContent = `正在拉取 ${target.length} 只中文名/估值…`;
+    if (statusEl) statusEl.textContent = `正在刷新 ${target.length} 只盘中报价/估值…`;
     target.forEach((c) => state.fundAttempted.add(c));
     try {
       const resp = await apiGet(`/api/fundamentals?codes=${encodeURIComponent(target.join(","))}&refresh=${forceRefresh ? "1" : "0"}`);
@@ -2325,17 +2349,17 @@
       if (resp.warnings && resp.warnings.length) {
         toast(resp.warnings[0]);
       } else if (forceRefresh) {
-        toast(`已刷新 ${Object.keys(resp.items || {}).length} 只标的中文名与估值`);
+        toast(`已刷新 ${Object.keys(resp.items || {}).length} 只盘中报价与估值${filtered.length > 200 ? "（优先前 200 只）" : ""}`);
       }
       if (statusEl) {
-        statusEl.textContent = resp.stale_fallback ? "估值使用本地缓存" : "";
+        statusEl.textContent = resp.stale_fallback ? "报价回退本地缓存" : latestQuoteTimeLabel();
       }
       if (state.activeTab === "watchlist") {
         renderWatchlist();
         renderAutoPaper();
       }
     } catch (err) {
-      if (statusEl) statusEl.textContent = "估值暂不可用";
+      if (statusEl) statusEl.textContent = "报价暂不可用";
       if (forceRefresh) toast(`估值拉取失败: ${err.message}`);
     } finally {
       state.fundLoading = false;
@@ -2477,8 +2501,31 @@
       { key: "pe_ttm", label: "市盈率", type: "num2", sortable: true, title: "PE(TTM) 滚动市盈率（来自实时快照，非历史回测）", cls: (v) => isFiniteNum(v) && v < 0 ? "neg" : "" },
       { key: "pb", label: "市净率", type: "num2", sortable: true, title: "PB 市净率" },
       { key: "market_cap_hkd_yi", label: "市值(亿)", type: "num2", sortable: true },
-      { key: "raw_close", label: "收盘价", type: "num2", sortable: true, title: "原始未复权收盘价（港元）" },
-      { key: "amount", label: "成交额", type: "hkd", sortable: true },
+      { key: "raw_close", label: "信号收盘", type: "num2", sortable: true, title: "策略确认日的原始收盘价（港元）" },
+      { key: "quote_price", label: "盘中现价", type: "num2", sortable: true, title: "腾讯免费公开行情最新价（可能有延迟，点击右上「盘中刷新报价」更新）" },
+      {
+        key: "quote_pct_chg",
+        label: "今日涨跌",
+        sortable: true,
+        title: "相对昨收的盘中涨跌幅(%)",
+        render: (v) => isFiniteNum(v) ? `<span class="${v >= 0 ? "pos" : "neg"}">${esc(`${v >= 0 ? "+" : ""}${v.toFixed(2)}%`)}</span>` : "—",
+      },
+      {
+        key: "intraday_vs_open_pct",
+        label: "相对开盘",
+        sortable: true,
+        title: "现价相对今日开盘价涨跌（负值=盘中低于开盘价回踩）",
+        render: (v) => isFiniteNum(v) ? `<span class="${v < 0 ? "pos" : "muted"}">${esc(fmtPct(v, 2, true))}</span>` : "—",
+      },
+      {
+        key: "intraday_low_vs_open_pct",
+        label: "盘中低点",
+        sortable: true,
+        title: "今日盘中最低价相对开盘价幅度（观察盘中回踩买点深度）",
+        render: (v, r) => isFiniteNum(v) ? `<span title="开 ${fmtVal(r.quote_open, "num2")} / 低 ${fmtVal(r.quote_low, "num2")} / 高 ${fmtVal(r.quote_high, "num2")}">${esc(fmtPct(v, 2, true))}</span>` : "—",
+      },
+      { key: "quote_amount", label: "盘中成交额", type: "hkd", sortable: true, title: "今日盘中累计成交额（港元）" },
+      { key: "amount", label: "信号成交额", type: "hkd", sortable: true, title: "策略确认日的全天成交额（港元）" },
       { key: "board_lot_notional", label: "一手金额", type: "hkd", sortable: true, title: "买入1手最低金额（港元）" },
       { key: "vr5_mean", label: "5日量比", type: "num2", sortable: true, title: "今日成交量 ÷ 过去5个交易日均量（10天冲+15% / 15天冲+15% 看此列）" },
       { key: "vr20_mean", label: "20日量比", type: "num2", sortable: true, title: "今日成交量 ÷ 过去20个交易日均量（15天冲+30% 看此列）" },
@@ -2605,10 +2652,24 @@
     const fQuery = ($("ledSearch")?.value || "").trim().toLowerCase();
     const pageSize = Number($("ledPageSize")?.value || 0);
 
+    const ceRows = state.customEval?.rows || null;
     const enrichedAll = led.map((r) => {
       const f = state.fundamentals[r.stock_code] || {};
       const reason = buildHitReasonFallback(r);
-      return { ...r, name_zh: f.name_zh || "", _reason_display: reason };
+      const origH = isFiniteNum(r.horizon) ? Math.round(Number(r.horizon)) : 0;
+      const origPt = isFiniteNum(r.profit_take) ? Number(r.profit_take).toFixed(4) : "0.0000";
+      const origSl = isFiniteNum(r.stop_loss) ? Number(r.stop_loss).toFixed(4) : "0.0000";
+      const key = `${r.signal_date}|${r.stock_code}|${origH}|${origPt}|${origSl}`;
+      const ov = ceRows ? ceRows[key] : null;
+      const base = ov ? { ...r, ...ov } : r;
+      return {
+        ...base,
+        name_zh: f.name_zh || "",
+        quote_price: isFiniteNum(f.quote_price) ? f.quote_price : null,
+        quote_pct_chg: isFiniteNum(f.quote_pct_chg) ? f.quote_pct_chg : null,
+        quote_time: f.quote_time || null,
+        _reason_display: reason,
+      };
     });
 
     const filtered = enrichedAll
@@ -2656,7 +2717,11 @@
     const meanRet = retVals.length ? retVals.reduce((s, v) => s + v, 0) / retVals.length : null;
     const statsEl = $("autoPaperFilterStats");
     if (statsEl) {
+      const ceTag = state.customEval
+        ? `<span class="badge badge-purple">自定义重算：${state.customEval.horizon}天 / +${(state.customEval.profit_take * 100).toFixed(1)}% / ${state.customEval.stop_loss === null ? "无止损" : `${(state.customEval.stop_loss * 100).toFixed(1)}%`}</span>`
+        : "";
       statsEl.innerHTML = [
+        ceTag,
         `当前显示 <b>${filtered.length}</b> / ${led.length} 条`,
         `（实盘前向 <b>${liveCnt}</b> · 历史回放 <b>${replayCnt}</b>）`,
         `已结算 <b>${closedRows.length}</b> 条`,
@@ -2664,7 +2729,7 @@
         `止盈 <b>${uCnt}</b> / 止损 <b>${lCnt}</b> / 到期 <b>${tCnt}</b>`,
         `已结平均毛收益 <b class="${isFiniteNum(meanRet) ? (meanRet >= 0 ? "pos" : "neg") : ""}">${isFiniteNum(meanRet) ? fmtPct(meanRet, 2, true) : "—"}</b>`,
         `<span class="muted">（纯毛收益，不含税费滑点）</span>`,
-      ].join(" · ");
+      ].filter(Boolean).join(" · ");
     }
 
     let pageRows = filtered;
@@ -2686,6 +2751,14 @@
     $("autoPaperTable").innerHTML = tableHtml(pageRows, [
       { key: "signal_date", label: "挖出日期" },
       { key: "stock_code", label: "代码 / 名称(雪球)", render: (v, r) => `<span class="table-code">${esc(v)}</span> ${xueqiuLinkHtml(v, r.name_zh || "雪球")}` },
+      {
+        key: "quote_price",
+        label: "盘中现价",
+        title: "腾讯免费公开行情最新价与今日涨跌（点击上方「盘中刷新报价」更新）",
+        render: (v, r) => isFiniteNum(v)
+          ? `<span title="报价时间 ${esc(r.quote_time || "—")}">${esc(v.toFixed(2))}${isFiniteNum(r.quote_pct_chg) ? ` <small class="${r.quote_pct_chg >= 0 ? "pos" : "neg"}">${r.quote_pct_chg >= 0 ? "+" : ""}${r.quote_pct_chg.toFixed(2)}%</small>` : ""}</span>`
+          : "—",
+      },
       { key: "record_mode", label: "来源", render: (v) => formatRecordMode(v) },
       {
         key: "in_cooldown_10s",
@@ -2707,9 +2780,9 @@
         title: "该行结算使用的持有天数 / 止盈 / 止损",
         render: (_, r) => {
           const h = isFiniteNum(r.horizon) ? `${r.horizon}天` : "—";
-          const pt = isFiniteNum(r.profit_take) ? `+${Math.round(r.profit_take * 100)}%` : "—";
-          const sl = isFiniteNum(r.stop_loss) ? `${Math.round(r.stop_loss * 100)}%` : "—";
-          const cls = isFiniteNum(r.horizon) && r.horizon >= 30 ? "badge-warning" : (isFiniteNum(r.horizon) && r.horizon <= 15 ? "badge-purple" : "badge-blue");
+          const pt = isFiniteNum(r.profit_take) ? `+${Number((r.profit_take * 100).toFixed(1))}%` : "—";
+          const sl = r.stop_loss === null || r.stop_loss === undefined ? "无止损" : (isFiniteNum(r.stop_loss) ? `${Number((r.stop_loss * 100).toFixed(1))}%` : "—");
+          const cls = state.customEval ? "badge-purple" : (isFiniteNum(r.horizon) && r.horizon >= 30 ? "badge-warning" : (isFiniteNum(r.horizon) && r.horizon <= 15 ? "badge-purple" : "badge-blue"));
           return `<span class="badge ${cls}">${esc(`${h} ${pt}/${sl}`)}</span>`;
         },
       },
@@ -3062,12 +3135,35 @@
       state.watchSort = { key: "default", dir: "desc" };
       renderWatchlist();
     });
-    $("refreshFundamentalsBtn")?.addEventListener("click", () => {
+    const refreshTrackedQuotes = () => {
+      const openCodes = (state.dailyData["paper_track_ledger.csv"] || [])
+        .filter((r) => r.tb_status === "open" || r.tb_status === "pending_entry")
+        .map((r) => r.stock_code);
       const codes = [
         ...getCandidateRows().map((r) => r.stock_code),
+        ...openCodes,
         ...(state.dailyData["paper_track_ledger.csv"] || []).map((r) => r.stock_code),
       ];
       ensureFundamentals(codes, true);
+    };
+    $("refreshFundamentalsBtn")?.addEventListener("click", refreshTrackedQuotes);
+    $("autoQuoteInterval")?.addEventListener("change", (ev) => {
+      if (state.autoQuoteTimer) {
+        clearInterval(state.autoQuoteTimer);
+        state.autoQuoteTimer = null;
+      }
+      const sec = Number(ev.target.value || 0);
+      if (sec >= 30 && state.backendOnline) {
+        refreshTrackedQuotes();
+        state.autoQuoteTimer = setInterval(() => {
+          if (state.backendOnline && state.activeTab === "watchlist") {
+            refreshTrackedQuotes();
+          }
+        }, sec * 1000);
+        toast(`已开启盘中自动刷新（每 ${sec} 秒，仅在 07 页生效）`);
+      } else {
+        toast("已关闭盘中自动刷新");
+      }
     });
     $("exportSelected")?.addEventListener("click", () => {
       const rows = getCandidateRows().filter((r) => state.selectedCodes.has(r.stock_code)).map(enrichRowWithFundamentals);
@@ -3130,6 +3226,43 @@
       });
       if ($("ledPageSize")) $("ledPageSize").value = "0";
       state.ledPage = 1;
+      renderAutoPaper();
+    });
+    $("customEvalBtn")?.addEventListener("click", async () => {
+      if (!state.backendOnline) { toast("请先启动本地后端服务 hkrocket serve"); return; }
+      const ptRaw = $("customPtPct")?.value?.trim() || "";
+      const hRaw = $("customHorizon")?.value?.trim() || "";
+      const slRaw = $("customSlPct")?.value?.trim() || "";
+      const stEl = $("customEvalStatus");
+      if (!ptRaw || !hRaw) { toast("请填写目标涨幅(%)和观察天数"); return; }
+      $("customEvalBtn").disabled = true;
+      if (stEl) stEl.textContent = "正在基于本地日线重算全量历史走势…";
+      try {
+        const resp = await apiPost("/api/custom-eval", {
+          profit_take_pct: Number(ptRaw),
+          horizon: Number(hRaw),
+          stop_loss_pct: slRaw === "" ? null : Number(slRaw),
+          dataset_version: $("opSyncDataset")?.value?.trim() || "",
+        });
+        state.customEval = resp;
+        state.ledPage = 1;
+        $("customEvalResetBtn")?.classList.remove("hidden");
+        const slTxt = resp.stop_loss === null ? "不设止损" : `止损 ${(resp.stop_loss * 100).toFixed(1)}%`;
+        if (stEl) stEl.textContent = `已重算 ${resp.evaluated_count} 条（${resp.horizon}天 / 目标+${(resp.profit_take * 100).toFixed(1)}% / ${slTxt} · 数据截至 ${resp.data_as_of || "—"} · 不改原台账）`;
+        renderAutoPaper();
+        toast(`已按 ${resp.horizon}天 / +${(resp.profit_take * 100).toFixed(1)}% 重算历史走势`);
+      } catch (err) {
+        if (stEl) stEl.textContent = `重算失败：${err.message}`;
+        toast(`自定义重算失败: ${err.message}`);
+      } finally {
+        $("customEvalBtn").disabled = !state.backendOnline;
+      }
+    });
+    $("customEvalResetBtn")?.addEventListener("click", () => {
+      state.customEval = null;
+      state.ledPage = 1;
+      $("customEvalResetBtn")?.classList.add("hidden");
+      if ($("customEvalStatus")) $("customEvalStatus").textContent = "已恢复各策略默认目标与止损（可随时重新填写如 5% / 5天）";
       renderAutoPaper();
     });
     $("exportPaper")?.addEventListener("click", () => {

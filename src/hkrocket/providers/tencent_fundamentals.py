@@ -56,8 +56,9 @@ def _opt_int(fields: list[str], idx: int) -> int | None:
 def parse_tencent_hk_quote_text(raw_text: str, *, fetched_at: str | None = None) -> dict[str, dict[str, Any]]:
     """Parse Tencent ``qt.gtimg.cn/q=r_hkXXXXX`` GBK response into normalized snapshots.
 
-    Field indices cross-checked against Eastmoney ``push2`` and mathematical ratios:
-    - [1] name_zh, [2] stock_code, [3] latest price, [30] quote_time, [32] pct_chg%
+    Field indices cross-checked against Eastmoney ``push2``, live quotes, and mathematical ratios:
+    - [1] name_zh, [2] stock_code, [3] latest price, [4] prev_close, [5] open, [6] volume (shares)
+    - [30] quote_time, [32] pct_chg%, [33] high, [34] low, [37] amount (HKD)
     - [39] pe_static, [44] market_cap_hkd_yi (HK-listed cap, 100M HKD), [46] name_en
     - [47] dividend_yield_pct (= [72] / [3] * 100), [48]/[49] 52w high/low
     - [57] pe_ttm, [58] pb, [60] board_lot, [72] dps_hkd, [75] currency
@@ -86,6 +87,12 @@ def parse_tencent_hk_quote_text(raw_text: str, *, fetched_at: str | None = None)
             "name_zh": name_zh,
             "name_en": name_en,
             "quote_price": _opt_float(fields, 3, zero_is_none=True),
+            "quote_prev_close": _opt_float(fields, 4, zero_is_none=True),
+            "quote_open": _opt_float(fields, 5, zero_is_none=True),
+            "quote_high": _opt_float(fields, 33, zero_is_none=True),
+            "quote_low": _opt_float(fields, 34, zero_is_none=True),
+            "quote_volume": _opt_float(fields, 6),
+            "quote_amount": _opt_float(fields, 37),
             "quote_pct_chg": _opt_float(fields, 32),
             "quote_time": quote_time,
             "pe_static": _opt_float(fields, 39, zero_is_none=True),

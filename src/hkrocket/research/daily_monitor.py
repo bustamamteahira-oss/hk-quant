@@ -1295,3 +1295,111 @@ def run_daily_scan(
         result["paper_track"] = l_res
     LOG.info("Completed fast daily scan: %s", result)
     return result
+
+
+def _json_scalar(val: object) -> object:
+    if val is None:
+        return None
+    if isinstance(val, (bool, np.bool_)):
+        return bool(val)
+    if isinstance(val, (date, datetime)):
+        return val.isoformat()
+    if isinstance(val, (int, np.integer)):
+        return int(val)
+    if isinstance(val, (float, np.floating)):
+        fv = float(val)
+        return fv if np.isfinite(fv) else None
+    try:
+        if pd.isna(val):
+            return None
+    except (TypeError, ValueError):
+        pass
+    return val
+
+
+def evaluate_ledger_custom_params(
+    bundle_dir: str | Path,
+    ledger_path: str | Path,
+    *,
+    horizon: int,
+    profit_take: float,
+    stop_loss: float | None = None,
+    max_entry_session_gap: int = 5,
+) -> dict:
+    """Re-evaluate existing ledger signals under custom (horizon, profit_take, stop_loss) without modifying CSV.
+
+    Passing ``stop_loss=None`` disables the lower barrier (uses ``-1.0``), measuring pure touch
+    probability and end-of-horizon gross return across ``horizon`` XHKG sessions.
+    """
+    if not (1 <= int(horizon) <= 120):
+        raise ValueError("horizon must be between 1 and 120")
+    if not (0.005 <= float(profit_take) <= 5.0):
+        raise ValueError("profit_take must be between 0.005 (0.5%) and 5.0 (500%)")
+    if stop_loss is not None and not (-0.95 <= float(stop_loss) <= -0.005):
+        raise ValueError("stop_loss must be between -0.95 (-95%) and -0.005 (-0.5%), or None")
+
+    bdir, _ = validate_bundle_dir(bundle_dir)
+    lpath = Path(ledger_path)
+    if not lpath.exists() or lpath.stat().st_size == 0:
+        return {
+            "horizon": int(horizon),
+            "profit_take": float(profit_take),
+            "stop_loss": float(stop_loss) if stop_loss is not None else None,
+            "data_as_of": None,
+            "rows": {},
+        }
+
+    led = pd.read_csv(lpath, dtype={"stock_code": str})
+    if led.empty:
+        return {
+            "horizon": int(horizon),
+            "profit_take": float(profit_take),
+            "stop_loss": float(stop_loss) if stop_loss is not None else None,
+            "data_as_of": None,
+            "rows": {},
+        }
+
+    led["signal_date"] = pd.to_datetime(led["signal_date"]).dt.date
+    led["stock_code"] = led["stock_code"].astype(str).str.zfill(5)
+    min_sig = min(led["signal_date"])
+    max_td = _bundle_max_date(bdir)
+    codes_needed = led["stock_code"].unique().tolist()
+    bars_by_code, d_to_s, _, eff_max_date = _load_forward_bars(bdir, codes_needed, min_sig, max_td)
+
+    eff_sl = -1.0 if stop_loss is None else float(stop_loss)
+    overrides: dict[str, dict] = {}
+    for rec in led.to_dict(orient="records"):
+        orig_h = int(float(rec["horizon"])) if pd.notna(rec.get("horizon")) else 0
+        orig_pt = round(float(rec["profit_take"]), 4) if pd.notna(rec.get("profit_take")) else 0.0
+        orig_sl = round(float(rec["stop_loss"]), 4) if pd.notna(rec.get("stop_loss")) else 0.0
+        key = f"{rec['signal_date'].isoformat()}|{rec['stock_code']}|{orig_h}|{orig_pt:.4f}|{orig_sl:.4f}"
+        sim_row = {
+            "signal_date": rec["signal_date"],
+            "stock_code": rec["stock_code"],
+            "tr_close_sig": rec.get("tr_close_sig"),
+            "horizon": int(horizon),
+            "profit_take": float(profit_take),
+            "stop_loss": eff_sl,
+        }
+        fwd = _evaluate_ledger_row_forward(
+            sim_row,
+            bars_by_code.get(rec["stock_code"]),
+            d_to_s,
+            eff_max_date,
+            max_entry_session_gap=max_entry_session_gap,
+        )
+        out_entry = {k: _json_scalar(v) for k, v in fwd.items()}
+        out_entry["horizon"] = int(horizon)
+        out_entry["profit_take"] = float(profit_take)
+        out_entry["stop_loss"] = float(stop_loss) if stop_loss is not None else None
+        overrides[key] = out_entry
+
+    return {
+        "horizon": int(horizon),
+        "profit_take": float(profit_take),
+        "stop_loss": float(stop_loss) if stop_loss is not None else None,
+        "dataset_version": bdir.name,
+        "data_as_of": str(eff_max_date),
+        "evaluated_count": len(overrides),
+        "rows": overrides,
+    }

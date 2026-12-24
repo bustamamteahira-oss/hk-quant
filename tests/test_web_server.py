@@ -319,8 +319,14 @@ def test_tencent_hk_fundamentals_parser_and_api_cache(tmp_path: Path, monkeypatc
     f[1] = "中远海运国际"
     f[2] = "00517"
     f[3] = "7.675"
+    f[4] = "7.510"
+    f[5] = "7.520"
+    f[6] = "1234567"
     f[30] = "2026/12/23 16:08:14"
     f[32] = "2.20"
+    f[33] = "7.720"
+    f[34] = "7.480"
+    f[37] = "9382710.5"
     f[39] = "14.59"
     f[44] = "112.5133"
     f[46] = "COSCO SHIP INTL"
@@ -338,6 +344,12 @@ def test_tencent_hk_fundamentals_parser_and_api_cache(tmp_path: Path, monkeypatc
     parsed = parse_tencent_hk_quote_text(raw, fetched_at=datetime.now(timezone.utc).isoformat())
     item = parsed["00517"]
     assert item["name_zh"] == "中远海运国际"
+    assert item["quote_prev_close"] == pytest.approx(7.510)
+    assert item["quote_open"] == pytest.approx(7.520)
+    assert item["quote_high"] == pytest.approx(7.720)
+    assert item["quote_low"] == pytest.approx(7.480)
+    assert item["quote_volume"] == pytest.approx(1234567.0)
+    assert item["quote_amount"] == pytest.approx(9382710.5)
     assert item["pe_ttm"] == pytest.approx(14.62)
     assert item["pe_static"] == pytest.approx(14.59)
     assert item["pb"] == pytest.approx(1.40)
@@ -378,6 +390,48 @@ def test_tencent_hk_fundamentals_parser_and_api_cache(tmp_path: Path, monkeypatc
         code, _ = _http_req(f"http://127.0.0.1:{port}/api/fundamentals?codes=00517&refresh=1")
         assert code == 200
         assert calls["n"] == 2
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_custom_eval_api_validation_and_response(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = _seed_workspace(tmp_path)
+
+    def _fake_eval(bundle_dir: Path, ledger_path: Path, *, horizon: int, profit_take: float, stop_loss: float | None = None) -> dict:
+        assert horizon == 5
+        assert profit_take == pytest.approx(0.05)
+        assert stop_loss is None
+        return {
+            "horizon": horizon,
+            "profit_take": profit_take,
+            "stop_loss": stop_loss,
+            "dataset_version": bundle_dir.name,
+            "data_as_of": "2026-12-23",
+            "evaluated_count": 1,
+            "rows": {"2026-12-10|00517|10|0.1500|-0.1500": {"horizon": 5, "profit_take": 0.05, "stop_loss": None, "tb_status": "complete_upper_hit"}},
+        }
+
+    monkeypatch.setattr("hkrocket.web.server.evaluate_ledger_custom_params", _fake_eval)
+    httpd, _ = create_server(repo, host="127.0.0.1", port=0)
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        code, _ = _http_req(f"{base}/api/custom-eval", method="POST", body={"profit_take_pct": 5, "horizon": 0})
+        assert code == 400
+        code, _ = _http_req(f"{base}/api/custom-eval", method="POST", body={"profit_take_pct": 0.1, "horizon": 5})
+        assert code == 400
+        code, body = _http_req(
+            f"{base}/api/custom-eval",
+            method="POST",
+            body={"profit_take_pct": 5, "horizon": 5, "stop_loss_pct": None, "dataset_version": "v20261223_p2"},
+        )
+        assert code == 200
+        payload = json.loads(body)
+        assert payload["evaluated_count"] == 1
+        assert payload["rows"]["2026-12-10|00517|10|0.1500|-0.1500"]["tb_status"] == "complete_upper_hit"
     finally:
         httpd.shutdown()
         httpd.server_close()
