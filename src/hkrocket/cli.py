@@ -346,9 +346,9 @@ def build_parser() -> argparse.ArgumentParser:
     mla.add_argument("--output-dir", default="reports/ml_alpha_latest", help="Output directory for ML alpha reports")
     mla.add_argument(
         "--backend",
-        choices=("auto", "lightgbm", "sklearn", "numpy_linear"),
-        default="auto",
-        help="Model backend (auto picks lightgbm -> sklearn -> numpy_linear)",
+        choices=("all", "ensemble", "auto", "lightgbm", "sklearn", "numpy_linear"),
+        default="all",
+        help="Model backend: all/ensemble runs every available model + equal-weight z-score ensemble (default: all)",
     )
     mla.add_argument("--horizon", type=int, default=30, help="Max holding XHKG sessions (default: 30)")
     mla.add_argument("--initial-sl", type=float, default=-0.15, help="Initial hard stop-loss decimal (e.g. -0.15 for -15%%)")
@@ -1201,11 +1201,19 @@ def _run(args: argparse.Namespace) -> int:
         )
         s = res["summary"]
         ic_s = f"{s['mean_rank_ic']:.4f}" if s.get("mean_rank_ic") is not None else "n/a"
+        models_run = s.get("models_run") or [s["backend"]]
+        unavail = s.get("unavailable_backends") or {}
         print(
-            f"ML Alpha finished in {s['elapsed_seconds']}s: backend={s['backend']}, "
-            f"folds={s['n_folds_evaluated']}, mean_rank_ic={ic_s}"
+            f"ML Alpha v2 finished in {s['elapsed_seconds']}s: primary={s['backend']}, "
+            f"models_run={','.join(models_run)}, ensemble={bool(s.get('ensemble_included'))}, "
+            f"mtm={s.get('mtm_mode', 'legacy')}, folds={s['n_folds_evaluated']}, "
+            f"mean_rank_ic={ic_s}, audit_trades={s.get('oos_audit_trade_count', 0)}"
         )
+        for bn, err_txt in unavail.items():
+            print(f"[WARN] Optional backend '{bn}' skipped: {err_txt}")
         print(f"Report: {res['report_md']}")
+        print(f"Trades: {res.get('oos_trades_csv', '')}")
+        print(f"Liquidity: {res.get('liquidity_tiers_csv', '')}")
         return 0
 
     if args.command == "serve":

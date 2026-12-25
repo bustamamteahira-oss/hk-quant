@@ -32,7 +32,7 @@ _NUM_SPLIT_RE = re.compile(r"(\d+)")
 
 ALLOWED_POLICIES = frozenset({"policy_v2", "policy_v1"})
 ALLOWED_SOURCES = frozenset({"tencent", "sina", "auto", "yahoo", "eastmoney", "tickflow"})
-ALLOWED_ML_BACKENDS = frozenset({"auto", "lightgbm", "sklearn", "numpy_linear"})
+ALLOWED_ML_BACKENDS = frozenset({"all", "ensemble", "auto", "lightgbm", "sklearn", "numpy_linear"})
 DB_WRITE_ACTIONS = frozenset({
     "daily_sync_and_scan",
     "export_bundle",
@@ -424,7 +424,7 @@ def build_action_steps(
         raw_out = str(p.get("output_dir") or "").strip()
         out_name = validate_safe_name(raw_out, label="output_dir") if raw_out else _new_dated_ml_dir(repo_root)
         out_dir = _resolve_child_dir(reports_root, out_name, label="output_dir")
-        backend = str(p.get("backend") or "auto").strip().lower()
+        backend = str(p.get("backend") or "all").strip().lower()
         if backend not in ALLOWED_ML_BACKENDS:
             raise ValueError(f"Invalid backend: {backend!r}")
         h = _validate_int(p.get("horizon"), label="horizon", lo=5, hi=90, default=30)
@@ -453,7 +453,8 @@ def build_action_steps(
             "--n-folds", str(nf),
             "--seed", str(seed),
         ]
-        return [(f"运行 AI 多头暴涨预测 ({backend}) → reports/{out_name}", _cmd(*args))]
+        lbl_mode = "全部模型+融合" if backend in ("all", "ensemble") else backend
+        return [(f"运行 AI 多头暴涨预测 v2 ({lbl_mode}) → reports/{out_name}", _cmd(*args))]
 
     if action == "daily_sync_and_scan":
         lookback = _validate_int(p.get("lookback_days"), label="lookback_days", lo=1, hi=60, default=10)

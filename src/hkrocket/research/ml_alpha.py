@@ -42,7 +42,18 @@ from .surge_study import (
 
 LOG = logging.getLogger(__name__)
 
-ML_SCHEMA_VERSION = "ml_alpha_v1_chandelier_purged_wf"
+ML_SCHEMA_VERSION = "ml_alpha_v2_ensemble_mtm_audited"
+
+INDIVIDUAL_ML_BACKENDS: tuple[str, ...] = ("lightgbm", "sklearn", "numpy_linear")
+MARKET_REGIME_FEATURES: frozenset[str] = frozenset({
+    "mkt_breadth_above_ma20", "mkt_breadth_delta_5d",
+    "mkt_ew_ret_5d", "mkt_ew_ret_20d", "mkt_xs_ret_1d_std",
+})
+LIQUIDITY_TIER_FLOORS: tuple[tuple[str, float], ...] = (
+    ("liq_1m", 1_000_000.0),
+    ("liq_3m", 3_000_000.0),
+    ("liq_10m", 10_000_000.0),
+)
 
 # Hard-coded strictly causal feature allowlist (NO post-hoc or forward columns permitted!).
 ALLOWED_ML_FEATURES: tuple[str, ...] = (
@@ -129,26 +140,52 @@ def _atomic_write_csv(df: pd.DataFrame, path: Path) -> None:
         raise
 
 
+def detect_available_ml_backends() -> tuple[list[str], dict[str, str]]:
+    """Probe all ML backends independently; return ``(available, errors)``."""
+    available: list[str] = []
+    errors: dict[str, str] = {}
+    for name, mod_name, hint in (
+        ("lightgbm", "lightgbm", "Install with `pip install -e '.[dev,ml]'` (on macOS also run `brew install libomp`)"),
+        ("sklearn", "sklearn.ensemble", "Install with `pip install -e '.[dev,ml]'`"),
+    ):
+        try:
+            __import__(mod_name)
+            available.append(name)
+        except Exception as exc:
+            err_msg = f"{type(exc).__name__}: {exc} ({hint})"
+            errors[name] = err_msg
+            LOG.warning("ML backend %s unavailable: %s", name, err_msg)
+    available.append("numpy_linear")
+    return available, errors
+
+
 def detect_ml_backend(preferred: str = "auto") -> str:
-    """Select best available ML backend: lightgbm -> sklearn -> numpy_linear."""
+    """Select best available ML backend (or pass through ``all`` / ``ensemble``)."""
     pref = (preferred or "auto").strip().lower()
+    if pref in ("all", "ensemble"):
+        return pref
     if pref == "numpy_linear":
         return "numpy_linear"
-    if pref in ("auto", "lightgbm"):
-        try:
-            import lightgbm  # noqa: F401
-            return "lightgbm"
-        except Exception:
-            if pref == "lightgbm":
-                LOG.warning("lightgbm requested but unavailable; falling back")
-    if pref in ("auto", "lightgbm", "sklearn"):
-        try:
-            import sklearn.ensemble  # noqa: F401
-            return "sklearn"
-        except Exception:
-            if pref == "sklearn":
-                LOG.warning("sklearn requested but unavailable; falling back to numpy_linear")
-    return "numpy_linear"
+    available, _ = detect_available_ml_backends()
+    if pref in available:
+        return pref
+    if pref in ("lightgbm", "sklearn"):
+        LOG.warning("Requested backend %s unavailable; falling back to %s", pref, available[0])
+    return available[0]
+
+
+def _resolve_backend_plan(preferred: str) -> tuple[list[str], bool, dict[str, str]]:
+    """Return ``(individual_backends_to_run, include_ensemble, unavailable_errors)``."""
+    pref = (preferred or "auto").strip().lower()
+    available, errors = detect_available_ml_backends()
+    if pref in ("all", "ensemble"):
+        return available, (len(available) >= 2), errors
+    if pref == "auto":
+        return [available[0]], False, errors
+    if pref in available:
+        return [pref], False, errors
+    LOG.warning("Requested backend %s unavailable; falling back to %s", pref, available[0])
+    return [available[0]], False, errors
 
 
 def validate_feature_allowlist(feature_cols: list[str] | tuple[str, ...]) -> list[str]:
@@ -200,6 +237,8 @@ def compute_ratchet_chandelier_exits(
     out_status = np.full(n, "insufficient_future_window", dtype=object)
     out_end_date = np.full(n, None, dtype=object)
     out_entry_date = np.full(n, None, dtype=object)
+    out_exit_date = np.full(n, None, dtype=object)
+    out_entry_open = np.full(n, np.nan, dtype="float64")
     out_hit_20 = np.zeros(n, dtype=bool)
     out_hit_30 = np.zeros(n, dtype=bool)
     out_crash_15 = np.zeros(n, dtype=bool)
@@ -209,7 +248,8 @@ def compute_ratchet_chandelier_exits(
             "gross_return": out_ret, "mfe": out_mfe, "mae": out_mae,
             "holding_sessions": out_hold, "exit_reason": out_reason,
             "label_status": out_status, "window_end_date": out_end_date,
-            "entry_date": out_entry_date, "y_surge_20": out_hit_20,
+            "entry_date": out_entry_date, "exit_date": out_exit_date,
+            "entry_open": out_entry_open, "y_surge_20": out_hit_20,
             "y_surge_30": out_hit_30, "y_crash_15": out_crash_15,
         }
 
@@ -260,7 +300,8 @@ def compute_ratchet_chandelier_exits(
             "gross_return": out_ret, "mfe": out_mfe, "mae": out_mae,
             "holding_sessions": out_hold, "exit_reason": out_reason,
             "label_status": out_status, "window_end_date": out_end_date,
-            "entry_date": out_entry_date, "y_surge_20": out_hit_20,
+            "entry_date": out_entry_date, "exit_date": out_exit_date,
+            "entry_open": out_entry_open, "y_surge_20": out_hit_20,
             "y_surge_30": out_hit_30, "y_crash_15": out_crash_15,
         }
 
@@ -355,6 +396,8 @@ def compute_ratchet_chandelier_exits(
     out_reason[valid_idx] = exit_rsn
     out_status[valid_idx] = STATUS_COMPLETE
     out_entry_date[valid_idx] = tdates[valid_idx + 1]
+    out_exit_date[valid_idx] = tdates[valid_idx + exit_hold.astype("int64")]
+    out_entry_open[valid_idx] = eo
     out_end_date[valid_idx] = [
         sidx_to_date.get(int(s), tdates[valid_idx[j] + horizon])
         for j, s in enumerate((e_sidx[valid_idx] + horizon - 1).tolist())
@@ -372,6 +415,8 @@ def compute_ratchet_chandelier_exits(
         "label_status": out_status,
         "window_end_date": out_end_date,
         "entry_date": out_entry_date,
+        "exit_date": out_exit_date,
+        "entry_open": out_entry_open,
         "y_surge_20": out_hit_20,
         "y_surge_30": out_hit_30,
         "y_crash_15": out_crash_15,
@@ -656,6 +701,34 @@ def _fit_predict_heads(
     return p_ret, p_surge, p_crash, imp
 
 
+def _event_robustness_stats(vals: np.ndarray | pd.Series) -> dict[str, float]:
+    """Compute gross return summary including top-1% / top-5% outlier-trimmed means."""
+    arr = pd.to_numeric(vals, errors="coerce").to_numpy(dtype="float64") if not isinstance(vals, np.ndarray) else vals.astype("float64")
+    arr = arr[np.isfinite(arr)]
+    if arr.size == 0:
+        return {
+            "mean": np.nan, "median": np.nan, "trim1_mean": np.nan, "trim5_mean": np.nan,
+            "p10": np.nan, "p90": np.nan, "max": np.nan, "min": np.nan, "win_rate": np.nan,
+        }
+    s_arr = np.sort(arr)
+    n = s_arr.size
+    cut1 = max(1, int(math.floor(n * 0.01))) if n >= 50 else 0
+    cut5 = max(1, int(math.floor(n * 0.05))) if n >= 20 else 0
+    t1 = s_arr[: n - cut1] if cut1 > 0 else s_arr
+    t5 = s_arr[: n - cut5] if cut5 > 0 else s_arr
+    return {
+        "mean": float(s_arr.mean()),
+        "median": float(np.median(s_arr)),
+        "trim1_mean": float(t1.mean()) if t1.size else np.nan,
+        "trim5_mean": float(t5.mean()) if t5.size else np.nan,
+        "p10": float(np.percentile(s_arr, 10.0)),
+        "p90": float(np.percentile(s_arr, 90.0)),
+        "max": float(s_arr[-1]),
+        "min": float(s_arr[0]),
+        "win_rate": float((s_arr > 0.0).mean()),
+    }
+
+
 def _simulate_slot_portfolio(
     signals_df: pd.DataFrame,
     *,
@@ -664,20 +737,29 @@ def _simulate_slot_portfolio(
     all_dates: list[date],
     max_slots: int = 10,
     score_col: str | None = None,
-) -> tuple[dict[str, float], pd.DataFrame]:
-    """Simulate a non-overlapping equal-weight `max_slots` gross portfolio with cash recycling."""
+    mtm_closes: dict[str, dict[date, float]] | None = None,
+    entry_date_col: str | None = None,
+    exit_date_col: str | None = None,
+    entry_open_col: str | None = None,
+    return_trades: bool = False,
+) -> tuple[dict[str, float], pd.DataFrame] | tuple[dict[str, float], pd.DataFrame, list[dict[str, Any]]]:
+    """Simulate a non-overlapping equal-weight ``max_slots`` gross portfolio with cash recycling.
+
+    When ``mtm_closes`` is supplied, open positions are marked daily at ``tr_close / entry_open``
+    (true daily mark-to-market for honest max drawdown & Sharpe). When ``mtm_closes`` is None,
+    open positions stay marked at cost until ``exit_day_idx <= di`` (zero early P&L booking).
+    """
+    empty_stats: dict[str, float] = {
+        "trades": 0, "total_gross_ret": 0.0, "cagr_gross": 0.0,
+        "max_dd": 0.0, "mean_trade_gross": np.nan, "win_rate": np.nan, "sharpe_approx": 0.0,
+    }
+    empty_curve = pd.DataFrame(columns=["trade_date", "equity", "active_slots"])
     if signals_df.empty or not all_dates:
-        return {
-            "trades": 0, "total_gross_ret": 0.0, "cagr_gross": 0.0,
-            "max_dd": 0.0, "mean_trade_gross": np.nan, "win_rate": np.nan, "sharpe_approx": 0.0,
-        }, pd.DataFrame(columns=["trade_date", "equity", "active_slots"])
+        return (empty_stats, empty_curve, []) if return_trades else (empty_stats, empty_curve)
 
     work = signals_df.dropna(subset=[ret_col, hold_col, "signal_date"]).copy()
     if work.empty:
-        return {
-            "trades": 0, "total_gross_ret": 0.0, "cagr_gross": 0.0,
-            "max_dd": 0.0, "mean_trade_gross": np.nan, "win_rate": np.nan, "sharpe_approx": 0.0,
-        }, pd.DataFrame(columns=["trade_date", "equity", "active_slots"])
+        return (empty_stats, empty_curve, []) if return_trades else (empty_stats, empty_curve)
 
     sort_cols = ["signal_date"] + ([score_col] if score_col and score_col in work.columns else [])
     asc = [True] + ([False] if score_col and score_col in work.columns else [])
@@ -685,10 +767,9 @@ def _simulate_slot_portfolio(
     date_to_i = {d: i for i, d in enumerate(all_dates)}
     n_d = len(all_dates)
 
-    # Active positions tracked as (exit_day_idx, stock_code, cost_allocated, final_val).
-    # Open positions are marked at cost until exit_day_idx <= di so future P&L is never booked early!
+    # Active positions: (exit_day_idx, entry_day_idx, stock_code, cost_alloc, entry_open, final_val, last_known_val)
     cash = 1.0
-    active: list[tuple[int, str, float, float]] = []
+    active: list[list[Any]] = []
     by_day: dict[int, list[dict[str, Any]]] = {}
     for rec in work.to_dict("records"):
         di = date_to_i.get(rec["signal_date"])
@@ -698,24 +779,44 @@ def _simulate_slot_portfolio(
     eq_vals = np.ones(n_d, dtype="float64")
     slot_vals = np.zeros(n_d, dtype="int32")
     trade_rets: list[float] = []
+    audit_trades: list[dict[str, Any]] = []
     slot_frac = 1.0 / float(max(1, max_slots))
     open_codes: set[str] = set()
 
+    def _mark_pos(pos: list[Any], cur_date: date, cur_di: int) -> float:
+        cost = float(pos[3])
+        if mtm_closes is None or cur_di < int(pos[1]):
+            return cost
+        e_px = float(pos[4])
+        if not (np.isfinite(e_px) and e_px > 0.0):
+            return float(pos[6])
+        c_map = mtm_closes.get(str(pos[2]))
+        if not c_map:
+            return float(pos[6])
+        px = c_map.get(cur_date)
+        if px is not None and np.isfinite(px) and px > 0.0:
+            val = cost * (float(px) / e_px)
+            pos[6] = val
+            return val
+        return float(pos[6])
+
     for di in range(n_d):
+        cur_d = all_dates[di]
         # Settle positions maturing on or before di.
-        still: list[tuple[int, str, float, float]] = []
-        for ex_i, code, cost, final_val in active:
-            if ex_i <= di:
-                cash += final_val
-                open_codes.discard(code)
+        still: list[list[Any]] = []
+        for pos in active:
+            if int(pos[0]) <= di:
+                cash += float(pos[5])
+                open_codes.discard(str(pos[2]))
             else:
-                still.append((ex_i, code, cost, final_val))
+                still.append(pos)
         active = still
 
-        # Open new positions into free slots (no duplicate holding of same code).
+        # Compute mark-to-market equity BEFORE opening new slots on di.
+        open_val = sum(_mark_pos(pos, cur_d, di) for pos in active)
         free_slots = max_slots - len(active)
         if free_slots > 0 and di in by_day:
-            cur_eq = cash + sum(cost for _, _, cost, _ in active)
+            cur_eq = cash + open_val
             per_slot = min(cash / free_slots, cur_eq * slot_frac)
             for rec in by_day[di]:
                 if len(active) >= max_slots or cash < 1e-6:
@@ -726,18 +827,52 @@ def _simulate_slot_portfolio(
                 alloc = min(cash, per_slot)
                 r = float(rec[ret_col])
                 h = max(1, int(round(float(rec[hold_col]))))
-                ex_i = min(n_d - 1, di + h)
+                ex_d_raw = rec.get(exit_date_col) if exit_date_col else None
+                en_d_raw = rec.get(entry_date_col) if entry_date_col else None
+                ex_i = date_to_i.get(ex_d_raw) if ex_d_raw is not None else None
+                if ex_i is None:
+                    ex_i = min(n_d - 1, di + h)
+                en_i = date_to_i.get(en_d_raw) if en_d_raw is not None else min(n_d - 1, di + 1)
+                e_open = float(rec[entry_open_col]) if (entry_open_col and rec.get(entry_open_col) is not None and pd.notna(rec.get(entry_open_col))) else np.nan
+                final_val = alloc * (1.0 + r)
                 cash -= alloc
-                active.append((ex_i, sc, alloc, alloc * (1.0 + r)))
+                active.append([ex_i, en_i, sc, alloc, e_open, final_val, alloc])
                 open_codes.add(sc)
                 trade_rets.append(r)
+                if return_trades:
+                    audit_trades.append({
+                        "signal_date": rec.get("signal_date"),
+                        "entry_date": en_d_raw,
+                        "exit_date": ex_d_raw if ex_d_raw is not None else all_dates[ex_i],
+                        "stock_code": sc,
+                        "raw_close": rec.get("raw_close"),
+                        "amount": rec.get("amount"),
+                        "vr20_mean": rec.get("vr20_mean"),
+                        "ret_5d": rec.get("ret_5d"),
+                        "range_20_prev": rec.get("range_20_prev"),
+                        "entry_open": e_open,
+                        "holding_sessions": h,
+                        "exit_reason": rec.get("chandelier_reason") if ret_col == "chandelier_ret" else "fixed_tb",
+                        "gross_return": r,
+                        "mfe": rec.get("mfe"),
+                        "mae": rec.get("mae"),
+                        "ml_alpha_score": rec.get("ml_alpha_score"),
+                        "pred_chandelier_ret": rec.get("pred_chandelier_ret"),
+                        "pred_p_surge20": rec.get("pred_p_surge20"),
+                        "pred_p_crash15": rec.get("pred_p_crash15"),
+                        "entry_route": rec.get("entry_route"),
+                        "is_rule_g": bool(rec.get("is_rule_g", False)),
+                        "portfolio_alloc_frac": float(alloc / max(cur_eq, 1e-12)),
+                        "portfolio_pnl_contrib": float((alloc * r) / max(cur_eq, 1e-12)),
+                    })
 
-        eq_vals[di] = cash + sum(cost for _, _, cost, _ in active)
+        # Recompute end-of-day equity (newly opened positions mark at cost on signal_date since di < en_i).
+        eq_vals[di] = cash + sum(_mark_pos(pos, cur_d, di) for pos in active)
         slot_vals[di] = len(active)
 
-    # Flush remaining open positions at end (all labels are complete) without modifying entry days.
-    settled_end_eq = cash + sum(final_val for _, _, _, final_val in active)
-    if active:
+    settled_end_eq = cash + sum(float(pos[5]) for pos in active)
+    # Only overwrite final day if mtm_closes is disabled; with extended all_dates all complete trades settle on their real exit_date!
+    if active and mtm_closes is None:
         eq_vals[-1] = settled_end_eq
     end_eq = float(settled_end_eq)
     total_ret = end_eq - 1.0
@@ -750,7 +885,7 @@ def _simulate_slot_portfolio(
     sharpe = float((d_rets.mean() / d_rets.std(ddof=1)) * math.sqrt(245.0)) if len(d_rets) > 2 and d_rets.std(ddof=1) > 1e-12 else 0.0
     curve_df = pd.DataFrame({"trade_date": all_dates, "equity": eq_vals, "active_slots": slot_vals})
     tr_arr = np.asarray(trade_rets, dtype="float64")
-    return {
+    stats = {
         "trades": int(len(tr_arr)),
         "total_gross_ret": float(total_ret),
         "cagr_gross": float(cagr),
@@ -758,7 +893,8 @@ def _simulate_slot_portfolio(
         "mean_trade_gross": float(tr_arr.mean()) if tr_arr.size else np.nan,
         "win_rate": float((tr_arr > 0.0).mean()) if tr_arr.size else np.nan,
         "sharpe_approx": sharpe,
-    }, curve_df
+    }
+    return (stats, curve_df, audit_trades) if return_trades else (stats, curve_df)
 
 
 def _build_expanding_folds(
@@ -814,6 +950,32 @@ def _by_date_xs_zscore(vals: np.ndarray, signal_dates: np.ndarray) -> np.ndarray
     return out
 
 
+def _build_mtm_closes(panel: pd.DataFrame, needed_codes: set[str], min_date: date) -> dict[str, dict[date, float]]:
+    """Build lightweight ``code -> {trade_date: tr_close}`` lookup only for traded codes."""
+    if not needed_codes or panel.empty:
+        return {}
+    sub = panel[panel["stock_code"].astype(str).isin(needed_codes) & (panel["trade_date"] >= min_date)]
+    if sub.empty:
+        return {}
+    closes = pd.to_numeric(sub["tr_close"], errors="coerce").to_numpy(dtype="float64")
+    codes = sub["stock_code"].astype(str).to_numpy()
+    dates = sub["trade_date"].to_numpy(dtype=object)
+    out: dict[str, dict[date, float]] = {}
+    for sc, dt, px in zip(codes, dates, closes):
+        if np.isfinite(px) and px > 0.0 and dt is not None:
+            out.setdefault(sc, {})[dt] = float(px)
+    return out
+
+
+def _backend_display_zh(name: str) -> str:
+    return {
+        "ensemble": "融合Ensemble",
+        "lightgbm": "LightGBM",
+        "sklearn": "Sklearn树",
+        "numpy_linear": "线性Ridge",
+    }.get(name, name)
+
+
 def run_ml_alpha_study(
     bundle_dir: str | Path,
     *,
@@ -838,11 +1000,13 @@ def run_ml_alpha_study(
     _panel_override: pd.DataFrame | None = None,
     _sidx_to_date_override: dict[int, date] | None = None,
 ) -> dict[str, Any]:
-    """Run expanding Purged Walk-Forward ML Alpha + Ratchet/Chandelier Exit benchmark."""
+    """Run expanding Purged Walk-Forward ML Alpha v2 (multi-model + ensemble + daily MTM audit)."""
     t0 = time.perf_counter()
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    eff_backend = detect_ml_backend(backend)
+    indiv_backends, include_ensemble, unavailable_errs = _resolve_backend_plan(backend)
+    primary_backend = "ensemble" if include_ensemble else indiv_backends[0]
+    models_to_eval = (["ensemble"] + indiv_backends) if include_ensemble else list(indiv_backends)
 
     if _panel_override is not None and _sidx_to_date_override is not None:
         raw_panel = _panel_override.sort_values(["stock_code", "session_index"]).reset_index(drop=True)
@@ -866,7 +1030,6 @@ def run_ml_alpha_study(
     regime_daily = compute_causal_market_regime(raw_panel)
     panel, feat_cols = _enrich_ml_features(raw_panel, regime_daily)
 
-    # Candidate pool: liquid tradable HK stocks (avoids fitting noise on dead penny shells).
     amt = pd.to_numeric(panel["amount"], errors="coerce").to_numpy(dtype="float64")
     act20 = pd.to_numeric(panel["active_days_20"], errors="coerce").to_numpy(dtype="float64")
     rc = pd.to_numeric(panel["raw_close"], errors="coerce").to_numpy(dtype="float64")
@@ -875,7 +1038,6 @@ def run_ml_alpha_study(
         & np.isfinite(act20) & (act20 >= float(min_active_days))
         & np.isfinite(rc) & (rc >= float(min_raw_close))
     )
-    # Fixed anchor G mask for head-to-head comparison on identical OOS test dates.
     vr20_m = pd.to_numeric(panel["vr20_mean"], errors="coerce").to_numpy(dtype="float64")
     cpos = pd.to_numeric(panel["close_pos"], errors="coerce").to_numpy(dtype="float64")
     pers5 = pd.to_numeric(panel["persist_amt_5d"], errors="coerce").to_numpy(dtype="float64")
@@ -911,6 +1073,7 @@ def run_ml_alpha_study(
     X_all = panel[feat_cols].apply(pd.to_numeric, errors="coerce").to_numpy(dtype="float64")
     tdates = panel["trade_date"].to_numpy(dtype=object)
     codes = panel["stock_code"].astype(str).to_numpy()
+    code_ids = pd.factorize(panel["stock_code"].astype(str), sort=False)[0].astype("int32")
     sidxs = panel["session_index"].to_numpy(dtype="int64")
     w_ends = ch_lbl["window_end_date"]
     y_ret_all = ch_lbl["gross_return"]
@@ -918,18 +1081,18 @@ def run_ml_alpha_study(
     y_s30_all = ch_lbl["y_surge_30"].astype("int8")
     y_crash_all = ch_lbl["y_crash_15"].astype("int8")
     y_mfe_all = ch_lbl["mfe"]
+    y_mae_all = ch_lbl["mae"]
 
     latest_date = panel["trade_date"].max()
     latest_pool_idx = np.flatnonzero(pool_mask & (tdates == latest_date))
 
     fold_rows: list[dict[str, Any]] = []
-    oos_frames: list[pd.DataFrame] = []
-    imp_accum = np.zeros(len(feat_cols), dtype="float64")
-    imp_folds = 0
-    latest_preds = pd.DataFrame()
+    oos_base_frames: list[pd.DataFrame] = []
+    oos_model_preds: dict[str, list[pd.DataFrame]] = {m: [] for m in models_to_eval}
+    imp_accums: dict[str, np.ndarray] = {b: np.zeros(len(feat_cols), dtype="float64") for b in indiv_backends}
+    imp_counts: dict[str, int] = {b: 0 for b in indiv_backends}
 
     for fi, (tr_end, te_start, te_end) in enumerate(folds, start=1):
-        # Strictly purged training mask: window_end_date < te_start!
         w_ok = np.array([wd is not None and wd < te_start for wd in w_ends], dtype=bool)
         tr_idx = np.flatnonzero(labeled_pool & (tdates <= tr_end) & w_ok)
         te_idx = np.flatnonzero(labeled_pool & (tdates >= te_start) & (tdates <= te_end))
@@ -940,45 +1103,89 @@ def run_ml_alpha_study(
         X_tr = prep.fit_transform(X_all[tr_idx])
         X_te = prep.transform(X_all[te_idx])
         w_tr = _compute_sample_weights(codes[tr_idx], sidxs[tr_idx], tdates[tr_idx], horizon)
-
-        p_ret_te, p_s20_te, p_cr_te, imp_f = _fit_predict_heads(
-            eff_backend, X_tr, y_ret_all[tr_idx], y_s20_all[tr_idx], y_crash_all[tr_idx], w_tr, X_te, seed=seed + fi,
-        )
-        # Map fold importance back to full feature vector via keep_mask.
-        if prep.keep_mask is not None and prep.keep_mask.any() and len(imp_f) == int(prep.keep_mask.sum()):
-            full_imp = np.zeros(len(feat_cols), dtype="float64")
-            full_imp[prep.keep_mask] = imp_f
-            imp_accum += full_imp
-            imp_folds += 1
-
         te_dates = tdates[te_idx]
-        alpha_score = (
-            _by_date_xs_zscore(p_ret_te, te_dates)
-            + 0.60 * _by_date_xs_zscore(p_s20_te, te_dates)
-            - 0.50 * _by_date_xs_zscore(p_cr_te, te_dates)
-        )
-        fold_df = pd.DataFrame({
+
+        # Exact TB exit dates for MTM & audit (guarded to same security).
+        tb_hold_te = np.where(is_comp_tb[te_idx], tb_lbl["holding_sessions"][te_idx], np.nan)
+        tb_exit_dates = np.full(te_idx.size, None, dtype=object)
+        for j, ti in enumerate(te_idx):
+            h_v = tb_hold_te[j]
+            if np.isfinite(h_v):
+                p_ex = int(ti) + max(1, int(round(float(h_v))))
+                if p_ex < len(tdates) and code_ids[p_ex] == code_ids[ti]:
+                    tb_exit_dates[j] = tdates[p_ex]
+
+        base_df = pd.DataFrame({
             "fold": fi,
-            "signal_date": tdates[te_idx],
+            "signal_date": te_dates,
+            "entry_date": ch_lbl["entry_date"][te_idx],
+            "exit_date": ch_lbl["exit_date"][te_idx],
+            "fixed_tb_exit_date": tb_exit_dates,
+            "entry_open": ch_lbl["entry_open"][te_idx],
             "stock_code": codes[te_idx],
-            "pred_chandelier_ret": p_ret_te,
-            "pred_p_surge20": p_s20_te,
-            "pred_p_crash15": p_cr_te,
-            "ml_alpha_score": alpha_score,
-            "entry_route": np.where(p_cr_te >= crash_route_threshold, "等待缩量回踩确认", "T+1开盘+移动止盈"),
+            "raw_close": rc[te_idx],
+            "amount": amt[te_idx],
+            "vr20_mean": vr20_m[te_idx],
+            "ret_5d": ret5[te_idx],
+            "range_20_prev": rng20[te_idx],
             "chandelier_ret": y_ret_all[te_idx],
             "chandelier_hold": ch_lbl["holding_sessions"][te_idx],
             "chandelier_reason": ch_lbl["exit_reason"][te_idx],
             "fixed_tb_ret": np.where(is_comp_tb[te_idx], tb_lbl["gross_return"][te_idx], np.nan),
-            "fixed_tb_hold": np.where(is_comp_tb[te_idx], tb_lbl["holding_sessions"][te_idx], np.nan),
+            "fixed_tb_hold": tb_hold_te,
             "mfe": y_mfe_all[te_idx],
+            "mae": y_mae_all[te_idx],
             "y_surge_20": y_s20_all[te_idx],
             "y_surge_30": y_s30_all[te_idx],
             "is_rule_g": rule_g_mask[te_idx],
         })
-        oos_frames.append(fold_df)
+        oos_base_frames.append(base_df)
 
-        # Daily Top-K selection metrics inside this fold.
+        fold_model_scores: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+        for b_i, bname_run in enumerate(indiv_backends):
+            p_ret_te, p_s20_te, p_cr_te, imp_f = _fit_predict_heads(
+                bname_run, X_tr, y_ret_all[tr_idx], y_s20_all[tr_idx], y_crash_all[tr_idx],
+                w_tr, X_te, seed=seed + fi * 13 + b_i,
+            )
+            if prep.keep_mask is not None and prep.keep_mask.any() and len(imp_f) == int(prep.keep_mask.sum()):
+                full_imp = np.zeros(len(feat_cols), dtype="float64")
+                full_imp[prep.keep_mask] = imp_f
+                imp_accums[bname_run] += full_imp
+                imp_counts[bname_run] += 1
+            a_sc = (
+                _by_date_xs_zscore(p_ret_te, te_dates)
+                + 0.60 * _by_date_xs_zscore(p_s20_te, te_dates)
+                - 0.50 * _by_date_xs_zscore(p_cr_te, te_dates)
+            )
+            fold_model_scores[bname_run] = (p_ret_te, p_s20_te, p_cr_te, a_sc)
+            oos_model_preds[bname_run].append(pd.DataFrame({
+                "pred_chandelier_ret": p_ret_te,
+                "pred_p_surge20": p_s20_te,
+                "pred_p_crash15": p_cr_te,
+                "ml_alpha_score": a_sc,
+                "entry_route": np.where(p_cr_te >= crash_route_threshold, "等待缩量回踩确认", "T+1开盘+移动止盈"),
+            }))
+
+        if include_ensemble:
+            ens_ret = np.mean([fold_model_scores[b][0] for b in indiv_backends], axis=0)
+            ens_s20 = np.mean([fold_model_scores[b][1] for b in indiv_backends], axis=0)
+            ens_cr = np.mean([fold_model_scores[b][2] for b in indiv_backends], axis=0)
+            ens_sc = _by_date_xs_zscore(
+                np.mean([fold_model_scores[b][3] for b in indiv_backends], axis=0), te_dates,
+            )
+            fold_model_scores["ensemble"] = (ens_ret, ens_s20, ens_cr, ens_sc)
+            oos_model_preds["ensemble"].append(pd.DataFrame({
+                "pred_chandelier_ret": ens_ret,
+                "pred_p_surge20": ens_s20,
+                "pred_p_crash15": ens_cr,
+                "ml_alpha_score": ens_sc,
+                "entry_route": np.where(ens_cr >= crash_route_threshold, "等待缩量回踩确认", "T+1开盘+移动止盈"),
+            }))
+
+        # Primary fold diagnostics + per-backend mean comparison columns.
+        p_ret_pri, _, _, sc_pri = fold_model_scores[primary_backend]
+        fold_df = base_df.copy()
+        fold_df["ml_alpha_score"] = sc_pri
         fold_df_ranked = fold_df.sort_values(["signal_date", "ml_alpha_score"], ascending=[True, False])
         topk_df = fold_df_ranked.groupby("signal_date", sort=False).head(top_k_daily)
         g_sub = fold_df[fold_df["is_rule_g"]]
@@ -986,11 +1193,13 @@ def run_ml_alpha_study(
         topk_ch = float(topk_df["chandelier_ret"].mean()) if not topk_df.empty else np.nan
         topk_tb = float(np.nanmean(topk_df["fixed_tb_ret"])) if not topk_df.empty and topk_df["fixed_tb_ret"].notna().any() else np.nan
         g_tb = float(np.nanmean(g_sub["fixed_tb_ret"])) if not g_sub.empty and g_sub["fixed_tb_ret"].notna().any() else np.nan
-        r_pred = pd.Series(p_ret_te).rank(method="average")
+        r_pred = pd.Series(p_ret_pri).rank(method="average")
         r_true = pd.Series(y_ret_all[te_idx]).rank(method="average")
         ic_s = r_pred.corr(r_true) if len(r_pred) >= 3 and r_pred.std() > 0 and r_true.std() > 0 else np.nan
-        fold_rows.append({
+
+        frow: dict[str, Any] = {
             "fold": fi,
+            "backend": primary_backend,
             "train_end": str(tr_end),
             "test_start": str(te_start),
             "test_end": str(te_end),
@@ -1005,23 +1214,44 @@ def run_ml_alpha_study(
             "pool_chandelier_gross_mean": base_ch,
             "rule_g_fixed_tb_gross_mean": g_tb,
             "excess_vs_pool_pp": (topk_ch - base_ch) if np.isfinite(topk_ch) else np.nan,
-        })
+        }
+        for m_name in models_to_eval:
+            if m_name != primary_backend:
+                f_m = base_df.copy()
+                f_m["sc"] = fold_model_scores[m_name][3]
+                tk_m = f_m.sort_values(["signal_date", "sc"], ascending=[True, False]).groupby("signal_date", sort=False).head(top_k_daily)
+                frow[f"{m_name}_chandelier_mean"] = float(tk_m["chandelier_ret"].mean()) if not tk_m.empty else np.nan
+        fold_rows.append(frow)
 
-    # Fit final model on ALL purged labeled rows to score latest trading day live signals!
+    # Fit final models on ALL purged labeled rows to score latest trading day consensus signals!
+    latest_preds = pd.DataFrame()
     if latest_pool_idx.size > 0 and np.flatnonzero(labeled_pool).size >= 30:
         all_tr_idx = np.flatnonzero(labeled_pool)
         prep_f = _FoldPreprocessor()
         Xf_tr = prep_f.fit_transform(X_all[all_tr_idx])
         Xf_lat = prep_f.transform(X_all[latest_pool_idx])
         wf_tr = _compute_sample_weights(codes[all_tr_idx], sidxs[all_tr_idx], tdates[all_tr_idx], horizon)
-        pl_ret, pl_s20, pl_cr, imp_lat = _fit_predict_heads(
-            eff_backend, Xf_tr, y_ret_all[all_tr_idx], y_s20_all[all_tr_idx], y_crash_all[all_tr_idx], wf_tr, Xf_lat, seed=seed,
-        )
-        if imp_folds == 0 and prep_f.keep_mask is not None and len(imp_lat) == int(prep_f.keep_mask.sum()):
-            imp_accum[prep_f.keep_mask] = imp_lat
-            imp_folds = 1
-        lat_score = _xs_zscore(pl_ret) + 0.60 * _xs_zscore(pl_s20) - 0.50 * _xs_zscore(pl_cr)
-        latest_preds = pd.DataFrame({
+        lat_models: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+        for b_i, bname_run in enumerate(indiv_backends):
+            pl_ret, pl_s20, pl_cr, imp_lat = _fit_predict_heads(
+                bname_run, Xf_tr, y_ret_all[all_tr_idx], y_s20_all[all_tr_idx], y_crash_all[all_tr_idx],
+                wf_tr, Xf_lat, seed=seed + 100 + b_i,
+            )
+            if imp_counts[bname_run] == 0 and prep_f.keep_mask is not None and len(imp_lat) == int(prep_f.keep_mask.sum()):
+                imp_accums[bname_run][prep_f.keep_mask] = imp_lat
+                imp_counts[bname_run] = 1
+            l_sc = _xs_zscore(pl_ret) + 0.60 * _xs_zscore(pl_s20) - 0.50 * _xs_zscore(pl_cr)
+            lat_models[bname_run] = (pl_ret, pl_s20, pl_cr, l_sc)
+
+        if include_ensemble:
+            p_ret_l = np.mean([lat_models[b][0] for b in indiv_backends], axis=0)
+            p_s20_l = np.mean([lat_models[b][1] for b in indiv_backends], axis=0)
+            p_cr_l = np.mean([lat_models[b][2] for b in indiv_backends], axis=0)
+            p_sc_l = _xs_zscore(np.mean([lat_models[b][3] for b in indiv_backends], axis=0))
+        else:
+            p_ret_l, p_s20_l, p_cr_l, p_sc_l = lat_models[primary_backend]
+
+        lat_dict: dict[str, Any] = {
             "signal_date": tdates[latest_pool_idx],
             "stock_code": codes[latest_pool_idx],
             "board": panel.loc[latest_pool_idx, "board"].to_numpy() if "board" in panel.columns else "",
@@ -1032,55 +1262,105 @@ def run_ml_alpha_study(
             "range_20_prev": rng20[latest_pool_idx],
             "persist_amt_5d": pers5[latest_pool_idx],
             "is_rule_g": rule_g_mask[latest_pool_idx],
-            "ml_backend": eff_backend,
-            "pred_chandelier_ret": pl_ret,
-            "pred_p_surge20": pl_s20,
-            "pred_p_crash15": pl_cr,
-            "ml_alpha_score": lat_score,
-            "entry_route": np.where(pl_cr >= crash_route_threshold, "等待缩量回踩确认", "T+1开盘+移动止盈"),
-        }).sort_values("ml_alpha_score", ascending=False).head(100).reset_index(drop=True)
+            "ml_backend": primary_backend,
+            "pred_chandelier_ret": p_ret_l,
+            "pred_p_surge20": p_s20_l,
+            "pred_p_crash15": p_cr_l,
+            "ml_alpha_score": p_sc_l,
+            "entry_route": np.where(p_cr_l >= crash_route_threshold, "等待缩量回踩确认", "T+1开盘+移动止盈"),
+        }
+        top20_hits = np.zeros(latest_pool_idx.size, dtype="int32")
+        for bname_run in indiv_backends:
+            b_sc = lat_models[bname_run][3]
+            ranks = pd.Series(b_sc).rank(ascending=False, method="min").to_numpy(dtype="int32")
+            lat_dict[f"score_{bname_run}"] = b_sc
+            lat_dict[f"rank_{bname_run}"] = ranks
+            top20_hits += (ranks <= 20).astype("int32")
+        lat_dict["models_top20_hits"] = top20_hits
+        lat_dict["models_run_count"] = np.full(latest_pool_idx.size, len(indiv_backends), dtype="int32")
+        latest_preds = pd.DataFrame(lat_dict).sort_values("ml_alpha_score", ascending=False).head(100).reset_index(drop=True)
         latest_preds["ml_rank"] = np.arange(1, len(latest_preds) + 1)
 
-    oos_all = pd.concat(oos_frames, ignore_index=True) if oos_frames else pd.DataFrame()
+    oos_base = pd.concat(oos_base_frames, ignore_index=True) if oos_base_frames else pd.DataFrame()
     fold_df_out = pd.DataFrame(fold_rows)
+    oos_by_model: dict[str, pd.DataFrame] = {}
+    if not oos_base.empty:
+        for m_name in models_to_eval:
+            mp = pd.concat(oos_model_preds[m_name], ignore_index=True)
+            oos_by_model[m_name] = pd.concat([oos_base.reset_index(drop=True), mp.reset_index(drop=True)], axis=1)
 
     comp_rows: list[dict[str, Any]] = []
     eq_curves: list[pd.DataFrame] = []
-    surge_capture_top1pct = np.nan
-    if not oos_all.empty:
-        oos_dates = sorted(oos_all["signal_date"].unique().tolist())
-        oos_ranked = oos_all.sort_values(["signal_date", "ml_alpha_score"], ascending=[True, False])
-        ml_top5 = oos_ranked.groupby("signal_date", sort=False).head(top_k_daily)
-        ml_top10 = oos_ranked.groupby("signal_date", sort=False).head(max(10, top_k_daily))
-        g_oos = oos_all[oos_all["is_rule_g"]]
+    all_audit_trades: list[dict[str, Any]] = []
+    liq_rows: list[dict[str, Any]] = []
+    surge_capture_by_model: dict[str, float] = {}
 
-        # Top-1% market surge capture rate (inside ML Top-10 daily picks).
-        mfe_p99 = float(np.nanpercentile(oos_all["mfe"].to_numpy(dtype="float64"), 99.0))
-        top1_mask = oos_all["mfe"] >= mfe_p99
-        top1_total = int(top1_mask.sum())
-        if top1_total > 0:
-            picked_top1 = int((ml_top10["mfe"] >= mfe_p99).sum())
-            surge_capture_top1pct = float(picked_top1 / top1_total)
+    if not oos_base.empty:
+        min_oos_d = min(oos_base["signal_date"])
+        max_exit_candidates = [d for d in oos_base["exit_date"].tolist() if d is not None and pd.notna(d)]
+        max_tb_ex = [d for d in oos_base["fixed_tb_exit_date"].tolist() if d is not None and pd.notna(d)]
+        max_oos_d = max(max_exit_candidates + max_tb_ex + list(oos_base["signal_date"].unique()))
+        all_dates = sorted({d for d in panel["trade_date"].unique().tolist() if d is not None and min_oos_d <= d <= max_oos_d})
 
-        specs = [
-            ("ML_TopK_Chandelier", f"AI Top{top_k_daily} + 移动止盈(无封顶)", ml_top5, "chandelier_ret", "chandelier_hold", "ml_alpha_score"),
-            ("ML_TopK_FixedTB", f"AI Top{top_k_daily} + 固定障碍(+{int(fixed_pt*100)}%/{int(fixed_sl*100)}%)", ml_top5, "fixed_tb_ret", "fixed_tb_hold", "ml_alpha_score"),
-            ("Rule_G_Chandelier", "规则 G + 移动止盈(无封顶)", g_oos, "chandelier_ret", "chandelier_hold", None),
-            ("Rule_G_FixedTB", f"规则 G + 固定障碍(+{int(fixed_pt*100)}%/{int(fixed_sl*100)}%)", g_oos, "fixed_tb_ret", "fixed_tb_hold", None),
-            ("Pool_Baseline_Chandelier", "全流动池基准 + 移动止盈", oos_all, "chandelier_ret", "chandelier_hold", None),
-        ]
-        for key, lbl_zh, sub_df, rc_name, hc_name, sc_name in specs:
-            pstats, c_df = _simulate_slot_portfolio(
+        mfe_p99 = float(np.nanpercentile(oos_base["mfe"].to_numpy(dtype="float64"), 99.0))
+        top1_total = int((oos_base["mfe"] >= mfe_p99).sum())
+
+        topk_by_model: dict[str, pd.DataFrame] = {}
+        top10_by_model: dict[str, pd.DataFrame] = {}
+        for m_name in models_to_eval:
+            ranked = oos_by_model[m_name].sort_values(["signal_date", "ml_alpha_score"], ascending=[True, False])
+            topk_by_model[m_name] = ranked.groupby("signal_date", sort=False).head(top_k_daily)
+            top10_by_model[m_name] = ranked.groupby("signal_date", sort=False).head(max(10, top_k_daily))
+            if top1_total > 0:
+                surge_capture_by_model[m_name] = float((top10_by_model[m_name]["mfe"] >= mfe_p99).sum() / top1_total)
+
+        g_oos = oos_by_model[primary_backend][oos_by_model[primary_backend]["is_rule_g"]]
+        base_oos = oos_by_model[primary_backend]
+
+        specs: list[tuple[str, str, pd.DataFrame, str, str, str | None, str | None]] = []
+        pri_lbl = _backend_display_zh(primary_backend)
+        specs.append(("ML_TopK_Chandelier", f"{pri_lbl} Top{top_k_daily} + 移动止盈(无封顶)", topk_by_model[primary_backend], "chandelier_ret", "chandelier_hold", "ml_alpha_score", "exit_date"))
+        specs.append(("ML_TopK_FixedTB", f"{pri_lbl} Top{top_k_daily} + 固定障碍(+{int(fixed_pt*100)}%/{int(fixed_sl*100)}%)", topk_by_model[primary_backend], "fixed_tb_ret", "fixed_tb_hold", "ml_alpha_score", "fixed_tb_exit_date"))
+        if include_ensemble:
+            for b_run in indiv_backends:
+                b_lbl = _backend_display_zh(b_run)
+                specs.append((f"{b_run}_TopK_Chandelier", f"{b_lbl} Top{top_k_daily} + 移动止盈(无封顶)", topk_by_model[b_run], "chandelier_ret", "chandelier_hold", "ml_alpha_score", "exit_date"))
+                specs.append((f"{b_run}_TopK_FixedTB", f"{b_lbl} Top{top_k_daily} + 固定障碍(+{int(fixed_pt*100)}%/{int(fixed_sl*100)}%)", topk_by_model[b_run], "fixed_tb_ret", "fixed_tb_hold", "ml_alpha_score", "fixed_tb_exit_date"))
+        specs.extend([
+            ("Rule_G_Chandelier", "规则 G + 移动止盈(无封顶)", g_oos, "chandelier_ret", "chandelier_hold", None, "exit_date"),
+            ("Rule_G_FixedTB", f"规则 G + 固定障碍(+{int(fixed_pt*100)}%/{int(fixed_sl*100)}%)", g_oos, "fixed_tb_ret", "fixed_tb_hold", None, "fixed_tb_exit_date"),
+            ("Pool_Baseline_Chandelier", "全流动池基准 + 移动止盈", base_oos, "chandelier_ret", "chandelier_hold", None, "exit_date"),
+        ])
+
+        # Prebuild MTM close map strictly for candidate stocks picked by Top-K / Rule G.
+        needed_codes: set[str] = set()
+        for _, _, sub_df, _, _, _, _ in specs:
+            if len(sub_df) <= 15000 and not sub_df.empty:
+                needed_codes.update(sub_df["stock_code"].astype(str).unique().tolist())
+        mtm_closes = _build_mtm_closes(panel, needed_codes, min_oos_d)
+
+        for key, lbl_zh, sub_df, rc_name, hc_name, sc_name, ex_col in specs:
+            use_mtm = mtm_closes if len(sub_df) <= 15000 else None
+            pstats, c_df, t_list = _simulate_slot_portfolio(
                 sub_df, ret_col=rc_name, hold_col=hc_name,
-                all_dates=oos_dates, max_slots=max_slots, score_col=sc_name,
+                all_dates=all_dates, max_slots=max_slots, score_col=sc_name,
+                mtm_closes=use_mtm, entry_date_col="entry_date", exit_date_col=ex_col,
+                entry_open_col="entry_open", return_trades=True,
             )
-            r_vals = pd.to_numeric(sub_df[rc_name], errors="coerce").dropna() if not sub_df.empty else pd.Series([], dtype="float64")
+            rob = _event_robustness_stats(sub_df[rc_name]) if not sub_df.empty else _event_robustness_stats(np.array([]))
             comp_rows.append({
                 "strategy": key,
                 "label_zh": lbl_zh,
                 "signal_n": int(len(sub_df)),
-                "event_gross_mean": float(r_vals.mean()) if not r_vals.empty else np.nan,
-                "event_gross_median": float(r_vals.median()) if not r_vals.empty else np.nan,
+                "event_gross_mean": rob["mean"],
+                "event_gross_median": rob["median"],
+                "event_gross_trim1_mean": rob["trim1_mean"],
+                "event_gross_trim5_mean": rob["trim5_mean"],
+                "win_rate_event": rob["win_rate"],
+                "p10_gross_ret": rob["p10"],
+                "p90_gross_ret": rob["p90"],
+                "max_single_trade_ret": rob["max"],
+                "min_single_trade_ret": rob["min"],
                 "surge_20_rate": float(sub_df["y_surge_20"].mean()) if not sub_df.empty else np.nan,
                 "surge_30_rate": float(sub_df["y_surge_30"].mean()) if not sub_df.empty else np.nan,
                 "portfolio_trades": pstats["trades"],
@@ -1089,42 +1369,107 @@ def run_ml_alpha_study(
                 "portfolio_max_dd": pstats["max_dd"],
                 "portfolio_sharpe_approx": pstats["sharpe_approx"],
                 "portfolio_win_rate": pstats["win_rate"],
+                "mtm_applied": bool(use_mtm is not None),
             })
             if not c_df.empty:
                 c_df = c_df.copy()
                 c_df["strategy"] = key
                 eq_curves.append(c_df)
+            if key != "Pool_Baseline_Chandelier":
+                for t_rec in t_list:
+                    t_rec["strategy"] = key
+                    all_audit_trades.append(t_rec)
+
+        # Liquidity tier robustness diagnostics (1M / 3M / 10M HKD daily turnover floors).
+        for tier_lbl, floor_hkd in LIQUIDITY_TIER_FLOORS:
+            for m_name in models_to_eval:
+                m_sub = oos_by_model[m_name]
+                m_sub = m_sub[m_sub["amount"] >= floor_hkd]
+                tk_sub = m_sub.sort_values(["signal_date", "ml_alpha_score"], ascending=[True, False]).groupby("signal_date", sort=False).head(top_k_daily)
+                rob_c = _event_robustness_stats(tk_sub["chandelier_ret"]) if not tk_sub.empty else _event_robustness_stats(np.array([]))
+                rob_t = _event_robustness_stats(tk_sub["fixed_tb_ret"]) if not tk_sub.empty else _event_robustness_stats(np.array([]))
+                liq_rows.append({
+                    "liquidity_tier": tier_lbl,
+                    "min_amount_hkd": float(floor_hkd),
+                    "model": m_name,
+                    "model_zh": _backend_display_zh(m_name),
+                    "signal_n": int(len(tk_sub)),
+                    "chandelier_mean": rob_c["mean"],
+                    "chandelier_median": rob_c["median"],
+                    "chandelier_trim1_mean": rob_c["trim1_mean"],
+                    "fixed_tb_mean": rob_t["mean"],
+                    "surge_20_rate": float(tk_sub["y_surge_20"].mean()) if not tk_sub.empty else np.nan,
+                    "surge_30_rate": float(tk_sub["y_surge_30"].mean()) if not tk_sub.empty else np.nan,
+                })
+            g_sub = g_oos[g_oos["amount"] >= floor_hkd]
+            rob_gc = _event_robustness_stats(g_sub["chandelier_ret"]) if not g_sub.empty else _event_robustness_stats(np.array([]))
+            rob_gt = _event_robustness_stats(g_sub["fixed_tb_ret"]) if not g_sub.empty else _event_robustness_stats(np.array([]))
+            liq_rows.append({
+                "liquidity_tier": tier_lbl,
+                "min_amount_hkd": float(floor_hkd),
+                "model": "rule_g",
+                "model_zh": "规则 G",
+                "signal_n": int(len(g_sub)),
+                "chandelier_mean": rob_gc["mean"],
+                "chandelier_median": rob_gc["median"],
+                "chandelier_trim1_mean": rob_gc["trim1_mean"],
+                "fixed_tb_mean": rob_gt["mean"],
+                "surge_20_rate": float(g_sub["y_surge_20"].mean()) if not g_sub.empty else np.nan,
+                "surge_30_rate": float(g_sub["y_surge_30"].mean()) if not g_sub.empty else np.nan,
+            })
 
     comp_df = pd.DataFrame(comp_rows)
     eq_df = pd.concat(eq_curves, ignore_index=True) if eq_curves else pd.DataFrame(columns=["trade_date", "equity", "active_slots", "strategy"])
+    trades_df = pd.DataFrame(all_audit_trades)
+    if not trades_df.empty:
+        trades_df = trades_df.sort_values(["strategy", "portfolio_pnl_contrib"], ascending=[True, False]).reset_index(drop=True)
+    liq_df = pd.DataFrame(liq_rows)
 
-    if imp_folds > 0:
-        imp_avg = imp_accum / float(imp_folds)
-    else:
-        imp_avg = np.zeros(len(feat_cols), dtype="float64")
+    # Feature importance averaged across individual models, separating market_regime vs cross_sectional.
+    imp_avg = np.zeros(len(feat_cols), dtype="float64")
+    imp_models = 0
+    for b_run in indiv_backends:
+        if imp_counts[b_run] > 0:
+            imp_avg += imp_accums[b_run] / float(imp_counts[b_run])
+            imp_models += 1
+    if imp_models > 0:
+        imp_avg = imp_avg / float(imp_models)
+    is_xs = np.array([c not in MARKET_REGIME_FEATURES for c in feat_cols], dtype=bool)
+    xs_sum = float(imp_avg[is_xs].sum()) if is_xs.any() else 0.0
+    xs_norm = np.where(is_xs, imp_avg / max(xs_sum, 1e-12), 0.0) if xs_sum > 0 else np.zeros(len(feat_cols), dtype="float64")
     imp_df = pd.DataFrame({
         "feature": feat_cols,
         "label_zh": [ML_FEATURE_LABELS_ZH.get(c, c) for c in feat_cols],
+        "feature_scope": ["cross_sectional" if x else "market_regime" for x in is_xs],
         "importance": imp_avg,
-    }).sort_values("importance", ascending=False).reset_index(drop=True)
+        "xs_importance": xs_norm,
+    }).sort_values(["feature_scope", "importance"], ascending=[True, False]).reset_index(drop=True)
 
     _atomic_write_csv(comp_df, out_dir / "ml_model_comparison.csv")
     _atomic_write_csv(fold_df_out, out_dir / "ml_fold_metrics.csv")
     _atomic_write_csv(imp_df, out_dir / "ml_feature_importance.csv")
     _atomic_write_csv(latest_preds, out_dir / "ml_latest_signals.csv")
     _atomic_write_csv(eq_df, out_dir / "ml_equity_curve.csv")
+    _atomic_write_csv(trades_df, out_dir / "ml_oos_trades.csv")
+    _atomic_write_csv(liq_df, out_dir / "ml_liquidity_tiers.csv")
 
     elapsed = round(time.perf_counter() - t0, 2)
     ch_row = comp_df[comp_df["strategy"] == "ML_TopK_Chandelier"]
     tb_row = comp_df[comp_df["strategy"] == "ML_TopK_FixedTB"]
     g_row = comp_df[comp_df["strategy"] == "Rule_G_FixedTB"]
+    pri_capture = surge_capture_by_model.get(primary_backend, np.nan)
 
     summary: dict[str, Any] = {
         "schema_version": ML_SCHEMA_VERSION,
         "dataset_version": bname,
         "policy_version": policy_ver,
         "code_commit": _current_git_commit(),
-        "backend": eff_backend,
+        "backend": primary_backend,
+        "requested_backend": str(backend),
+        "models_run": indiv_backends,
+        "ensemble_included": bool(include_ensemble),
+        "unavailable_backends": unavailable_errs,
+        "mtm_mode": "daily_close_tr_verified",
         "feature_count": int(len(feat_cols)),
         "horizon": int(horizon),
         "initial_sl": float(initial_sl),
@@ -1138,11 +1483,14 @@ def run_ml_alpha_study(
         "max_slots": int(max_slots),
         "crash_route_threshold": float(crash_route_threshold),
         "n_folds_evaluated": int(len(fold_df_out)),
-        "oos_signal_count": int(len(oos_all)),
+        "oos_signal_count": int(len(oos_base)),
+        "oos_audit_trade_count": int(len(trades_df)),
         "latest_signal_date": str(latest_date) if latest_date is not None else "",
         "latest_scored_count": int(len(latest_preds)),
-        "top1pct_surge_capture_rate": None if not np.isfinite(surge_capture_top1pct) else round(float(surge_capture_top1pct), 5),
+        "top1pct_surge_capture_rate": None if not np.isfinite(pri_capture) else round(float(pri_capture), 5),
+        "surge_capture_by_model": {k: round(float(v), 5) for k, v in surge_capture_by_model.items() if np.isfinite(v)},
         "ml_chandelier_event_gross": None if ch_row.empty or not np.isfinite(ch_row.iloc[0]["event_gross_mean"]) else float(ch_row.iloc[0]["event_gross_mean"]),
+        "ml_chandelier_trim1_gross": None if ch_row.empty or not np.isfinite(ch_row.iloc[0]["event_gross_trim1_mean"]) else float(ch_row.iloc[0]["event_gross_trim1_mean"]),
         "ml_fixed_tb_event_gross": None if tb_row.empty or not np.isfinite(tb_row.iloc[0]["event_gross_mean"]) else float(tb_row.iloc[0]["event_gross_mean"]),
         "rule_g_fixed_tb_event_gross": None if g_row.empty or not np.isfinite(g_row.iloc[0]["event_gross_mean"]) else float(g_row.iloc[0]["event_gross_mean"]),
         "mean_rank_ic": None if fold_df_out.empty or not fold_df_out["rank_ic_spearman"].notna().any() else float(fold_df_out["rank_ic_spearman"].mean()),
@@ -1157,30 +1505,62 @@ def run_ml_alpha_study(
         return f"{float(v) * 100:+.2f}%" if signed else f"{float(v) * 100:.2f}%"
 
     ic_str = f"{summary['mean_rank_ic']:.4f}" if summary["mean_rank_ic"] is not None else "—"
+    models_str = " + ".join(indiv_backends) + (" → ensemble" if include_ensemble else "")
     md = [
-        f"# AI 多头暴涨预测与移动止盈研究报告（`{eff_backend}`）",
+        f"# AI 多头暴涨预测 v2 与全模型融合审计报告（`{primary_backend}`）",
         "",
-        f"- 数据包：`{bname}` (`{policy_ver}` / `{summary['code_commit']}`) | 耗时：**{elapsed}s** | 特征数：**{len(feat_cols)}**（严格因果白名单）",
-        f"- 退出机制：**棘轮保本 + 无封顶吊灯移动止盈**（初止损 `{initial_sl*100:.0f}%` → 浮盈 `+{ratchet_arm*100:.0f}%` 锁 `+{ratchet_lock*100:.0f}%` → 浮盈 `+{trail_arm*100:.0f}%` 启动前一日高点回撤 `{trail_pct*100:.0f}%` 动态跟踪，零盘中前视）",
-        "- 收益口径：**纯毛收益（不扣交易成本，最大化暴涨捕获）** | 样本权重：López de Prado 重叠唯一性 × 日截面聚类阻尼",
-        f"- 样本外折数：**{len(fold_df_out)}** | 样本外 Rank IC 均值：**{ic_str}** | 全市场 Top-1% 大暴涨捕获率：**{_fp(summary['top1pct_surge_capture_rate'])}**",
+        f"- 数据包：`{bname}` (`{policy_ver}` / `{summary['code_commit']}`) | 耗时：**{elapsed}s** | 实际运行模型：**{models_str}**",
+        "- 净值口径：**逐日盯市（MTM, `tr_close / entry_open`）** | 收益口径：**纯毛收益（忽略交易成本，聚焦暴涨捕获）**",
+        f"- 退出机制：初止损 `{initial_sl*100:.0f}%` → 浮盈 `+{ratchet_arm*100:.0f}%` 锁 `+{ratchet_lock*100:.0f}%` → 浮盈 `+{trail_arm*100:.0f}%` 启动前一日高点回撤 `{trail_pct*100:.0f}%` 无封顶吊灯止盈（零盘中前视）",
+        f"- 样本外折数：**{len(fold_df_out)}** | 主模型 Rank IC：**{ic_str}** | 全市场 Top-1% 暴涨捕获率：**{_fp(summary['top1pct_surge_capture_rate'])}**",
         "",
-        "## 1. 样本外策略对比（10 槽位等权滚动组合 + 单笔事件均值）",
+        "## 1. 全模型与退出机制样本外对比（含剔 1% 极值稳健毛均）",
         "",
-        "| 策略 | 信号数 | 单笔毛均 | 单笔中位 | 冲+20%率 | 冲+30%率 | 组合交易数 | 组合累计毛利 | 年化毛利 | 最大回撤 | Sharpe |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| 策略 | 信号数 | 单笔毛均 | 剔1%极值 | 单笔中位 | 冲+20%率 | 冲+30%率 | 交易数 | 累计毛利 | 年化毛利 | MTM回撤 | Sharpe |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for _, r in comp_df.iterrows():
         md.append(
             f"| {r['label_zh']} | {int(r['signal_n'])} | {_fp(r['event_gross_mean'], True)} "
-            f"| {_fp(r['event_gross_median'], True)} | {_fp(r['surge_20_rate'])} | {_fp(r['surge_30_rate'])} "
+            f"| {_fp(r['event_gross_trim1_mean'], True)} | {_fp(r['event_gross_median'], True)} "
+            f"| {_fp(r['surge_20_rate'])} | {_fp(r['surge_30_rate'])} "
             f"| {int(r['portfolio_trades'])} | {_fp(r['portfolio_total_gross_ret'], True)} "
             f"| {_fp(r['portfolio_cagr_gross'], True)} | {_fp(r['portfolio_max_dd'], True)} "
             f"| {float(r['portfolio_sharpe_approx']):.2f} |"
         )
-    md.extend(["", "## 2. 前 12 核心因果特征重要性", "", "| 特征 | 中文含义 | 归一化权重 |", "| --- | --- | ---: |"])
-    for _, r in imp_df.head(12).iterrows():
-        md.append(f"| `{r['feature']}` | {r['label_zh']} | {float(r['importance']) * 100:.2f}% |")
+    if not liq_df.empty:
+        md.extend(["", "## 2. 流动性分层稳健性（100万 / 300万 / 1000万 HKD）", "", "| 门槛 | 模型 | 信号数 | 移动止盈毛均 | 剔1%极值 | 固定障碍毛均 | 冲+30%率 |", "| --- | --- | ---: | ---: | ---: | ---: | ---: |"])
+        for _, r in liq_df.iterrows():
+            md.append(
+                f"| `{r['liquidity_tier']}` | {r['model_zh']} | {int(r['signal_n'])} "
+                f"| {_fp(r['chandelier_mean'], True)} | {_fp(r['chandelier_trim1_mean'], True)} "
+                f"| {_fp(r['fixed_tb_mean'], True)} | {_fp(r['surge_30_rate'])} |"
+            )
+    if not trades_df.empty:
+        pri_tr = trades_df[trades_df["strategy"] == "ML_TopK_Chandelier"]
+        if not pri_tr.empty:
+            md.extend(["", "## 3. 主模型前 10 大暴涨审计交易（核验真妖股 vs 异常）", "", "| 代码 | 信号日 | 退出日 | 成交额(HKD) | 退出原因 | 单笔毛利 | 贡献仓位 |", "| --- | --- | --- | ---: | --- | ---: | ---: |"])
+            for _, r in pri_tr.nlargest(10, "gross_return").iterrows():
+                amt_v = float(r["amount"]) if pd.notna(r["amount"]) else 0.0
+                md.append(
+                    f"| `{r['stock_code']}` | {r['signal_date']} | {r['exit_date']} "
+                    f"| {amt_v/1e4:.0f}万 | `{r['exit_reason']}` | {_fp(r['gross_return'], True)} | {_fp(r['portfolio_pnl_contrib'], True)} |"
+                )
+            md.extend(["", "## 4. 主模型前 5 大亏损审计交易", "", "| 代码 | 信号日 | 退出日 | 成交额(HKD) | 退出原因 | 单笔毛利 | 贡献仓位 |", "| --- | --- | --- | ---: | --- | ---: | ---: |"])
+            for _, r in pri_tr.nsmallest(5, "gross_return").iterrows():
+                amt_v = float(r["amount"]) if pd.notna(r["amount"]) else 0.0
+                md.append(
+                    f"| `{r['stock_code']}` | {r['signal_date']} | {r['exit_date']} "
+                    f"| {amt_v/1e4:.0f}万 | `{r['exit_reason']}` | {_fp(r['gross_return'], True)} | {_fp(r['portfolio_pnl_contrib'], True)} |"
+                )
+    xs_imp = imp_df[imp_df["feature_scope"] == "cross_sectional"].sort_values("xs_importance", ascending=False)
+    md.extend(["", "## 5. 前 12 横截面选股特征（已剥离全市场择时因子）", "", "| 特征 | 中文含义 | 选股归一化权重 |", "| --- | --- | ---: |"])
+    for _, r in xs_imp.head(12).iterrows():
+        md.append(f"| `{r['feature']}` | {r['label_zh']} | {float(r['xs_importance']) * 100:.2f}% |")
+    if unavailable_errs:
+        md.extend(["", "## 6. 未启用的可选后端", ""])
+        for bn, err_txt in unavailable_errs.items():
+            md.append(f"- `{bn}`: {err_txt}")
     _atomic_write_text(out_dir / "ml_alpha_report.md", "\n".join(md) + "\n")
 
     return {
@@ -1188,4 +1568,7 @@ def run_ml_alpha_study(
         "summary": summary,
         "report_md": str(out_dir / "ml_alpha_report.md"),
         "latest_signals_csv": str(out_dir / "ml_latest_signals.csv"),
+        "oos_trades_csv": str(out_dir / "ml_oos_trades.csv"),
+        "liquidity_tiers_csv": str(out_dir / "ml_liquidity_tiers.csv"),
     }
+

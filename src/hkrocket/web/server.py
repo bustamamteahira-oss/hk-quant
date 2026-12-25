@@ -79,6 +79,8 @@ ALLOWED_STUDY_FILES = frozenset({
     "ml_feature_importance.csv",
     "ml_latest_signals.csv",
     "ml_equity_curve.csv",
+    "ml_oos_trades.csv",
+    "ml_liquidity_tiers.csv",
     "ml_alpha_summary.json",
     "ml_alpha_report.md",
     "surge_study_latest.md",
@@ -205,7 +207,11 @@ def _discover_workspace(repo_root: Path, jobs: JobManager, db_path: Path | None 
                 meta = _read_json_file(p / "ml_alpha_summary.json", {})
                 ml_dirs.append({
                     "name": p.name,
+                    "schema_version": meta.get("schema_version"),
                     "backend": meta.get("backend"),
+                    "models_run": meta.get("models_run") or [],
+                    "mtm_mode": meta.get("mtm_mode"),
+                    "oos_audit_trade_count": meta.get("oos_audit_trade_count"),
                     "mean_rank_ic": meta.get("mean_rank_ic"),
                     "top1pct_surge_capture_rate": meta.get("top1pct_surge_capture_rate"),
                     "elapsed_seconds": meta.get("elapsed_seconds"),

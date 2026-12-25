@@ -234,7 +234,173 @@ def test_run_ml_alpha_study_end_to_end_and_cli(tmp_path: Path) -> None:
         assert fp.exists() and fp.stat().st_size > 0, f"Missing or empty {name}"
 
     parser = build_parser()
-    args = parser.parse_args(["ml-alpha", "--bundle", str(tmp_path), "--backend", "numpy_linear", "--horizon", "20"])
+    args_def = parser.parse_args(["ml-alpha", "--bundle", str(tmp_path)])
+    assert args_def.command == "ml-alpha"
+    assert args_def.backend == "all"
+    args = parser.parse_args(["ml-alpha", "--bundle", str(tmp_path), "--backend", "ensemble", "--horizon", "20"])
     assert args.command == "ml-alpha"
-    assert args.backend == "numpy_linear"
+    assert args.backend == "ensemble"
     assert args.horizon == 20
+
+
+def test_mtm_portfolio_marks_open_positions_daily_and_returns_trades() -> None:
+    all_dates = _weekdays(date(2026, 1, 2), 6)
+    sig = pd.DataFrame([
+        {
+            "signal_date": all_dates[0],
+            "entry_date": all_dates[1],
+            "exit_date": all_dates[3],
+            "entry_open": 10.0,
+            "stock_code": "00517",
+            "ret": 0.40,
+            "hold": 3.0,
+            "score": 2.0,
+            "chandelier_reason": "chandelier_stop",
+            "amount": 5_000_000.0,
+        },
+    ])
+    mtm_closes = {
+        "00517": {
+            all_dates[1]: 12.0,  # +20% unrealized on entry day (half capital => equity 1.10)
+            all_dates[2]: 9.0,   # -10% unrealized on day 2 (half capital => equity 0.95)
+            all_dates[3]: 14.0,  # exits & settles on day 3 (+40% * 0.5 => equity 1.20)
+        }
+    }
+    stats, curve, trades = _simulate_slot_portfolio(
+        sig,
+        ret_col="ret",
+        hold_col="hold",
+        all_dates=all_dates,
+        max_slots=2,
+        score_col="score",
+        mtm_closes=mtm_closes,
+        entry_date_col="entry_date",
+        exit_date_col="exit_date",
+        entry_open_col="entry_open",
+        return_trades=True,
+    )
+    assert curve["equity"].iloc[0] == pytest.approx(1.0)
+    assert curve["equity"].iloc[1] == pytest.approx(1.10)
+    assert curve["equity"].iloc[2] == pytest.approx(0.95)
+    assert curve["equity"].iloc[3] == pytest.approx(1.20)
+    assert curve["equity"].iloc[5] == pytest.approx(1.20)
+    assert stats["max_dd"] == pytest.approx((0.95 - 1.10) / 1.10)
+    assert stats["total_gross_ret"] == pytest.approx(0.20)
+    assert len(trades) == 1
+    assert trades[0]["stock_code"] == "00517"
+    assert trades[0]["exit_date"] == all_dates[3]
+    assert trades[0]["portfolio_pnl_contrib"] == pytest.approx(0.20)
+
+
+def test_run_ml_alpha_study_backend_all_produces_v2_audit_files(tmp_path: Path) -> None:
+    rng = np.random.default_rng(11)
+    n_stocks = 14
+    n_days = 150
+    ds = _weekdays(date(2024, 1, 2), n_days)
+    sidx_to_date = {i: ds[i] for i in range(n_days)}
+    rows = []
+    for s_i in range(n_stocks):
+        code = f"{s_i + 1:05d}"
+        px = 1.5 + s_i * 0.5
+        for t in range(n_days):
+            r = float(rng.normal(0.002, 0.03))
+            if t % 21 == (s_i % 4):
+                r = 0.08
+            o = px * (1.0 + float(rng.normal(0.0, 0.005)))
+            c = max(0.2, o * (1.0 + r))
+            h = max(o, c) * (1.0 + abs(float(rng.normal(0.01, 0.01))))
+            lo = max(0.15, min(o, c) * (1.0 - abs(float(rng.normal(0.01, 0.01)))))
+            vol = float(rng.uniform(400_000, 3_000_000))
+            amt = vol * c * (1.5 if s_i % 2 == 0 else 0.6)
+            rows.append({
+                "stock_code": code,
+                "board": "Main Board",
+                "session_index": t,
+                "trade_date": ds[t],
+                "tr_open": o,
+                "tr_high": h,
+                "tr_low": lo,
+                "tr_close": c,
+                "raw_close": c,
+                "volume": vol,
+                "amount": amt,
+                "amount_median_20": amt * 0.85,
+                "active_days_20": 20,
+                "vr5_mean": float(rng.uniform(0.5, 4.0)),
+                "vr5_med": float(rng.uniform(0.5, 4.0)),
+                "vr10_med": float(rng.uniform(0.5, 3.5)),
+                "vr20_mean": float(rng.uniform(0.5, 3.5)),
+                "vr20_med": float(rng.uniform(0.5, 3.5)),
+                "vr40_mean": float(rng.uniform(0.5, 3.0)),
+                "ar5_med": float(rng.uniform(0.5, 4.0)),
+                "ar10_med": float(rng.uniform(0.5, 3.5)),
+                "ar20_med": float(rng.uniform(0.5, 3.5)),
+                "ar40_med": float(rng.uniform(0.5, 3.0)),
+                "persist_amt_5d": int(rng.integers(0, 6)),
+                "rv_20_prev": float(rng.uniform(0.01, 0.08)),
+                "range_20_prev": float(rng.uniform(0.08, 0.50)),
+                "ret_1d": r,
+                "ret_5d": float(rng.normal(0.0, 0.08)),
+                "ret_10d": float(rng.normal(0.0, 0.12)),
+                "ret_20d": float(rng.normal(0.0, 0.18)),
+                "close_pos": float(rng.uniform(0.0, 1.0)),
+                "breakout_40": bool(rng.random() > 0.85),
+                "above_ma20": bool(rng.random() > 0.45),
+                "is_post_resume": False,
+                "ca_prev_5s": False,
+                "board_lot_notional": 4000.0,
+            })
+            px = c
+
+    panel = pd.DataFrame(rows)
+    out_dir = tmp_path / "ml_v2_all"
+    res = run_ml_alpha_study(
+        tmp_path,
+        output_dir=out_dir,
+        backend="all",
+        horizon=12,
+        n_folds=2,
+        top_k_daily=3,
+        max_slots=6,
+        _panel_override=panel,
+        _sidx_to_date_override=sidx_to_date,
+    )
+    summary = res["summary"]
+    assert summary["schema_version"] == "ml_alpha_v2_ensemble_mtm_audited"
+    assert summary["mtm_mode"] == "daily_close_tr_verified"
+    assert "numpy_linear" in summary["models_run"]
+    assert len(summary["models_run"]) >= 1
+    assert summary["oos_audit_trade_count"] > 0
+    if len(summary["models_run"]) >= 2:
+        assert summary["ensemble_included"] is True
+        assert summary["backend"] == "ensemble"
+
+    comp = pd.read_csv(out_dir / "ml_model_comparison.csv")
+    assert "event_gross_trim1_mean" in comp.columns
+    assert "event_gross_trim5_mean" in comp.columns
+    assert "mtm_applied" in comp.columns
+    assert bool(comp.loc[comp["strategy"] == "ML_TopK_Chandelier", "mtm_applied"].iloc[0]) is True
+
+    imp = pd.read_csv(out_dir / "ml_feature_importance.csv")
+    assert "feature_scope" in imp.columns
+    assert "xs_importance" in imp.columns
+    assert {"cross_sectional", "market_regime"}.issubset(set(imp["feature_scope"].unique()))
+    xs_sum = float(imp.loc[imp["feature_scope"] == "cross_sectional", "xs_importance"].sum())
+    assert xs_sum == pytest.approx(1.0, abs=1e-6)
+
+    sigs = pd.read_csv(out_dir / "ml_latest_signals.csv")
+    assert "models_top20_hits" in sigs.columns
+    assert "models_run_count" in sigs.columns
+    assert int(sigs["models_run_count"].iloc[0]) == len(summary["models_run"])
+
+    trades = pd.read_csv(out_dir / "ml_oos_trades.csv")
+    assert len(trades) == summary["oos_audit_trade_count"]
+    assert {"stock_code", "signal_date", "exit_date", "exit_reason", "gross_return", "portfolio_pnl_contrib"}.issubset(trades.columns)
+
+    liq = pd.read_csv(out_dir / "ml_liquidity_tiers.csv")
+    assert {"liq_1m", "liq_3m", "liq_10m"}.issubset(set(liq["liquidity_tier"].unique()))
+
+    report_txt = (out_dir / "ml_alpha_report.md").read_text(encoding="utf-8")
+    assert "流动性分层稳健性" in report_txt
+    assert "暴涨审计交易" in report_txt
+    assert "横截面选股特征" in report_txt

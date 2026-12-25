@@ -11,7 +11,7 @@
 - 多源不可变历史日 K：Tencent Finance + AKShare/Sina + Yahoo Finance v8（4/5 位 `.HK` 规则）+ 备用 Eastmoney/TickFlow/Stooq；配合 Sina `hfq.js`/`qfq.js` 与 Tencent `row[6]` 公司行动因子层。
 - 跨源对账引擎（`cross_source_audit`）、版本化主线选择策略（`canonical_daily_bars`, `policy_v2`）与纯乘法前复权 `tr_verified`。
 - 独立只读 ZSTD Parquet 数据包（`export-data-product`）：下游研究、ML 或外部项目无需接触 DuckDB 写锁。
-- 研究、AI 与挖掘：`surge-study`（`A–J`、池内排序器 `I5/J10`、双重市场开关、自适应止损、真嵌套 WF）、`monte-carlo`（Triple-Barrier 3 段净化挖掘）、`touch-study`（`x<30天内曾涨+y%` 向量化触达矩阵）、`pullback-study`（v2.4 无收盘前视回调确认对照）、`ml-alpha`（多头暴涨预测 + 日线 OHLC 诚实棘轮/吊灯移动止盈止损，三档后端自动回退至零依赖 `numpy_linear`）。
+- 研究、AI 与挖掘：`surge-study`（`A–J`、池内排序器 `I5/J10`、双重市场开关、自适应止损、真嵌套 WF）、`monte-carlo`（Triple-Barrier 3 段净化挖掘）、`touch-study`（`x<30天内曾涨+y%` 向量化触达矩阵）、`pullback-study`（v2.4 无收盘前视回调确认对照）、`ml-alpha` v2（默认 `--backend all` 跑齐全部可用后端 + 等权融合、日线 OHLC 诚实棘轮/吊灯移动止盈、逐日盯市 MTM、流动性分层与完整交易审计）。
 - 每日监控与台账：`daily-scan`（秒级扫描，内置 `G` / `I5` / `F` 与两条 30 日宽退出平行对照 `G宽30` / `MC200万`）与 `paper-track`（按规则独立 10 日冷却 + 按障碍分档并行记账）。
 - 集成化本地网页工作台（`hkrocket serve`，Quant Terminal **v3.0**）：**9 个 Tab**、Obsidian Slate / Light 双主题、滑出式 K 线抽屉、`⌘K` 命令面板、零构建链/无外部 CDN、腾讯快照中文名/雪球链接/PE/PB/股息率/市值参考、一键把蒙特卡洛或触达概率参数载入 Tab 07 盯盘。
 - 严格五位证券代码校验、简繁体证券类型提示、非 HKD 柜台保护、限流熔断与断点续跑。
@@ -64,8 +64,10 @@ hkrocket export-data-product --output-dir dist/hk_market_data --version v2026122
 # 回调挂单 vs 次日开盘追高对照（v2.4 无收盘前视，含机会调整均益）
 hkrocket pullback-study --bundle dist/hk_market_data/v20261224_p2 --output-dir reports/pullback_study_latest
 
-# AI 多头暴涨预测与棘轮/吊灯移动止盈止损（自动选择 lightgbm -> sklearn -> numpy_linear）
-hkrocket ml-alpha --bundle dist/hk_market_data/v20261224_p2 --output-dir reports/ml_alpha_latest
+# AI 多头暴涨预测 v2（自动运行全部可用模型 lightgbm + sklearn + numpy_linear 并等权融合 + MTM 审计）
+./scripts/run_ml_alpha_all_local.sh
+# 若 macOS 上提示跳过 LightGBM（常见原因缺 libomp）：brew install libomp && pip install -e ".[dev,ml]"
+# 也可直接调 CLI：hkrocket ml-alpha --bundle dist/hk_market_data/v20261224_p2 --backend all --output-dir reports/ml_alpha_latest
 
 # 每日秒级扫描并更新纸面台账
 ./scripts/run_daily_monitor_local.sh
@@ -100,7 +102,7 @@ hkrocket serve --host 127.0.0.1 --port 8080 --open
 | `monte-carlo` | 运行 2 阶段向量化蒙特卡洛（默认严格 `T+1`、Stage 2 同 `(z_hkd, active_days_min)` 冷却匹配基准、重叠校正补集 SE + 启发式 Bonferroni 初筛 + 精确截断配对区块 Bootstrap CI） |
 | `touch-study` | 运行高速向量化 `MFE_x >= y` 触达概率蒙特卡洛（默认严格 `T+1`、同 `(z_hkd, active_days_min)` 冷却匹配基准 + 精确截断配对区块 Bootstrap CI + 无泄漏 Train/Val 选优） |
 | `pullback-study` | 对比追高、无收盘前视限价回踩敏感性区间与真「突破→缩量回踩→守住支撑→收回确认→次日开盘」v2.4 策略（fail-closed、有效观察分母、`until_exit` 无退出日极值污染） |
-| `ml-alpha` | 运行多头 ML Alpha 暴涨预测与日线 OHLC 诚实棘轮/吊灯移动止盈止损研究（Expanding Purged WF、48 因果特征白名单、三档自动后端） |
+| `ml-alpha` | 运行多头 ML Alpha **v2**（默认 `--backend all`：跑齐全部可用后端 + 等权融合、日线 OHLC 诚实棘轮/吊灯止盈、逐日盯市 MTM、流动性分层与完整交易审计明细） |
 | `daily-scan` | 秒级收盘后候选扫描（内置 `G`/`I5`/`F`/`G宽30`/`MC200万` 及 `TOUCH_*`），可选同步更新纸面台账 |
 | `paper-track` | 自动追加/回填纸面跟踪台账（记录信号与重算双版本溯源，按规则独立冷却，按障碍分档并行记账） |
 | `serve` | 启动仅绑定 `127.0.0.1` 的 Quant Terminal v3.0 网页工作台（Tab 01–09 + K 线抽屉 + `⌘K` 命令面板） |

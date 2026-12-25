@@ -649,14 +649,14 @@
               <div class="panel-head"><div><h2>全量研究 / AI 训练与参数挖掘</h2><p>纯毛收益最大化目标（零交易成本口径），完成后自动刷新对应看板</p></div><span class="tag">Parquet 只读并发安全</span></div>
               <div class="ops-cards">
                 <div class="ops-card">
-                  <div><h3>AI 多头暴涨预测 + 无封顶移动止盈研究</h3><p>48 个严格因果特征 + 棘轮保本/吊灯移动止盈（零盘中前视）+ 净化滚动验证，完成后在 Tab 09 查看</p></div>
+                  <div><h3>AI 多头暴涨预测 v2（全模型融合 + MTM 审计）</h3><p>自动运行全部可用后端（LightGBM / HistGBM / Ridge）并做等权融合；棘轮保本+吊灯移动止盈，输出逐日盯市净值与交易审计明细</p></div>
                   <div class="ops-form grid">
-                    <label>模型后端 <select id="opMlBackend"><option value="auto">auto (自动优选)</option><option value="lightgbm">lightgbm</option><option value="sklearn">sklearn</option><option value="numpy_linear">numpy_linear</option></select></label>
+                    <label>模型后端 <select id="opMlBackend"><option value="all" selected>all (全部模型 + 等权融合)</option><option value="ensemble">ensemble (多模型融合)</option><option value="auto">auto (自动优选单模型)</option><option value="lightgbm">lightgbm</option><option value="sklearn">sklearn</option><option value="numpy_linear">numpy_linear</option></select></label>
                     <label>最大持有期(日) <input id="opMlHorizon" type="number" min="5" max="90" value="30"></label>
                     <label>吊灯回撤(小数) <input id="opMlTrailPct" type="number" min="0.03" max="0.40" step="0.01" value="0.12"></label>
                     <label>每日 Top-K <input id="opMlTopK" type="number" min="1" max="30" value="5"></label>
                     <label>输出目录名 <input id="opMlOut" type="text" placeholder="留空自动按日期新建"></label>
-                    <button class="btn btn-primary" data-job="run_ml_alpha">运行 AI 多头研究</button>
+                    <button class="btn btn-primary" data-job="run_ml_alpha">运行 AI 全模型研究</button>
                   </div>
                 </div>
                 <div class="ops-card">
@@ -726,14 +726,14 @@
         <section class="tab-panel" id="tab-ai">
           <div class="page-heading">
             <div>
-              <div class="eyebrow">ML ALPHA &amp; EXECUTION ROUTER / 09</div>
-              <h1>AI 多头暴涨预测与回踩买入对比</h1>
-              <p>纯粹聚焦毛收益与大暴涨捕获（忽略交易成本）；采用棘轮保本 + 无封顶吊灯移动止盈（严格前一日高点，零盘中前视）与净化滚动样本外验证。</p>
+              <div class="eyebrow">ML ALPHA v2 &amp; EXECUTION ROUTER / 09</div>
+              <h1>AI 多头全模型融合与回踩买入对比</h1>
+              <p>纯粹聚焦毛收益与大暴涨捕获（忽略交易成本）；自动运行全部可用模型并等权融合，采用棘轮保本 + 无封顶吊灯移动止盈（零盘中前视）及逐日盯市（MTM）净值核算。</p>
             </div>
             <div class="heading-right">
               <select id="mlDirSelect" class="top-select hidden" title="切换 reports/ml_alpha_* 目录"></select>
               <select id="pullbackDirSelect" class="top-select hidden" title="切换 reports/pullback_study_* 目录"></select>
-              <button class="btn btn-primary" id="runMlQuickBtn">运行 AI 多头研究</button>
+              <button class="btn btn-primary" id="runMlQuickBtn">运行全模型融合</button>
               <button class="btn btn-secondary" id="runPbQuickBtn">运行回踩对比研究</button>
             </div>
           </div>
@@ -743,15 +743,15 @@
           <div class="grid-2">
             <article class="panel chart-panel">
               <div class="panel-head">
-                <div><h2>样本外滚动组合净值曲线（10 槽位等权）</h2><p>对比 AI Top-K + 移动止盈 vs 固定障碍 vs 规则 G vs 全流动池基准（平仓日入账）</p></div>
+                <div><h2>样本外滚动组合净值曲线（10 槽位等权）</h2><p>对比融合模型 + 各子模型 + 规则 G + 全流动池（Top-K / 规则 G 为逐日盯市 MTM，消除末日集中平仓尖峰）</p></div>
                 <span class="tag">ml_equity_curve.csv</span>
               </div>
-              <div class="chart-wrap tall"><canvas id="mlEquityChart" aria-label="AI 样本外净值曲线"></canvas><div class="chart-empty" id="mlEquityEmpty">尚未加载 AI 研究结果，点击右上角「运行 AI 多头研究」</div></div>
+              <div class="chart-wrap tall"><canvas id="mlEquityChart" aria-label="AI 样本外净值曲线"></canvas><div class="chart-empty" id="mlEquityEmpty">尚未加载 AI 研究结果，点击右上角「运行全模型融合」</div></div>
               <div class="chart-legend" id="mlEquityLegend"></div>
             </article>
             <article class="panel chart-panel">
               <div class="panel-head">
-                <div><h2>前 15 核心因果特征权重</h2><p>仅允许信号日及之前严格因果特征，绝不含 posthoc / 前向列</p></div>
+                <div><h2>前 15 横截面选股特征权重</h2><p>v2 优先展示已剥离全市场择时因子后的横截面选股归一化权重（严格因果，无未来列）</p></div>
                 <span class="tag">ml_feature_importance.csv</span>
               </div>
               <div class="chart-wrap tall"><canvas id="mlImpChart" aria-label="特征重要性图"></canvas><div class="chart-empty" id="mlImpEmpty">等待 ml_feature_importance.csv</div></div>
@@ -760,7 +760,7 @@
 
           <div class="grid-2">
             <article class="panel table-panel">
-              <div class="panel-head"><div><h2>模型与退出机制样本外对比</h2><p>移动止盈不设上限，避免截断港股肥尾暴涨</p></div><span class="tag">ml_model_comparison.csv</span></div>
+              <div class="panel-head"><div><h2>模型与退出机制样本外对比</h2><p>含剔除前后 1% 极值稳健毛均（trim1）与 MTM 标记，核验是否依赖个别妖股</p></div><span class="tag">ml_model_comparison.csv</span></div>
               <div class="table-scroll" id="mlCompTable"></div>
             </article>
             <article class="panel table-panel">
@@ -771,11 +771,22 @@
 
           <article class="panel table-panel">
             <div class="panel-head">
-              <div><h2>AI 最新收盘预测候选池（点击代码打开 K 线抽屉）</h2><p>依据预测暴涨收益率 + 冲+20%概率 − 急跌-15%概率分日排序；高急跌风险自动路由为「等待缩量回踩确认」</p></div>
+              <div><h2>AI 最新收盘预测候选池（点击代码打开 K 线抽屉）</h2><p>展示各模型 Top-20 共识命中数；高急跌风险自动路由为「等待缩量回踩确认」</p></div>
               <span class="tag" id="mlSignalsDateTag">—</span>
             </div>
             <div class="table-scroll" id="mlSignalsTable"></div>
           </article>
+
+          <div class="grid-2">
+            <article class="panel table-panel">
+              <div class="panel-head"><div><h2>流动性分层稳健性检验（100万 / 300万 / 1000万）</h2><p>检验高流动性大成交额股票池内各模型及规则 G 的毛收益与剔极值表现</p></div><span class="tag">ml_liquidity_tiers.csv</span></div>
+              <div class="table-scroll" id="mlLiqTable"></div>
+            </article>
+            <article class="panel table-panel">
+              <div class="panel-head"><div><h2>样本外暴涨/亏损审计交易（前 15 赢 / 前 10 亏）</h2><p>点击股票代码直接弹出 K 线抽屉，肉眼核验单日跳涨是真妖股还是复权异常</p></div><span class="tag">ml_oos_trades.csv</span></div>
+              <div class="table-scroll" id="mlAuditTradesTable"></div>
+            </article>
+          </div>
 
           <article class="panel table-panel">
             <div class="panel-head">

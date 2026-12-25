@@ -228,16 +228,21 @@
 - **`ratchet_arm` / `ratchet_lock`（保本棘轮，默认 `+20% / +5%`）**：前日收盘前历史最高触及 `+20%` 后，止损线上移锁住 **`+5%`** 利润。
 - **`trail_arm` / `trail_pct`（吊灯追踪止盈，默认 `+30% / 12%`）**：前日历史最高触及 `+30%` 后，止损线动态跟随 `peak_high × (1 - 12%)` 只上不下。
 
-### 8.2 多头模型核心指标
+### 8.2 多头模型 v2 核心指标
 | 指标 / 缩写 | 白话解释 |
 | --- | --- |
-| **`backend`（3 档自动检测）** | `lightgbm` → `sklearn`（`HistGradientBoosting`）→ **`numpy_linear`**（零外部依赖纯 NumPy L2 Ridge + IRLS Logistic，开箱即用） |
+| **`backend`（默认 `all`）** | 默认运行**全部可用后端**（`lightgbm`、`sklearn` `HistGradientBoosting`、`numpy_linear`）并生成等权按日 z-score **`ensemble`** 融合分；也支持单独指定 `ensemble`/`auto`/`lightgbm`/`sklearn`/`numpy_linear`；macOS 若跳过 LightGBM 通常为缺 `libomp`（`brew install libomp`） |
 | **`Mean Rank IC`** | 样本外每日截面预测分与真实未来收益的 Spearman 秩相关均值（纯 pandas 秩相关计算，无需 scipy） |
-| **`Top 1% Surge Capture`** | AI 评分最高的前 `1%` 候选中，实际达成暴涨目标的比例 |
-| **`Slot Portfolio Equity`** | 固定资金槽位组合净值曲线（**仅在交易真实退出日 `ex_i <= di` 结算盈亏**，未平仓仓位按成本计价，零提前记账） |
-| **`Feature Importance`** | 模型在严格因果白名单（48 个特征，拒绝 `posthoc` / `fwd` / `mfe` / `mae` 等未来字段）中的权重/贡献度 |
+| **`Top 1% Surge Capture`** | 每日 Top-10 命中最肥 `1%`（按 `mfe` 99 分位）标的占比 |
+| **`event_gross_trim1_mean`** | 剔除前后 1% 极值后的稳健单笔毛均，用于核验是否仅靠个别妖股拉高均值 |
+| **`MTM 逐日盯市净值`** | 对 Top-K 与规则 G 组合，持仓期间每日按 `tr_close / entry_open` 盯市，并将日期轴延展至最后一笔平仓日，消除旧版“成本记账 + 末日集中平仓尖峰”失真（全流动池基准出于内存考虑维持平仓结算） |
+| **`xs_importance`（选股权重）** | 将 `market_regime`（全市场广度/波动，同日截面恒定）与 `cross_sectional`（个股截面因子）拆分，归一化后者以反映真正决定每日选股排名的核心特征 |
+| **`models_top20_hits`** | 最新收盘候选池中，该标的进入多少个子模型 Top-20 的共识计数（点击代码可开 K 线抽屉） |
+| **`ml_liquidity_tiers.csv`** | 100 万 / 300 万 / 1,000 万 HKD 成交额门槛下各模型及规则 G 的毛均、剔极值毛均与冲 +30% 率 |
+| **`ml_oos_trades.csv`** | 样本外全部真实成交明细（含信号日、入场日、退出日、退出原因、成交额、毛利与组合贡献）；Tab 09 展示前 15 赢 / 前 10 亏供 K 线肉眼核验 |
 
 ### 8.3 v3.0 交互效率升级
-- **滑出式 K 线抽屉**：在 **Tab 07 候选盯盘 / 纸面台账** 或 **Tab 09 AI 信号** 点击任意股票代码，即可从右侧滑出交互式 K 线图（`MA5 / MA20 / MA60` + 成交量 + 信号/入场/退出标记 + 十字准星 HUD + 快捷备注保存），数据由 `GET /api/bars` 从本地 Parquet 实时读取。
+- **滑出式 K 线抽屉**：在 **Tab 07 候选盯盘 / 纸面台账** 或 **Tab 09 AI 信号 / 审计交易** 点击任意股票代码，即可从右侧滑出交互式 K 线图（`MA5 / MA20 / MA60` + 成交量 + 信号/入场/退出标记 + 十字准星 HUD + 快捷备注保存），数据由 `GET /api/bars` 从本地 Parquet 实时读取。
 - **全局快捷键**：`⌘K` / `Ctrl+K` 打开命令面板（一键跳 Tab、搜股开 K 线、切换主题）、数字键 `1`–`9` 切 Tab、`/` 聚焦搜索、`Esc` 关闭弹窗/抽屉。
+
 

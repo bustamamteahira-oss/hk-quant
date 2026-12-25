@@ -151,13 +151,19 @@ def test_build_action_steps_allowlist_and_guards(tmp_path: Path) -> None:
 
     ml_steps = build_action_steps(
         "run_ml_alpha",
-        {"dataset_version": "v20261223_p2", "backend": "numpy_linear", "horizon": 20, "n_folds": 3},
+        {"dataset_version": "v20261223_p2", "horizon": 20, "n_folds": 3},
         repo_root=repo,
     )
     assert len(ml_steps) == 1
     assert "ml-alpha" in ml_steps[0][1]
-    assert "--backend" in ml_steps[0][1] and "numpy_linear" in ml_steps[0][1]
+    assert "--backend" in ml_steps[0][1] and "all" in ml_steps[0][1]
     assert "ml_alpha_" in ml_steps[0][0]
+    ml_ens = build_action_steps(
+        "run_ml_alpha",
+        {"dataset_version": "v20261223_p2", "backend": "ensemble"},
+        repo_root=repo,
+    )
+    assert "--backend" in ml_ens[0][1] and "ensemble" in ml_ens[0][1]
     with pytest.raises(ValueError, match="Invalid backend"):
         build_action_steps("run_ml_alpha", {"dataset_version": "v20261223_p2", "backend": "evil_shell"}, repo_root=repo)
     with pytest.raises(ValueError, match="must be in"):
@@ -527,7 +533,20 @@ def test_http_v3_bars_clear_host_and_post_fundamentals(tmp_path: Path, monkeypat
     (pb_dir / "pullback_summary.json").write_text(json.dumps({"schema_version": "pullback_study_v2_4_causal_limit_audited", "rules_evaluated": ["G"]}), encoding="utf-8")
     ml_dir = repo / "reports" / "ml_alpha_demo"
     ml_dir.mkdir(parents=True)
-    (ml_dir / "ml_alpha_summary.json").write_text(json.dumps({"backend": "numpy_linear", "mean_rank_ic": 0.08, "top1pct_surge_capture_rate": 0.35}), encoding="utf-8")
+    (ml_dir / "ml_alpha_summary.json").write_text(
+        json.dumps({
+            "schema_version": "ml_alpha_v2_ensemble_mtm_audited",
+            "backend": "ensemble",
+            "models_run": ["sklearn", "numpy_linear"],
+            "mtm_mode": "daily_close_tr_verified",
+            "oos_audit_trade_count": 12,
+            "mean_rank_ic": 0.08,
+            "top1pct_surge_capture_rate": 0.35,
+        }),
+        encoding="utf-8",
+    )
+    (ml_dir / "ml_oos_trades.csv").write_text("stock_code,gross_return\n00517,0.25\n", encoding="utf-8")
+    (ml_dir / "ml_liquidity_tiers.csv").write_text("liquidity_tier,model\nliq_1m,ensemble\n", encoding="utf-8")
 
     chunk_sizes: list[int] = []
 
@@ -561,6 +580,14 @@ def test_http_v3_bars_clear_host_and_post_fundamentals(tmp_path: Path, monkeypat
         assert code == 200
         assert ws["pullback_dirs"][0]["name"] == "pullback_study_demo"
         assert ws["ml_dirs"][0]["name"] == "ml_alpha_demo"
+        assert ws["ml_dirs"][0]["models_run"] == ["sklearn", "numpy_linear"]
+        assert ws["ml_dirs"][0]["mtm_mode"] == "daily_close_tr_verified"
+
+        code, raw = _http_req(f"{base}/api/study-bundle?dir=ml_alpha_demo")
+        assert code == 200
+        ml_bundle = json.loads(raw)
+        assert "ml_oos_trades.csv" in ml_bundle["files"]
+        assert "ml_liquidity_tiers.csv" in ml_bundle["files"]
 
         # /api/paper-ledger includes daily_scan
         code, raw = _http_req(f"{base}/api/paper-ledger")
