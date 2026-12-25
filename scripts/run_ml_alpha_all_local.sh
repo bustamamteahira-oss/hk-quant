@@ -113,33 +113,26 @@ PY
 
 "${PYTHON_BIN}" - "${BUNDLE_DIR}" <<'PY'
 import sys
-from datetime import datetime, timedelta
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
+bdir = Path(sys.argv[1])
 try:
     import pandas as pd
-    from hkrocket.calendar import HKEXCalendar
+    from hkrocket.calendar import check_bundle_freshness
 
-    bdir = Path(sys.argv[1])
     bars = pd.read_parquet(bdir / "daily_bars_tr_verified.parquet", columns=["trade_date"])
-    if not bars.empty:
+    if bars.empty:
+        info = check_bundle_freshness(None)
+    else:
         bmax = pd.to_datetime(bars["trade_date"]).dt.date.max()
-        now_hk = datetime.now(ZoneInfo("Asia/Hong_Kong"))
-        win_end = now_hk.date()
-        if now_hk.hour < 16 or (now_hk.hour == 16 and now_hk.minute < 30):
-            win_end = win_end - timedelta(days=1)
-        cal = HKEXCalendar()
-        if bmax < win_end and cal.is_authoritative_range(bmax, win_end):
-            sdf = cal.build_calendar_frame(bmax + timedelta(days=1), win_end, allow_approx=False)
-            if not sdf.empty:
-                miss = [str(d) for d in sdf["trade_date"].tolist()]
-                print(
-                    f"  [WARN] 数据包 {bdir.name} 最新交易日为 {bmax}，落后已收盘 XHKG 交易日 {miss}（含半日市）。\n"
-                    "         如需刷新行情并回填 T+1 入场，请先运行: UPDATE_DATA=1 ./scripts/run_daily_monitor_local.sh"
-                )
-except Exception:
-    pass
+        info = check_bundle_freshness(bmax)
+    if info["status"] in ("stale", "unverified"):
+        print(f"  [WARN] [{info['status']}] 数据包 {bdir.name}: {info['message']}")
+except Exception as exc:
+    print(
+        f"  [WARN] [unverified] 数据包 {bdir.name}: 无法验证数据时点新鲜度 ({type(exc).__name__}: {exc})，"
+        "请人工核查日历与行情包。"
+    )
 PY
 
 RUN_CMD=(

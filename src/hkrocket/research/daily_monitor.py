@@ -1258,6 +1258,7 @@ def _write_paper_summary_files(
     added_rows: int,
     valid_rules: tuple[str, ...],
     max_entry_session_gap: int,
+    now_hk: datetime | None = None,
 ) -> tuple[pd.DataFrame, Path, Path]:
     sum_df = _summarize_paper_ledger(out_df, valid_rules)
     sum_csv = out_dir / "paper_track_summary.csv"
@@ -1281,37 +1282,22 @@ def _write_paper_summary_files(
     eval_commit_txt = ", ".join(f"`{k}`: {v}" for k, v in sorted(row_eval_commits.items())) if row_eval_commits else "—"
     eval_date_txt = ", ".join(f"`{k}`: {v}" for k, v in sorted(row_eval_dates.items())) if row_eval_dates else "—"
 
+    from ..calendar import check_bundle_freshness
+
+    fresh_info = check_bundle_freshness(target_date, now_hk=now_hk)
+    fresh_status = str(fresh_info["status"])
     stale_warning = ""
-    try:
-        from zoneinfo import ZoneInfo
-
-        from ..calendar import HKEXCalendar
-
-        now_hk = datetime.now(ZoneInfo("Asia/Hong_Kong"))
-        cal = HKEXCalendar()
-        if cal.is_authoritative_range(target_date, now_hk.date()):
-            win_end = now_hk.date()
-            if now_hk.hour < 16 or (now_hk.hour == 16 and now_hk.minute < 30):
-                win_end = win_end - timedelta(days=1)
-            if target_date < win_end:
-                sess_df = cal.build_calendar_frame(target_date + timedelta(days=1), win_end, allow_approx=False)
-                if not sess_df.empty:
-                    missing_days = [str(d) for d in sess_df["trade_date"].tolist()]
-                    if 0 < len(missing_days) <= 20:
-                        stale_warning = (
-                            f"- ⚠️ **数据时点滞后警告**：数据包截至 `{target_date}`，落后已收盘 XHKG 交易日 "
-                            f"`{', '.join(missing_days)}`（含半日市）。请先运行 `UPDATE_DATA=1 ./scripts/run_daily_monitor_local.sh` "
-                            "同步最新行情并回填 T+1 入场，切勿将旧 `pending_entry` 记录当作后续交易日新指令。"
-                        )
-    except Exception:
-        stale_warning = ""
+    if fresh_status == "stale":
+        stale_warning = f"- ⚠️ **数据时点滞后警告（stale）**：{fresh_info['message']}"
+    elif fresh_status == "unverified":
+        stale_warning = f"- ⚠️ **数据时点无法验证（unverified）**：{fresh_info['message']}"
 
     gap_desc = "严格 T+1 开盘入场" if int(max_entry_session_gap) == 1 else f"信号后最多容许 {int(max_entry_session_gap)} 个 XHKG 交易日延迟开盘入场"
     md_lines = [
         f"# 模拟盘前向跟踪台账汇总（截至 `{target_date}`）",
         "",
         f"- 台账文件：`{lpath.name}` | 总记录：**{len(out_df):,}** | 本次新增：**{added_rows:,}** | 当前数据包：`{dataset_version}` (`{policy_version}` / `{code_commit}`)",
-        f"- 行级实际评估版本分布：{eval_commit_txt} | 行级评估数据日期分布：{eval_date_txt}",
+        f"- 行级实际评估版本分布：{eval_commit_txt} | 行级评估数据日期分布：{eval_date_txt} | 数据新鲜度：`{fresh_status}`",
     ]
     if stale_warning:
         md_lines.append(stale_warning)

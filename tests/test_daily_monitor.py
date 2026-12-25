@@ -939,3 +939,108 @@ def test_paper_track_causal_backfill_cooldown_and_as_of_replay_guard(tmp_path):
         first_by_stock = earlier.sort_values("signal_date").groupby("stock_code").first()
         assert (~first_by_stock["in_cooldown_10s"].astype(bool)).all()
 
+
+def test_bundle_freshness_halfday_and_failure_boundaries():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from hkrocket.calendar import check_bundle_freshness, get_hkex_calendar
+
+    hk = ZoneInfo("Asia/Hong_Kong")
+    cal = get_hkex_calendar()
+
+    # Exact close times from exchange_calendars:XHKG:
+    # Full day (Dec 23) closes 16:00 HKT (+10m CAS = 16:10 HKT); half-days (Dec 24, Dec 31) close 12:00 HKT (+10m CAS = 12:10 HKT).
+    assert cal.session_close_hkt(date(2026, 12, 23)).hour == 16
+    assert cal.session_close_hkt(date(2026, 12, 24)).hour == 12
+    assert cal.session_close_hkt(date(2026, 12, 31)).hour == 12
+
+    cases = [
+        # (target_date, now_hk, expected_status, expected_latest_closed, expected_missing)
+        (date(2026, 12, 22), datetime(2026, 12, 23, 16, 9, tzinfo=hk), "fresh", date(2026, 12, 22), []),
+        (date(2026, 12, 22), datetime(2026, 12, 23, 16, 11, tzinfo=hk), "stale", date(2026, 12, 23), ["2026-12-23"]),
+        (date(2026, 12, 23), datetime(2026, 12, 24, 12, 9, tzinfo=hk), "fresh", date(2026, 12, 23), []),
+        (date(2026, 12, 23), datetime(2026, 12, 24, 12, 11, tzinfo=hk), "stale", date(2026, 12, 24), ["2026-12-24"]),
+        (date(2026, 12, 23), datetime(2026, 12, 24, 13, 0, tzinfo=hk), "stale", date(2026, 12, 24), ["2026-12-24"]),
+        (date(2026, 12, 23), datetime(2026, 12, 24, 16, 29, tzinfo=hk), "stale", date(2026, 12, 24), ["2026-12-24"]),
+        (date(2026, 12, 23), datetime(2026, 12, 24, 16, 30, tzinfo=hk), "stale", date(2026, 12, 24), ["2026-12-24"]),
+        (date(2026, 12, 23), datetime(2026, 12, 26, 5, 53, tzinfo=hk), "stale", date(2026, 12, 24), ["2026-12-24"]),
+        (date(2026, 12, 30), datetime(2026, 12, 31, 12, 11, tzinfo=hk), "stale", date(2026, 12, 31), ["2026-12-31"]),
+    ]
+    for tgt, now_dt, exp_st, exp_lc, exp_miss in cases:
+        res = check_bundle_freshness(tgt, now_hk=now_dt, calendar=cal)
+        assert res["status"] == exp_st, f"{now_dt}: {res}"
+        assert res["latest_closed_session"] == exp_lc, f"{now_dt}: {res}"
+        assert res["missing_sessions"] == exp_miss, f"{now_dt}: {res}"
+        if exp_st == "stale":
+            assert res["message"] and res["missing_count"] == len(exp_miss)
+
+    # Lag > 20 trading sessions MUST still warn stale with count, earliest, and latest dates.
+    res_old = check_bundle_freshness(date(2026, 10, 30), now_hk=datetime(2026, 12, 26, 5, 53, tzinfo=hk), calendar=cal)
+    assert res_old["status"] == "stale"
+    assert res_old["missing_count"] > 20
+    assert f"共 {res_old['missing_count']} 个" in res_old["message"]
+    assert res_old["earliest_missing"] in res_old["message"]
+    assert res_old["latest_missing"] in res_old["message"]
+
+    # Failures MUST return unverified with explicit warning (never silent).
+    res_none = check_bundle_freshness(None, now_hk=datetime(2026, 12, 26, 5, 53, tzinfo=hk), calendar=cal)
+    assert res_none["status"] == "unverified" and "unverified" in res_none["message"]
+
+    class _BrokenCal:
+        def latest_closed_session(self, **_kw):
+            raise RuntimeError("calendar unavailable")
+
+    res_err = check_bundle_freshness(date(2026, 12, 23), now_hk=datetime(2026, 12, 26, 5, 53, tzinfo=hk), calendar=_BrokenCal())
+    assert res_err["status"] == "unverified"
+    assert "calendar unavailable" in res_err["message"]
+
+
+def test_write_paper_summary_emits_stale_and_unverified_warnings(tmp_path):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from hkrocket.research.daily_monitor import _write_paper_summary_files
+
+    hk = ZoneInfo("Asia/Hong_Kong")
+    out_dir = tmp_path / "dm_warn"
+    out_dir.mkdir()
+    lpath = out_dir / "paper_track_ledger.csv"
+    df = pd.DataFrame([{
+        "signal_date": date(2026, 12, 23),
+        "stock_code": "00517",
+        "record_mode": "live_recorded",
+        "rules_triggered": "G_HYBRID_FRESH_IGNITION",
+        "fresh_rules": "G_HYBRID_FRESH_IGNITION",
+        "in_cooldown_10s": False,
+        "exit_mode": "fixed_tb",
+        "evaluation_code_commit": "a682a81",
+        "evaluation_as_of_date": "2026-12-23",
+        "tb_status": "pending_entry",
+        "entry_gap_pct": np.nan,
+        "tb_exit_ret": np.nan,
+        "latest_ret": np.nan,
+    }])
+
+    _, _, sum_md = _write_paper_summary_files(
+        df, out_dir, lpath, date(2026, 12, 23), "v20261224_p2", "policy_v2", "testsha",
+        0, ("G_HYBRID_FRESH_IGNITION",), 1,
+        now_hk=datetime(2026, 12, 24, 13, 0, tzinfo=hk),
+    )
+    txt_stale = sum_md.read_text(encoding="utf-8")
+    assert "数据时点滞后警告（stale）" in txt_stale
+    assert "2026-12-24" in txt_stale
+    assert "数据新鲜度：`stale`" in txt_stale
+    assert "`a682a81`: 1" in txt_stale
+
+    # Out-of-horizon date MUST emit unverified warning rather than silently passing.
+    _, _, sum_md2 = _write_paper_summary_files(
+        df, out_dir, lpath, date(1999, 1, 1), "v_old", "policy_v2", "testsha",
+        0, ("G_HYBRID_FRESH_IGNITION",), 1,
+        now_hk=datetime(2026, 12, 24, 13, 0, tzinfo=hk),
+    )
+    txt_unv = sum_md2.read_text(encoding="utf-8")
+    assert "数据时点无法验证（unverified）" in txt_unv
+    assert "数据新鲜度：`unverified`" in txt_unv
+
+

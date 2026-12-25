@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import logging
 from bisect import bisect_left, bisect_right
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from functools import lru_cache
+from typing import Any
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -11,6 +13,8 @@ LOG = logging.getLogger(__name__)
 EXCHANGE_CODE = "XHKG"
 AUTH_SOURCE = "exchange_calendars:XHKG"
 APPROX_SOURCE = "approx_mon_fri"
+_HK_TZ = ZoneInfo("Asia/Hong_Kong")
+DEFAULT_CAS_BUFFER_MINUTES = 10
 
 
 @lru_cache(maxsize=1)
@@ -224,3 +228,140 @@ class HKEXCalendar:
                 "is_approximate": approx_flags,
             }
         )
+
+    def session_close_hkt(self, day: date, *, cas_buffer_minutes: int = 0) -> datetime:
+        """Return the authoritative XHKG session close time in HKT (+ optional CAS buffer).
+
+        Uses ``exchange_calendars`` session schedules so half-day sessions (e.g., Dec 24,
+        Dec 31, Lunar New Year's Eve closing at 12:00 HKT, CAS auction ending ~12:08-12:10)
+        and full-day sessions (16:00 HKT, CAS ending ~16:08-16:10) are handled automatically.
+        """
+        if not self.is_authoritative_date(day):
+            self._check_horizon(day, day, allow_approx=False)
+        if day not in self._session_set:
+            raise ValueError(f"{day} is not an XHKG trading session")
+        sc_ts = self._cal.session_close(pd.Timestamp(day))
+        sc_dt = sc_ts.tz_convert(_HK_TZ).to_pydatetime() if sc_ts.tzinfo is not None else sc_ts.tz_localize("UTC").tz_convert(_HK_TZ).to_pydatetime()
+        if cas_buffer_minutes:
+            sc_dt = sc_dt + timedelta(minutes=int(cas_buffer_minutes))
+        return sc_dt
+
+    def latest_closed_session(
+        self,
+        now_hk: datetime | None = None,
+        *,
+        cas_buffer_minutes: int = DEFAULT_CAS_BUFFER_MINUTES,
+    ) -> date:
+        """Return the latest authoritative XHKG session whose close (+ CAS buffer) <= ``now_hk``."""
+        now_dt = (
+            datetime.now(_HK_TZ)
+            if now_hk is None
+            else (now_hk.replace(tzinfo=_HK_TZ) if now_hk.tzinfo is None else now_hk.astimezone(_HK_TZ))
+        )
+        today_hk = now_dt.date()
+        self._check_horizon(today_hk, today_hk, allow_approx=False)
+        pos = bisect_right(self._all_sessions, today_hk) - 1
+        while pos >= 0:
+            cand = self._all_sessions[pos]
+            if self.session_close_hkt(cand, cas_buffer_minutes=cas_buffer_minutes) <= now_dt:
+                return cand
+            pos -= 1
+        raise ValueError(f"No closed XHKG session found on or before {now_dt.isoformat()}")
+
+
+def check_bundle_freshness(
+    target_date: date | None,
+    *,
+    now_hk: datetime | None = None,
+    calendar: HKEXCalendar | None = None,
+    cas_buffer_minutes: int = DEFAULT_CAS_BUFFER_MINUTES,
+    max_listed_dates: int = 20,
+) -> dict[str, Any]:
+    """Compare a bundle's latest trade date against the authoritative latest closed XHKG session.
+
+    Returns a dict with ``status`` strictly in ``{"fresh", "stale", "unverified"}``:
+    - ``fresh``: confirmed ``target_date >= latest_closed_session``.
+    - ``stale``: confirmed lagging; always populates ``missing_count``, ``earliest_missing``,
+      ``latest_missing``, and a Chinese warning ``message`` even when lagging > 20 sessions.
+    - ``unverified``: calendar/horizon/date error; never silently reports fresh.
+    """
+    if target_date is None:
+        return {
+            "status": "unverified",
+            "target_date": None,
+            "latest_closed_session": None,
+            "missing_sessions": [],
+            "missing_count": None,
+            "earliest_missing": None,
+            "latest_missing": None,
+            "error": "missing_target_date",
+            "message": "数据包最新交易日缺失，无法验证是否落后已收盘 XHKG 交易日（unverified）。",
+        }
+    try:
+        t_date = target_date if isinstance(target_date, date) and not isinstance(target_date, datetime) else pd.Timestamp(target_date).date()
+        cal = calendar if calendar is not None else get_hkex_calendar()
+        latest_closed = cal.latest_closed_session(now_hk=now_hk, cas_buffer_minutes=cas_buffer_minutes)
+        if not cal.is_authoritative_range(t_date, latest_closed):
+            raise ValueError(
+                f"Date range {t_date}..{latest_closed} extends outside authoritative "
+                f"exchange_calendars XHKG horizon ({cal.first_session}..{cal.last_session})"
+            )
+        if t_date >= latest_closed:
+            return {
+                "status": "fresh",
+                "target_date": t_date,
+                "latest_closed_session": latest_closed,
+                "missing_sessions": [],
+                "missing_count": 0,
+                "earliest_missing": None,
+                "latest_missing": None,
+                "error": "",
+                "message": "",
+            }
+        missing = cal.sessions_in_range(t_date + timedelta(days=1), latest_closed, allow_approx=False)
+        if not missing:
+            return {
+                "status": "fresh",
+                "target_date": t_date,
+                "latest_closed_session": latest_closed,
+                "missing_sessions": [],
+                "missing_count": 0,
+                "earliest_missing": None,
+                "latest_missing": None,
+                "error": "",
+                "message": "",
+            }
+        miss_strs = [str(d) for d in missing]
+        if len(miss_strs) <= max_listed_dates:
+            miss_desc = f"`{', '.join(miss_strs)}`"
+        else:
+            miss_desc = f"共 {len(miss_strs)} 个（最早 `{miss_strs[0]}` 至最晚 `{miss_strs[-1]}`）"
+        return {
+            "status": "stale",
+            "target_date": t_date,
+            "latest_closed_session": latest_closed,
+            "missing_sessions": miss_strs,
+            "missing_count": len(miss_strs),
+            "earliest_missing": miss_strs[0],
+            "latest_missing": miss_strs[-1],
+            "error": "",
+            "message": (
+                f"数据包截至 `{t_date}`，落后已收盘 XHKG 交易日 {miss_desc}（含半日市按实际收市竞价结束时间判断）。"
+                "请先运行 `UPDATE_DATA=1 ./scripts/run_daily_monitor_local.sh` 同步最新行情并回填 T+1 入场，"
+                "切勿将旧 `pending_entry` 记录当作后续交易日新指令。"
+            ),
+        }
+    except Exception as exc:
+        err_txt = f"{type(exc).__name__}: {exc}"
+        return {
+            "status": "unverified",
+            "target_date": str(target_date),
+            "latest_closed_session": None,
+            "missing_sessions": [],
+            "missing_count": None,
+            "earliest_missing": None,
+            "latest_missing": None,
+            "error": err_txt,
+            "message": f"无法验证数据包 `{target_date}` 是否落后已收盘 XHKG 交易日（unverified：{err_txt}），请人工核查日历与行情包。",
+        }
+
