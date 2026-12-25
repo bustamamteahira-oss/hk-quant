@@ -402,8 +402,14 @@ def test_run_ml_alpha_study_backend_all_produces_v2_audit_files(tmp_path: Path) 
     assert rb["distribution_scope"] == "historical_oos_random_selection_not_ci"
     assert rb["rep_seed_replay_exact"] is True
     assert rb["rep_seed_replay_abs_diff"] < 1e-8
+    rb_tb = summary["random_baseline_200seed_fixed_tb"]
+    assert rb_tb["seeds"] == 200
+    assert rb_tb["rep_seed_replay_exact"] is True
+    assert rb_tb["rep_seed_replay_abs_diff"] < 1e-8
     assert summary["nav_bridge_all_passed"] is True
     assert "portfolio_block_bootstrap" in summary
+    assert "Rule_G_FixedTB" in summary["portfolio_block_bootstrap"]
+    assert "Rule_G_FixedTB" in summary["model_minus_random_fixed_tb"]
     assert "market_regime_comparison" in summary
     assert "ci95_by_block" in summary["daily_ic_summary"]
     assert "missing_features" in summary

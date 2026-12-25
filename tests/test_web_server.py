@@ -547,7 +547,12 @@ def test_http_v3_bars_clear_host_and_post_fundamentals(tmp_path: Path, monkeypat
     )
     (ml_dir / "ml_oos_trades.csv").write_text("stock_code,gross_return\n00517,0.25\n", encoding="utf-8")
     (ml_dir / "ml_daily_attribution.csv").write_text("trade_date,daily_ret,top_contrib_code\n2026-01-02,0.05,00517\n", encoding="utf-8")
-    (ml_dir / "ml_daily_position_pnl.csv").write_text("trade_date,stock_code,pnl_contrib_ret\n2026-01-02,00517,0.05\n", encoding="utf-8")
+    (ml_dir / "ml_daily_position_pnl.csv").write_text(
+        "trade_date,strategy,stock_code,exit_reason,pnl_contrib_ret\n"
+        "2026-01-02,ML_TopK_Chandelier,00517,chandelier_stop,0.05\n"
+        "2026-01-03,Rule_G_FixedTB,00939,timeout,0.02\n",
+        encoding="utf-8",
+    )
     (ml_dir / "ml_data_exclusion_audit.csv").write_text("dimension,segment,pool_rows\noverall,all_pool,100\n", encoding="utf-8")
     (ml_dir / "ml_liquidity_tiers.csv").write_text("liquidity_tier,model\nliq_1m,ensemble\n", encoding="utf-8")
 
@@ -594,6 +599,15 @@ def test_http_v3_bars_clear_host_and_post_fundamentals(tmp_path: Path, monkeypat
         assert "ml_daily_position_pnl.csv" in ml_bundle["files"]
         assert "ml_data_exclusion_audit.csv" in ml_bundle["files"]
         assert "ml_liquidity_tiers.csv" in ml_bundle["files"]
+
+        code, raw = _http_req(f"{base}/api/ml-position-pnl?dir=ml_alpha_demo&strategy=Rule_G_FixedTB&q=00939")
+        assert code == 200
+        pnl_j = json.loads(raw)
+        assert pnl_j["total_rows"] == 2
+        assert pnl_j["matched_rows"] == 1
+        assert pnl_j["rows"][0]["stock_code"] == "00939"
+        bad_code, _ = _http_req(f"{base}/api/ml-position-pnl?dir=..")
+        assert bad_code == 400
 
         # /api/paper-ledger includes daily_scan
         code, raw = _http_req(f"{base}/api/paper-ledger")

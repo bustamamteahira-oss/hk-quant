@@ -509,6 +509,17 @@
                   <option value="G_HYBRID_FRESH_IGNITION">主推低波·20天</option>
                   <option value="I_IGNITION_RANK_TOP5">低波优选Top5</option>
                   <option value="F_PVB_40D_CLEAN">40日放量突破</option>
+                  <option value="ML_CH_GROUP">ML 移动止盈（全部 ML_CH_*）</option>
+                  <option value="ML_CH_ENSEMBLE_TOP5">ML 移动止盈 · 融合Top5</option>
+                  <option value="ML_CH_LINEAR_TOP5">ML 移动止盈 · RidgeTop5</option>
+                  <option value="ML_CH_LGBM_TOP5">ML 移动止盈 · LGBTop5</option>
+                  <option value="ML_CH_SKLEARN_TOP5">ML 移动止盈 · SklearnTop5</option>
+                  <option value="ML_TB_GROUP">ML 固定障碍（不含旧版）</option>
+                  <option value="ML_TB_ENSEMBLE_TOP5">ML 固定障碍 · 融合Top5</option>
+                  <option value="ML_TB_LINEAR_TOP5">ML 固定障碍 · RidgeTop5</option>
+                  <option value="ML_TB_LGBM_TOP5">ML 固定障碍 · LGBTop5</option>
+                  <option value="ML_TB_SKLEARN_TOP5">ML 固定障碍 · SklearnTop5</option>
+                  <option value="ML_LEGACY_GROUP">ML 旧版固定（legacy ML_*）</option>
                 </select>
               </label>
               <label>记录来源
@@ -531,6 +542,9 @@
                   <option value="open">持仓中</option>
                   <option value="touched_target">期间曾摸到目标</option>
                   <option value="complete_upper_hit">触及止盈</option>
+                  <option value="complete_chandelier_exit">移动止盈退出</option>
+                  <option value="complete_ratchet_exit">棘轮锁利退出</option>
+                  <option value="complete_initial_stop">初始止损退出</option>
                   <option value="complete_lower_hit">触及止损</option>
                   <option value="complete_timeout">到期结算</option>
                 </select>
@@ -798,10 +812,27 @@
 
           <article class="panel table-panel">
             <div class="panel-head">
-              <div><h2>单日净值跳升归因 Top 20（完整逐股明细见 ml_daily_position_pnl.csv）</h2><p>快速定位单日净值跳升的头号贡献股（含未实现 MTM 波动与当日平仓结算）</p></div>
+              <div><h2>单日净值跳升归因 Top 20（完整逐股明细见下方 NAV 桥）</h2><p>快速定位单日净值跳升的头号贡献股（含未实现 MTM 波动与当日平仓结算）</p></div>
               <span class="tag">ml_daily_attribution.csv</span>
             </div>
             <div class="table-scroll" id="mlAttrTable"></div>
+          </article>
+
+          <article class="panel table-panel">
+            <div class="panel-head">
+              <div>
+                <h2>全策略逐持仓 NAV 桥明细（服务端分页筛选，不卡浏览器）</h2>
+                <p>逐日核验 NAV_t − NAV_(t−1) == Σ PnL_(i,t)，纯毛收益（gross_no_cost）；支持按策略、日期、股票代码即时检索</p>
+              </div>
+              <div class="toolbar">
+                <select id="mlPosStratSelect" class="top-select" title="按策略筛选 NAV 桥明细"><option value="">全部策略</option></select>
+                <input id="mlPosSearch" type="search" placeholder="日期 / 代码 / 退出原因" style="background:var(--surface2);border:1px solid var(--line);color:var(--text);border-radius:6px;padding:4px 8px;font:inherit;font-size:11px;width:150px">
+                <button class="btn btn-secondary" id="mlPosLoadBtn">加载/筛选明细</button>
+                <span class="tag" id="mlPosStatusTag">ml_daily_position_pnl.csv</span>
+              </div>
+            </div>
+            <div class="table-scroll" id="mlPosAuditTable"></div>
+            <div class="table-scroll" id="mlPosPnlTable"></div>
           </article>
 
           <article class="panel table-panel">

@@ -424,6 +424,10 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             self._handle_bars(qs)
             return
 
+        if path == "/api/ml-position-pnl":
+            self._handle_ml_position_pnl(qs)
+            return
+
         if path == "/api/fundamentals":
             self._handle_fundamentals(qs)
             return
@@ -644,6 +648,67 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             "notes": _read_json_file(ddir / "web_notes.json", {}),
             "manual_observations": _read_json_file(ddir / "manual_observations.json", {}),
             "fundamentals": _read_json_file(ddir / "fundamentals_cache.json", {}),
+        })
+
+    def _handle_ml_position_pnl(self, qs: dict[str, list[str]]) -> None:
+        import csv
+
+        raw_dir = (qs.get("dir") or [""])[0]
+        if not raw_dir:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Missing dir query parameter"})
+            return
+        try:
+            dname = validate_safe_name(raw_dir, label="dir")
+        except ValueError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+        reports_root = (self.repo_root / "reports").resolve()
+        fp = (reports_root / dname / "ml_daily_position_pnl.csv").resolve()
+        if fp.parent.parent != reports_root or not fp.is_file():
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": f"ml_daily_position_pnl.csv not found in {dname}"})
+            return
+
+        f_strat = (qs.get("strategy") or [""])[0].strip()
+        f_query = (qs.get("q") or [""])[0].strip().lower()
+        try:
+            limit = max(1, min(1000, int((qs.get("limit") or ["200"])[0])))
+        except ValueError:
+            limit = 200
+        try:
+            offset = max(0, int((qs.get("offset") or ["0"])[0]))
+        except ValueError:
+            offset = 0
+
+        strategies: dict[str, int] = {}
+        matched_total = 0
+        rows_out: list[dict[str, str]] = []
+        with fp.open("r", encoding="utf-8", newline="") as fh:
+            reader = csv.DictReader(fh)
+            for row in reader:
+                st = str(row.get("strategy") or "")
+                strategies[st] = strategies.get(st, 0) + 1
+                if f_strat and st != f_strat:
+                    continue
+                if f_query:
+                    hay = f"{row.get('trade_date', '')} {row.get('stock_code', '')} {row.get('exit_reason', '')} {row.get('model_source', '')}".lower()
+                    if f_query not in hay:
+                        continue
+                if offset <= matched_total < offset + limit:
+                    rows_out.append(row)
+                matched_total += 1
+
+        summary_json = _read_json_file(fp.parent / "ml_alpha_summary.json", {})
+        self._send_json(HTTPStatus.OK, {
+            "dir": dname,
+            "total_rows": sum(strategies.values()),
+            "matched_rows": matched_total,
+            "offset": offset,
+            "limit": limit,
+            "strategies": sorted(strategies.keys()),
+            "strategy_counts": strategies,
+            "nav_bridge_all_passed": summary_json.get("nav_bridge_all_passed"),
+            "nav_bridge_audit": summary_json.get("nav_bridge_audit") or {},
+            "rows": rows_out,
         })
 
     def _handle_bars(self, qs: dict[str, list[str]]) -> None:

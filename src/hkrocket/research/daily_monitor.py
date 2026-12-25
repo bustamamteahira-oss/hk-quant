@@ -1169,8 +1169,9 @@ def _summarize_paper_ledger(ledger: pd.DataFrame, rules: tuple[str, ...]) -> pd.
 
         ch_live = ledger[(em == "ratchet_chandelier") & is_ch_rule & (modes == "live_recorded")]
         ch_replay = ledger[(em == "ratchet_chandelier") & is_ch_rule & (modes == "seeded_replay")]
-        tb_live = ledger[(em != "ratchet_chandelier") & is_tb_rule & (modes == "live_recorded")]
-        tb_replay = ledger[(em != "ratchet_chandelier") & is_tb_rule & (modes == "seeded_replay")]
+        # Mutually exclusive classification: legacy ML_* rows stay solely in ML_LEGACY_FIXED_TB_*.
+        tb_live = ledger[(em != "ratchet_chandelier") & is_tb_rule & (~is_legacy_rule) & (modes == "live_recorded")]
+        tb_replay = ledger[(em != "ratchet_chandelier") & is_tb_rule & (~is_legacy_rule) & (modes == "seeded_replay")]
         leg_live = ledger[(em != "ratchet_chandelier") & is_legacy_rule & (modes == "live_recorded")]
         leg_replay = ledger[(em != "ratchet_chandelier") & is_legacy_rule & (modes == "seeded_replay")]
 

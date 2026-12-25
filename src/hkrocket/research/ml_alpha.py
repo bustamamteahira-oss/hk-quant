@@ -1377,6 +1377,9 @@ def _simulate_random_mtm_distribution(
     all_dates: list[date],
     mtm_closes: dict[str, dict[date, float]],
     *,
+    ret_col: str = "chandelier_ret",
+    hold_col: str = "chandelier_hold",
+    exit_date_col: str = "exit_date",
     top_k_daily: int = 5,
     max_slots: int = 10,
     n_seeds: int = 200,
@@ -1390,13 +1393,13 @@ def _simulate_random_mtm_distribution(
     median seed's cumulative gross return to machine precision.
     """
     empty_df = base_oos.iloc[0:0].copy()
-    if base_oos.empty or not all_dates or n_seeds <= 0:
+    if base_oos.empty or not all_dates or n_seeds <= 0 or ret_col not in base_oos.columns or hold_col not in base_oos.columns:
         return {}, int(base_seed), empty_df, np.array([], dtype="float64")
-    work = base_oos.dropna(subset=["chandelier_ret", "chandelier_hold", "signal_date"]).copy()
+    work = base_oos.dropna(subset=[ret_col, hold_col, "signal_date"]).copy()
     if work.empty:
         return {}, int(base_seed), empty_df, np.array([], dtype="float64")
     orig_positions = np.arange(len(base_oos), dtype="int64")
-    keep_mask = base_oos[["chandelier_ret", "chandelier_hold", "signal_date"]].notna().all(axis=1).to_numpy()
+    keep_mask = base_oos[[ret_col, hold_col, "signal_date"]].notna().all(axis=1).to_numpy()
     orig_positions = orig_positions[keep_mask]
     work = work.reset_index(drop=True)
 
@@ -1413,16 +1416,17 @@ def _simulate_random_mtm_distribution(
     codes_ser = work["stock_code"].astype(str)
     code_ids, uniques = pd.factorize(codes_ser, sort=False)
     code_ids = code_ids.astype("int32")
-    rets = work["chandelier_ret"].to_numpy(dtype="float64")
-    holds = np.maximum(1, np.rint(work["chandelier_hold"].to_numpy(dtype="float64")).astype("int32"))
+    rets = work[ret_col].to_numpy(dtype="float64")
+    holds = np.maximum(1, np.rint(work[hold_col].to_numpy(dtype="float64")).astype("int32"))
     e_opens = work["entry_open"].to_numpy(dtype="float64") if "entry_open" in work.columns else np.full(len(work), np.nan)
     en_di = np.array([
         date_to_i.get(d, min(n_d - 1, int(sig_di[j]) + 1)) if (d is not None and pd.notna(d)) else min(n_d - 1, int(sig_di[j]) + 1)
         for j, d in enumerate(work["entry_date"].tolist())
     ], dtype="int32")
+    ex_col_vals = work[exit_date_col].tolist() if exit_date_col in work.columns else [None] * len(work)
     ex_di = np.array([
         date_to_i.get(d, min(n_d - 1, int(sig_di[j]) + int(holds[j]))) if (d is not None and pd.notna(d)) else min(n_d - 1, int(sig_di[j]) + int(holds[j]))
-        for j, d in enumerate(work["exit_date"].tolist())
+        for j, d in enumerate(ex_col_vals)
     ], dtype="int32")
 
     day_idx_map: dict[int, list[int]] = {}
@@ -2128,6 +2132,8 @@ def run_ml_alpha_study(
     random_baseline_200seed: dict[str, Any] = {}
     overall_daily_ic: dict[str, Any] = {}
     model_minus_rand_info: dict[str, dict[str, float | None]] = {}
+    model_minus_rand_tb_info: dict[str, dict[str, float | None]] = {}
+    random_baseline_200seed_fixed_tb: dict[str, Any] = {}
     nav_bridge_audit: dict[str, dict[str, Any]] = {}
     portfolio_block_bootstrap: dict[str, dict[str, Any]] = {}
     market_regime_comparison: list[dict[str, Any]] = []
@@ -2200,7 +2206,14 @@ def run_ml_alpha_study(
         # 200 deterministic random Top-K MTM portfolios; capture exact median-seed picks directly!
         random_baseline_200seed, med_rand_seed, rep_rand_tk, rand_all_rets = _simulate_random_mtm_distribution(
             base_oos, all_dates, mtm_closes,
+            ret_col="chandelier_ret", hold_col="chandelier_hold", exit_date_col="exit_date",
             top_k_daily=top_k_daily, max_slots=max_slots, n_seeds=200, base_seed=seed + 1000,
+        )
+        # Matched Fixed-TB 200-seed random MTM baseline for honest Rule_G_FixedTB / ML_*_FixedTB evaluation.
+        random_baseline_200seed_fixed_tb, med_rand_seed_tb, rep_rand_tk_tb, rand_all_rets_tb = _simulate_random_mtm_distribution(
+            base_oos, all_dates, mtm_closes,
+            ret_col="fixed_tb_ret", hold_col="fixed_tb_hold", exit_date_col="fixed_tb_exit_date",
+            top_k_daily=top_k_daily, max_slots=max_slots, n_seeds=200, base_seed=seed + 2000,
         )
 
         # Explicit deterministic Rule G tie-break: vr20_mean descending, stock_code ascending.
@@ -2217,6 +2230,7 @@ def run_ml_alpha_study(
             ("Rule_G_Chandelier", "rule_g", "规则 G + 移动止盈(无封顶, VR20排序)", g_oos, "chandelier_ret", "chandelier_hold", "vr20_mean", "stock_code", "exit_date", "exit_price"),
             ("Rule_G_FixedTB", "rule_g", f"规则 G + 固定障碍(+{int(fixed_pt*100)}%/{int(fixed_sl*100)}%, VR20排序)", g_oos, "fixed_tb_ret", "fixed_tb_hold", "vr20_mean", "stock_code", "fixed_tb_exit_date", None),
             ("Pool_Random_TopK_Chandelier", f"random_seed_{med_rand_seed}", f"随机等权中位种子(seed={med_rand_seed}) Top{top_k_daily} + 移动止盈(200种子精确重放)", rep_rand_tk, "chandelier_ret", "chandelier_hold", "_rand_sc", "stock_code", "exit_date", "exit_price"),
+            ("Pool_Random_TopK_FixedTB", f"random_seed_{med_rand_seed_tb}", f"随机等权中位种子(seed={med_rand_seed_tb}) Top{top_k_daily} + 固定障碍(200种子精确重放)", rep_rand_tk_tb, "fixed_tb_ret", "fixed_tb_hold", "_rand_sc", "stock_code", "fixed_tb_exit_date", None),
         ])
 
         for s_idx_i, (key, m_src, lbl_zh, sub_df, rc_name, hc_name, sc_name, tb_name, ex_col, ex_px_col) in enumerate(specs):
@@ -2238,12 +2252,17 @@ def run_ml_alpha_study(
                 idx_p += 1
             d_pos = sim_res[idx_p] if want_pos else []
 
-            # Verify exact median-seed replay parity for Pool_Random_TopK_Chandelier.
+            # Verify exact median-seed replay parity for both Chandelier and Fixed-TB baselines.
             if key == "Pool_Random_TopK_Chandelier" and random_baseline_200seed:
                 expected_med = float(random_baseline_200seed["total_gross_ret_median_seed"])
                 replay_diff = abs(float(pstats["total_gross_ret"]) - expected_med)
                 random_baseline_200seed["rep_seed_replay_abs_diff"] = round(replay_diff, 12)
                 random_baseline_200seed["rep_seed_replay_exact"] = bool(replay_diff < 1e-8)
+            if key == "Pool_Random_TopK_FixedTB" and random_baseline_200seed_fixed_tb:
+                expected_med_tb = float(random_baseline_200seed_fixed_tb["total_gross_ret_median_seed"])
+                replay_diff_tb = abs(float(pstats["total_gross_ret"]) - expected_med_tb)
+                random_baseline_200seed_fixed_tb["rep_seed_replay_abs_diff"] = round(replay_diff_tb, 12)
+                random_baseline_200seed_fixed_tb["rep_seed_replay_exact"] = bool(replay_diff_tb < 1e-8)
 
             # Verify position-level NAV bridge identity for EVERY strategy.
             if not c_df.empty:
@@ -2270,7 +2289,10 @@ def run_ml_alpha_study(
                     "end_state_diff": esd,
                     "passed": bool(max_vd < 1e-8 and max_rd < 1e-8 and esd < 1e-8),
                 }
-                if key in {"ML_TopK_Chandelier", "numpy_linear_TopK_Chandelier", "lightgbm_TopK_Chandelier", "sklearn_TopK_Chandelier", "Rule_G_Chandelier"}:
+                if key in {
+                    "ML_TopK_Chandelier", "numpy_linear_TopK_Chandelier", "lightgbm_TopK_Chandelier", "sklearn_TopK_Chandelier", "Rule_G_Chandelier",
+                    "ML_TopK_FixedTB", "numpy_linear_TopK_FixedTB", "lightgbm_TopK_FixedTB", "sklearn_TopK_FixedTB", "Rule_G_FixedTB",
+                }:
                     portfolio_block_bootstrap[key] = _portfolio_block_bootstrap_ci(
                         eq_arr, block_len=30, n_boot=400, seed=seed + 200 + s_idx_i,
                     )
@@ -2305,7 +2327,7 @@ def run_ml_alpha_study(
                 c_df = c_df.copy()
                 c_df["strategy"] = key
                 eq_curves.append(c_df)
-            if key != "Pool_Random_TopK_Chandelier":
+            if not key.startswith("Pool_Random_TopK_"):
                 for t_rec in t_list:
                     t_rec["strategy"] = key
                     all_audit_trades.append(t_rec)
@@ -2327,7 +2349,7 @@ def run_ml_alpha_study(
                         port_mfe_cap_by_model[m_lbl] = float(np.sum(np.isfinite(tr_mfe) & (tr_mfe >= mfe_p99)) / top1_mfe_tot)
                     if top1_ret_tot > 0:
                         port_real_cap_by_model[m_lbl] = float(np.sum(np.isfinite(tr_ret) & (tr_ret >= ret_p99)) / top1_ret_tot)
-            # Compare total gross return against 200-seed random distribution percentiles.
+            # Compare total gross return against matched 200-seed random distribution percentiles.
             if random_baseline_200seed and key in {"ML_TopK_Chandelier", "numpy_linear_TopK_Chandelier", "lightgbm_TopK_Chandelier", "sklearn_TopK_Chandelier", "Rule_G_Chandelier"}:
                 rb = random_baseline_200seed
                 emp_pct = float(np.mean(rand_all_rets <= float(pstats["total_gross_ret"]))) if rand_all_rets.size else np.nan
@@ -2336,6 +2358,15 @@ def run_ml_alpha_study(
                     "diff_vs_rand_median": round(float(pstats["total_gross_ret"] - rb["total_gross_ret_median"]), 5),
                     "diff_vs_rand_p95": round(float(pstats["total_gross_ret"] - rb["total_gross_ret_p95"]), 5),
                     "diff_vs_rand_p97_5": round(float(pstats["total_gross_ret"] - rb["total_gross_ret_p97_5"]), 5),
+                }
+            if random_baseline_200seed_fixed_tb and key in {"ML_TopK_FixedTB", "numpy_linear_TopK_FixedTB", "lightgbm_TopK_FixedTB", "sklearn_TopK_FixedTB", "Rule_G_FixedTB"}:
+                rb_tb = random_baseline_200seed_fixed_tb
+                emp_pct_tb = float(np.mean(rand_all_rets_tb <= float(pstats["total_gross_ret"]))) if rand_all_rets_tb.size else np.nan
+                model_minus_rand_tb_info[key] = {
+                    "empirical_percentile_vs_200seed": round(emp_pct_tb, 4) if np.isfinite(emp_pct_tb) else None,
+                    "diff_vs_rand_median": round(float(pstats["total_gross_ret"] - rb_tb["total_gross_ret_median"]), 5),
+                    "diff_vs_rand_p95": round(float(pstats["total_gross_ret"] - rb_tb["total_gross_ret_p95"]), 5),
+                    "diff_vs_rand_p97_5": round(float(pstats["total_gross_ret"] - rb_tb["total_gross_ret_p97_5"]), 5),
                 }
 
         # Causal market-regime stratification (using signal-date mkt_ew_ret_20d).
@@ -2680,7 +2711,9 @@ def run_ml_alpha_study(
         "mean_rank_ic": None if mean_daily_ic is None or not np.isfinite(mean_daily_ic) else round(float(mean_daily_ic), 5),
         "daily_ic_summary": ic_sum_json,
         "random_baseline_200seed": random_baseline_200seed,
+        "random_baseline_200seed_fixed_tb": random_baseline_200seed_fixed_tb,
         "model_minus_random_total_ret": model_minus_rand_info,
+        "model_minus_random_fixed_tb": model_minus_rand_tb_info,
         "nav_bridge_audit": nav_bridge_audit,
         "nav_bridge_all_passed": bool(all(v["passed"] for v in nav_bridge_audit.values())) if nav_bridge_audit else True,
         "portfolio_block_bootstrap": portfolio_block_bootstrap,
@@ -2739,13 +2772,21 @@ def run_ml_alpha_study(
         rep_diff = rb.get("rep_seed_replay_abs_diff")
         rep_diff_s = f"{float(rep_diff):.2e}" if rep_diff is not None else "—"
         md.append(
-            f"\n> **200 种子历史随机选股分布**（代表曲线 `seed={rb['representative_median_seed']}`，精确重放误差 `{rep_diff_s}`；**仅为同段历史样本内的随机选股分布，不是未来收益置信区间**）："
+            f"\n> **200 种子历史随机选股分布（Chandelier 口径）**（代表曲线 `seed={rb['representative_median_seed']}`，精确重放误差 `{rep_diff_s}`；**仅为同段历史样本内的随机选股分布，不是未来收益置信区间**）："
             f"累计毛利 `P2.5~P97.5` `{_fp(rb['total_gross_ret_p2_5'], True)} ~ {_fp(rb['total_gross_ret_p97_5'], True)}`（中位 `{_fp(rb['total_gross_ret_median'], True)}`，`P95={_fp(rb['total_gross_ret_p95'], True)}`，均值 `{_fp(rb['total_gross_ret_mean'], True)}`），"
             f"最大回撤均值 `{_fp(rb['max_dd_mean'], True)}`，Sharpe `P2.5~P97.5` `{rb['sharpe_p2_5']:.2f} ~ {rb['sharpe_p97_5']:.2f}`。"
         )
-    if model_minus_rand_info:
-        md.extend(["", "| 策略 | 超200种子经验分位 | 减随机中位 | 减随机P95 | 区块b=30累计毛利95%CI | 区块b=30最大回撤95%CI |", "| --- | ---: | ---: | ---: | --- | --- |"])
-        for mk, mv in model_minus_rand_info.items():
+    if random_baseline_200seed_fixed_tb:
+        rbt = random_baseline_200seed_fixed_tb
+        rep_t_diff = rbt.get("rep_seed_replay_abs_diff")
+        rep_t_s = f"{float(rep_t_diff):.2e}" if rep_t_diff is not None else "—"
+        md.append(
+            f"> **200 种子历史随机选股分布（Fixed-TB 口径）**（代表曲线 `seed={rbt['representative_median_seed']}`，精确重放误差 `{rep_t_s}`）："
+            f"累计毛利 `P2.5~P97.5` `{_fp(rbt['total_gross_ret_p2_5'], True)} ~ {_fp(rbt['total_gross_ret_p97_5'], True)}`（中位 `{_fp(rbt['total_gross_ret_median'], True)}`，`P95={_fp(rbt['total_gross_ret_p95'], True)}`，均值 `{_fp(rbt['total_gross_ret_mean'], True)}`）。"
+        )
+    if model_minus_rand_info or model_minus_rand_tb_info:
+        md.extend(["", "| 策略 | 同口径200种子经验分位 | 减随机中位 | 减随机P95 | 区块b=30累计毛利95%CI | 区块b=30最大回撤95%CI |", "| --- | ---: | ---: | ---: | --- | --- |"])
+        for mk, mv in {**model_minus_rand_info, **model_minus_rand_tb_info}.items():
             bb = portfolio_block_bootstrap.get(mk, {})
             ret_ci_s = f"[{_fp(bb['total_gross_ret_ci95'][0], True)}, {_fp(bb['total_gross_ret_ci95'][1], True)}]" if bb.get("status") == "ok" else "跨度不足"
             dd_ci_s = f"[{_fp(bb['max_dd_ci95'][0], True)}, {_fp(bb['max_dd_ci95'][1], True)}]" if bb.get("status") == "ok" else "跨度不足"

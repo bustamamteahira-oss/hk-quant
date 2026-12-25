@@ -316,6 +316,14 @@
     if (s === "LIVE_RECORDED_INCL_COOLDOWN") return "仅实盘前向（含冷却重复）";
     if (s === "SEEDED_REPLAY_FRESH") return "仅历史回放（新信号去重）";
     if (s === "SEEDED_REPLAY_INCL_COOLDOWN") return "仅历史回放（含冷却重复）";
+    if (s === "ML_CH_LIVE_FORWARD") return "ML移动止盈（实盘前向·去重）";
+    if (s === "ML_CH_LIVE_ALL") return "ML移动止盈（实盘前向·含冷却）";
+    if (s === "ML_CH_REPLAY") return "ML移动止盈（历史回放）";
+    if (s === "ML_TB_LIVE_FORWARD") return "ML固定障碍（实盘前向·去重）";
+    if (s === "ML_TB_LIVE_ALL") return "ML固定障碍（实盘前向·含冷却）";
+    if (s === "ML_TB_REPLAY") return "ML固定障碍（历史回放）";
+    if (s === "ML_LEGACY_FIXED_TB_LIVE") return "ML旧版固定（实盘遗留）";
+    if (s === "ML_LEGACY_FIXED_TB_REPLAY") return "ML旧版固定（回放遗留）";
     let suffix = "";
     let base = s;
     if (s.endsWith("_LIVE_FRESH")) { base = s.slice(0, -11); suffix = "（实盘前向·去重）"; }
@@ -337,6 +345,9 @@
       pending_entry: ["待入场", "badge-blue"],
       open: ["持仓中", "badge-blue"],
       complete_upper_hit: ["触及止盈", "badge-good"],
+      complete_chandelier_exit: ["移动止盈退出", "badge-good"],
+      complete_ratchet_exit: ["棘轮锁利退出", "badge-good"],
+      complete_initial_stop: ["初始止损退出", "badge-bad"],
       complete_lower_hit: ["触及止损", "badge-bad"],
       complete_ambiguous_same_day: ["同日双触(按止损)", "badge-warning"],
       complete_timeout: ["到期结算", ""],
@@ -2928,10 +2939,21 @@
       .filter((r) => {
         const trigSet = String(r.rules_triggered || "").split("|").filter(Boolean);
         const freshSet = String(r.fresh_rules || "").split("|").filter(Boolean);
-        if (fRule && !trigSet.includes(fRule)) return false;
+        const hasCh = trigSet.some((x) => x.startsWith("ML_CH_"));
+        const hasTb = trigSet.some((x) => x.startsWith("ML_TB_"));
+        const hasLegacy = trigSet.some((x) => x === "ML_ENSEMBLE_TOP5" || x === "ML_LGBM_TOP5" || x === "ML_SKLEARN_TOP5" || x === "ML_LINEAR_TOP5");
+        if (fRule === "ML_CH_GROUP") {
+          if (!hasCh || String(r.exit_mode || "") !== "ratchet_chandelier") return false;
+        } else if (fRule === "ML_TB_GROUP") {
+          if (!hasTb || hasLegacy || String(r.exit_mode || "") === "ratchet_chandelier") return false;
+        } else if (fRule === "ML_LEGACY_GROUP") {
+          if (!hasLegacy || String(r.exit_mode || "") === "ratchet_chandelier") return false;
+        } else if (fRule && !trigSet.includes(fRule)) {
+          return false;
+        }
         if (fMode && r.record_mode !== fMode) return false;
         if (fFresh === "fresh") {
-          if (fRule) {
+          if (fRule && !fRule.endsWith("_GROUP")) {
             if (!freshSet.includes(fRule)) return false;
           } else if (r.in_cooldown_10s === true) {
             return false;
@@ -2956,7 +2978,10 @@
     state.ledFilteredRows = filtered;
 
     // Separate live_recorded vs seeded_replay verification stats so replay never pollutes live results.
-    const closedStatuses = new Set(["complete_upper_hit", "complete_lower_hit", "complete_ambiguous_same_day", "complete_timeout"]);
+    const closedStatuses = new Set([
+      "complete_upper_hit", "complete_lower_hit", "complete_ambiguous_same_day", "complete_timeout",
+      "complete_chandelier_exit", "complete_ratchet_exit", "complete_initial_stop",
+    ]);
     const calcSliceStats = (arr) => {
       const closed = arr.filter((r) => closedStatuses.has(r.tb_status));
       const tBase = arr.filter((r) => r.entry_date && r.tb_status !== "pending_entry");
@@ -3761,7 +3786,90 @@
       });
     }
 
+    if ($("mlPosAuditTable")) {
+      const nbAudit = state.mlSummary?.nav_bridge_audit || {};
+      const nbRows = Object.entries(nbAudit).map(([strategy, d]) => ({
+        strategy,
+        rows: d.rows,
+        max_abs_daily_val_diff: d.max_abs_daily_val_diff,
+        max_abs_daily_ret_diff: d.max_abs_daily_ret_diff,
+        end_state_diff: d.end_state_diff,
+        passed: d.passed ? "PASS" : "FAIL",
+      }));
+      $("mlPosAuditTable").innerHTML = tableHtml(nbRows, [
+        { key: "strategy", label: "策略" },
+        { key: "rows", label: "明细行数", type: "int" },
+        { key: "max_abs_daily_val_diff", label: "最大净值差额", render: (v) => isFiniteNum(v) ? Number(v).toExponential(2) : "—" },
+        { key: "max_abs_daily_ret_diff", label: "最大日收益差", render: (v) => isFiniteNum(v) ? Number(v).toExponential(2) : "—" },
+        { key: "end_state_diff", label: "期末核对差", render: (v) => isFiniteNum(v) ? Number(v).toExponential(2) : "—" },
+        { key: "passed", label: "状态", render: (v) => v === "PASS" ? `<span class="badge badge-good">通过</span>` : `<span class="badge badge-bad">异常</span>` },
+      ], "等待 v4.1 ml_alpha_summary.json（nav_bridge_audit）");
+      const sel = $("mlPosStratSelect");
+      if (sel && nbRows.length && sel.options.length <= 1) {
+        nbRows.forEach((r) => {
+          const opt = document.createElement("option");
+          opt.value = r.strategy;
+          opt.textContent = `${r.strategy} (${r.rows})`;
+          sel.appendChild(opt);
+        });
+      }
+    }
+
     renderPullbackSection();
+  }
+
+  async function loadMlPositionPnl() {
+    const tag = $("mlPosStatusTag");
+    const tbl = $("mlPosPnlTable");
+    if (!tbl) return;
+    if (!state.backendOnline) {
+      tbl.innerHTML = `<div class="chart-empty">请通过 hkrocket serve 启动本地工作台以分页查询 ml_daily_position_pnl.csv</div>`;
+      return;
+    }
+    const dirName = state.activeMlDir || $("mlDirSelect")?.value || "";
+    if (!dirName) {
+      tbl.innerHTML = `<div class="chart-empty">请先选择一个 AI 研究报告目录</div>`;
+      return;
+    }
+    const strat = $("mlPosStratSelect")?.value || "";
+    const q = ($("mlPosSearch")?.value || "").trim();
+    if (tag) tag.textContent = "加载中…";
+    try {
+      const qs = new URLSearchParams({ dir: dirName, limit: "200", offset: "0" });
+      if (strat) qs.set("strategy", strat);
+      if (q) qs.set("q", q);
+      const data = await apiGet(`/api/ml-position-pnl?${qs.toString()}`);
+      const sel = $("mlPosStratSelect");
+      if (sel && Array.isArray(data.strategies)) {
+        const cur = sel.value;
+        sel.innerHTML = `<option value="">全部策略 (${data.total_rows || 0})</option>`;
+        data.strategies.forEach((st) => {
+          const opt = document.createElement("option");
+          opt.value = st;
+          opt.textContent = `${st} (${(data.strategy_counts || {})[st] || 0})`;
+          sel.appendChild(opt);
+        });
+        sel.value = cur;
+      }
+      if (tag) tag.textContent = `显示 ${(data.rows || []).length} / 匹配 ${data.matched_rows || 0}（总 ${data.total_rows || 0}）`;
+      tbl.innerHTML = tableHtml(data.rows || [], [
+        { key: "trade_date", label: "估值日" },
+        { key: "strategy", label: "策略" },
+        { key: "stock_code", label: "代码" },
+        { key: "signal_date", label: "信号日" },
+        { key: "exit_reason", label: "退出原因" },
+        { key: "prev_val", label: "前值", type: "num2" },
+        { key: "cur_val", label: "现值", type: "num2" },
+        { key: "pnl_delta_val", label: "当日PnL值", render: (v) => isFiniteNum(Number(v)) ? Number(v).toFixed(5) : "—" },
+        { key: "pnl_contrib_ret", label: "当日贡献", render: (v) => isFiniteNum(Number(v)) ? fmtPct(Number(v), 3, true) : "—" },
+        { key: "portfolio_cash_end", label: "期末现金", type: "num2" },
+        { key: "portfolio_nav_end", label: "期末净值", type: "num2" },
+        { key: "mtm_data_status", label: "估值状态" },
+      ], "无匹配记录");
+    } catch (err) {
+      if (tag) tag.textContent = "加载失败";
+      tbl.innerHTML = `<div class="chart-empty">${esc(err.message)}</div>`;
+    }
   }
 
   function renderPullbackSection() {
@@ -4409,6 +4517,11 @@
       if ($("ledPageSize")) $("ledPageSize").value = "100";
       state.ledPage = 1;
       renderAutoPaper();
+    });
+    $("mlPosLoadBtn")?.addEventListener("click", () => loadMlPositionPnl());
+    $("mlPosStratSelect")?.addEventListener("change", () => loadMlPositionPnl());
+    $("mlPosSearch")?.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") loadMlPositionPnl();
     });
     $("customEvalBtn")?.addEventListener("click", async () => {
       if (!state.backendOnline) { toast("请先启动本地后端服务 hkrocket serve"); return; }

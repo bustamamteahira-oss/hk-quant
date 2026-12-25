@@ -817,6 +817,13 @@ def test_chandelier_ledger_evaluator_and_provenance_isolation(tmp_path):
             "in_cooldown_10s": False, "exit_mode": "fixed_tb", "horizon": 30, "profit_take": 0.30, "stop_loss": -0.15,
             "tb_status": "pending_entry",
         },
+        {
+            # Dual-tagged legacy+TB row (mirrors real v3->v4 merge overlap) MUST stay strictly in ML_LEGACY_FIXED_TB_LIVE.
+            "signal_date": str(dates[0]), "stock_code": "01071", "record_mode": "live_recorded",
+            "rules_triggered": "ML_ENSEMBLE_TOP5|ML_TB_ENSEMBLE_TOP5", "fresh_rules": "ML_ENSEMBLE_TOP5|ML_TB_ENSEMBLE_TOP5",
+            "in_cooldown_10s": False, "exit_mode": "fixed_tb", "horizon": 30, "profit_take": 0.30, "stop_loss": -0.15,
+            "tb_status": "insufficient_future_window",
+        },
     ]).to_csv(pdir / "paper_track_ledger.csv", index=False)
 
     latest = pd.DataFrame([{
@@ -835,7 +842,7 @@ def test_chandelier_ledger_evaluator_and_provenance_isolation(tmp_path):
     assert added_d2 == 2
 
     led = pd.read_csv(pdir / "paper_track_ledger.csv", dtype={"stock_code": str})
-    assert len(led) == 6
+    assert len(led) == 7
     assert set(led["record_mode"]) == {"seeded_replay", "live_recorded"}
     assert set(led["exit_mode"]) == {"fixed_tb", "ratchet_chandelier"}
     d2_ml = led[(led["signal_date"].astype(str) == str(dates[2])) & (led["stock_code"] == "00517")]
@@ -853,10 +860,21 @@ def test_chandelier_ledger_evaluator_and_provenance_isolation(tmp_path):
     assert "ML_TB_ENSEMBLE_TOP5_FRESH" in slices
     assert int(sd.loc[sd["slice"] == "ML_CH_LIVE_FORWARD", "total_rows"].iloc[0]) == 1
     assert int(sd.loc[sd["slice"] == "ML_CH_LIVE_ALL", "total_rows"].iloc[0]) == 2
+    # Dual-tagged 01071 row MUST NOT be counted in ML_TB_LIVE_FORWARD / ML_TB_LIVE_ALL!
     assert int(sd.loc[sd["slice"] == "ML_TB_LIVE_FORWARD", "total_rows"].iloc[0]) == 1
-    assert int(sd.loc[sd["slice"] == "ML_LEGACY_FIXED_TB_LIVE", "total_rows"].iloc[0]) == 1
+    assert int(sd.loc[sd["slice"] == "ML_TB_LIVE_ALL", "total_rows"].iloc[0]) == 2
+    assert int(sd.loc[sd["slice"] == "ML_LEGACY_FIXED_TB_LIVE", "total_rows"].iloc[0]) == 2
     assert float(sd.loc[sd["slice"] == "ML_CH_LIVE_ALL", "repeat_10s_rate"].iloc[0]) == pytest.approx(0.5)
     assert int(sd.loc[sd["slice"] == "ML_CH_LIVE_ALL", "unique_stocks"].iloc[0]) == 1
+
+    # Explicitly assert empty index intersection between TB and Legacy classification masks.
+    em_s = led["exit_mode"].fillna("fixed_tb").astype(str)
+    rt_s = led["rules_triggered"].fillna("").astype(str)
+    is_tb_m = rt_s.apply(lambda s: any(p.startswith("ML_TB_") for p in s.split("|")))
+    is_leg_m = rt_s.apply(lambda s: any(p in {"ML_ENSEMBLE_TOP5", "ML_LGBM_TOP5", "ML_SKLEARN_TOP5", "ML_LINEAR_TOP5"} for p in s.split("|")))
+    idx_tb = led[(em_s != "ratchet_chandelier") & is_tb_m & (~is_leg_m) & (led["record_mode"] == "live_recorded")].index
+    idx_leg = led[(em_s != "ratchet_chandelier") & is_leg_m & (led["record_mode"] == "live_recorded")].index
+    assert idx_tb.intersection(idx_leg).empty
 
 
 def test_paper_track_causal_backfill_cooldown_and_as_of_replay_guard(tmp_path):
