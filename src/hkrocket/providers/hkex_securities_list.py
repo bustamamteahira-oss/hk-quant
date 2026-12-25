@@ -91,7 +91,13 @@ class HKEXSecuritiesListProvider:
             }
 
             def clean(value):
-                return "" if pd.isna(value) else str(value).strip()
+                if pd.isna(value):
+                    return ""
+                return str(value).strip()
+
+            def clean_opt(value):
+                text = clean(value)
+                return text if text else None
 
             rows = []
             for row_index, (raw_code, raw_name) in enumerate(
@@ -102,7 +108,7 @@ class HKEXSecuritiesListProvider:
                     continue
                 record = {"代码": code_value, "名称": clean(raw_name)}
                 for target, column in optional_columns.items():
-                    value = clean(frame.iloc[row_index][column]) if column is not None else None
+                    value = clean_opt(frame.iloc[row_index][column]) if column is not None else None
                     if target == "board" and value:
                         board_label = value.upper()
                         if "MAIN BOARD" in board_label:

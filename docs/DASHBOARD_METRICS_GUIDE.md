@@ -1,7 +1,8 @@
 # HK Quant 看板指标与缩写白话说明书
 
-> 适用版本：HK Quant Workbench Schema `2.1.0`（`main` @ `6476546`，PR #16 已合并）  
-> 目标：把网页工作台 8 个 Tab 里所有英文缩写、公式、符号和状态码翻译成**一看就懂的人话**，并标注哪些指标容易误读。
+> 适用版本：HK Quant Workbench **v3.0**（Obsidian Slate 现代终端版，`main` 全链路深度审计修复 + `ml-alpha` + `pullback-study v2.4`）  
+> 目标：把网页工作台 **9 个 Tab** 里所有英文缩写、公式、符号和状态码翻译成**一看就懂的人话**，并标注哪些指标容易误读。
+> 完整审计清单与模型升级说明见 [SELF_DEEP_AUDIT_20261225.md](SELF_DEEP_AUDIT_20261225.md)。
 
 ---
 
@@ -216,3 +217,27 @@
 ## 7. Tab 08：任务中心状态码
 - **`queued` / `running` / `succeeded` / `failed` / `canceled`**：排队中 / 执行中（同时只允许 1 个写任务防 DuckDB 锁冲突）/ 已完成 / 失败（看日志窗口）/ 已取消。
 - **`DuckDB` / `Parquet` / `SKIP_BARS`**：DuckDB 是主数据库；Parquet 是下游只读数据包快照；脚本里 `SKIP_BARS=1` 表示跳过耗时的 Tencent/Sina 日线拉取，直接从 HKEX 报价单往后续跑。
+
+---
+
+## 8. Tab 09：AI 多头暴涨预测（`ml-alpha`）与 K 线抽屉（v3.0 新增）
+
+### 8.1 棘轮 / 吊灯移动止盈止损（Chandelier / Ratchet Exit）
+为最大化捕获大波段暴涨同时严防坐过山车，且**严格遵守日线 OHLC 零盘中前视原则**：第 `k` 天触发判定只使用 **`[entry, k-1]` 已收盘 K 线的历史最高价 `peak_high`**。
+- **`initial_sl`（初始止损，默认 `-15%`）**：刚入场尚未盈利时的保护底线。
+- **`ratchet_arm` / `ratchet_lock`（保本棘轮，默认 `+20% / +5%`）**：前日收盘前历史最高触及 `+20%` 后，止损线上移锁住 **`+5%`** 利润。
+- **`trail_arm` / `trail_pct`（吊灯追踪止盈，默认 `+30% / 12%`）**：前日历史最高触及 `+30%` 后，止损线动态跟随 `peak_high × (1 - 12%)` 只上不下。
+
+### 8.2 多头模型核心指标
+| 指标 / 缩写 | 白话解释 |
+| --- | --- |
+| **`backend`（3 档自动检测）** | `lightgbm` → `sklearn`（`HistGradientBoosting`）→ **`numpy_linear`**（零外部依赖纯 NumPy L2 Ridge + IRLS Logistic，开箱即用） |
+| **`Mean Rank IC`** | 样本外每日截面预测分与真实未来收益的 Spearman 秩相关均值（纯 pandas 秩相关计算，无需 scipy） |
+| **`Top 1% Surge Capture`** | AI 评分最高的前 `1%` 候选中，实际达成暴涨目标的比例 |
+| **`Slot Portfolio Equity`** | 固定资金槽位组合净值曲线（**仅在交易真实退出日 `ex_i <= di` 结算盈亏**，未平仓仓位按成本计价，零提前记账） |
+| **`Feature Importance`** | 模型在严格因果白名单（48 个特征，拒绝 `posthoc` / `fwd` / `mfe` / `mae` 等未来字段）中的权重/贡献度 |
+
+### 8.3 v3.0 交互效率升级
+- **滑出式 K 线抽屉**：在 **Tab 07 候选盯盘 / 纸面台账** 或 **Tab 09 AI 信号** 点击任意股票代码，即可从右侧滑出交互式 K 线图（`MA5 / MA20 / MA60` + 成交量 + 信号/入场/退出标记 + 十字准星 HUD + 快捷备注保存），数据由 `GET /api/bars` 从本地 Parquet 实时读取。
+- **全局快捷键**：`⌘K` / `Ctrl+K` 打开命令面板（一键跳 Tab、搜股开 K 线、切换主题）、数字键 `1`–`9` 切 Tab、`/` 聚焦搜索、`Esc` 关闭弹窗/抽屉。
+

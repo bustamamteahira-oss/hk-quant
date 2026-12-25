@@ -338,6 +338,31 @@ def build_parser() -> argparse.ArgumentParser:
     pb.add_argument("--train-frac", type=float, default=0.60, help="Chronological train split fraction")
     pb.add_argument("--val-frac", type=float, default=0.20, help="Chronological validation split fraction")
 
+    mla = sub.add_parser(
+        "ml-alpha",
+        help="Multi-head ML alpha + daily-OHLC-honest Ratchet/Chandelier trailing exit benchmark (gross only)",
+    )
+    mla.add_argument("--bundle", required=True, help="Exported HK market data bundle directory")
+    mla.add_argument("--output-dir", default="reports/ml_alpha_latest", help="Output directory for ML alpha reports")
+    mla.add_argument(
+        "--backend",
+        choices=("auto", "lightgbm", "sklearn", "numpy_linear"),
+        default="auto",
+        help="Model backend (auto picks lightgbm -> sklearn -> numpy_linear)",
+    )
+    mla.add_argument("--horizon", type=int, default=30, help="Max holding XHKG sessions (default: 30)")
+    mla.add_argument("--initial-sl", type=float, default=-0.15, help="Initial hard stop-loss decimal (e.g. -0.15 for -15%%)")
+    mla.add_argument("--ratchet-arm", type=float, default=0.20, help="Prior peak gain decimal to arm ratchet stop (e.g. 0.20 for +20%%)")
+    mla.add_argument("--ratchet-lock", type=float, default=0.05, help="Ratchet locked gain floor decimal (e.g. 0.05 for +5%%)")
+    mla.add_argument("--trail-arm", type=float, default=0.30, help="Prior peak gain decimal to activate chandelier trail (e.g. 0.30 for +30%%)")
+    mla.add_argument("--trail-pct", type=float, default=0.12, help="Chandelier pullback ratio from prior peak (e.g. 0.12 for 12%%)")
+    mla.add_argument("--fixed-pt", type=float, default=0.30, help="Fixed TB profit-take benchmark decimal (e.g. 0.30 for +30%%)")
+    mla.add_argument("--fixed-sl", type=float, default=-0.15, help="Fixed TB stop-loss benchmark decimal (e.g. -0.15 for -15%%)")
+    mla.add_argument("--top-k", type=int, default=5, help="Daily Top-K ML picks evaluated in OOS portfolio")
+    mla.add_argument("--max-slots", type=int, default=10, help="Equal-weight rolling portfolio slots")
+    mla.add_argument("--n-folds", type=int, default=4, help="Expanding Purged Walk-Forward folds")
+    mla.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed")
+
     scan = sub.add_parser("scan", help="Export latest rule-based volume/price candidates")
     scan.add_argument("--source", choices=SOURCE_CHOICES, default=None)
     scan.add_argument("--adjustment", default=None, help="Adjustment basis (defaults to config: raw)")
@@ -1151,6 +1176,35 @@ def _run(args: argparse.Namespace) -> int:
         )
         s = res["summary"]
         print(f"Pullback study finished in {s['elapsed_seconds']}s: {len(s['rules_evaluated'])} rules x {len(s['entry_modes'])} modes")
+        print(f"Report: {res['report_md']}")
+        return 0
+
+    if args.command == "ml-alpha":
+        from .research.ml_alpha import run_ml_alpha_study
+
+        res = run_ml_alpha_study(
+            args.bundle,
+            output_dir=args.output_dir,
+            backend=args.backend,
+            horizon=args.horizon,
+            initial_sl=args.initial_sl,
+            ratchet_arm=args.ratchet_arm,
+            ratchet_lock=args.ratchet_lock,
+            trail_arm=args.trail_arm,
+            trail_pct=args.trail_pct,
+            fixed_pt=args.fixed_pt,
+            fixed_sl=args.fixed_sl,
+            top_k_daily=args.top_k,
+            max_slots=args.max_slots,
+            n_folds=args.n_folds,
+            seed=args.seed,
+        )
+        s = res["summary"]
+        ic_s = f"{s['mean_rank_ic']:.4f}" if s.get("mean_rank_ic") is not None else "n/a"
+        print(
+            f"ML Alpha finished in {s['elapsed_seconds']}s: backend={s['backend']}, "
+            f"folds={s['n_folds_evaluated']}, mean_rank_ic={ic_s}"
+        )
         print(f"Report: {res['report_md']}")
         return 0
 

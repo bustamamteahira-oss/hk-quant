@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from ..normalization import normalize_stock_code
-from .base import RateLimitError
+from .base import RateLimitError, is_rate_limited_error, normalize_provider_adjustment
 
 _HK_TZ = ZoneInfo("Asia/Hong_Kong")
 
@@ -53,7 +53,8 @@ class TickFlowHKProvider:
         end_date: date,
         adjustment: str = "",
     ) -> pd.DataFrame:
-        if adjustment:
+        _, wire_adj = normalize_provider_adjustment(adjustment)
+        if wire_adj:
             raise ValueError("TickFlow adapter currently requests raw daily bars only")
         symbol = f"{normalize_stock_code(stock_code)}.HK"
         start_ms = int(datetime.combine(start_date, time.min, _HK_TZ).timestamp() * 1000)
@@ -71,7 +72,7 @@ class TickFlowHKProvider:
             )
         except Exception as exc:
             message = f"{type(exc).__name__}: {exc}"
-            if any(marker in message.lower() for marker in ("429", "rate limit", "too many requests")):
+            if is_rate_limited_error(exc):
                 raise RateLimitError(f"TickFlow free service rate-limited {symbol}: {message}") from exc
             raise RuntimeError(f"TickFlow free daily history failed for {symbol}: {message}") from exc
 

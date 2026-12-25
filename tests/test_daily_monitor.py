@@ -748,3 +748,67 @@ def test_ledger_exit_truncated_mae_mfe_and_entry_timing():
     bars_gap_entry = pd.DataFrame([_bar(7, o=10.0, h=10.2, low=9.9, c=10.1)])
     r7b = _evaluate_ledger_row_forward(base_row, bars_gap_entry, date_to_sidx, dates[10])
     assert r7b["entry_timing"] == "gap_entry"
+
+
+def test_paper_track_causal_backfill_cooldown_and_as_of_replay_guard(tmp_path):
+    bdir, sessions = _make_monitor_bundle(tmp_path, n_sessions=100)
+    ledger = tmp_path / "monitor" / "ledger_causal.csv"
+    # Seed initial signal at sessions[70], evaluated forward to sessions[85].
+    update_paper_track(bdir, ledger_path=ledger, as_of=sessions[70], rules=("G_HYBRID_FRESH_IGNITION",))
+    update_paper_track(bdir, ledger_path=ledger, as_of=sessions[85], rules=("G_HYBRID_FRESH_IGNITION",))
+    before = pd.read_csv(ledger, dtype={"stock_code": str})
+    assert not before.empty
+    assert (before["evaluation_as_of_date"].astype(str) == str(sessions[85])).all()
+
+    # Run a historical replay as_of=sessions[72] with backfill_sessions=20:
+    # 1) Existing row evaluated at sessions[85] MUST NOT regress to sessions[72]!
+    # 2) Causal cooldown uses bisect_left so future fresh signal at sessions[70] cannot suppress earlier signals.
+    orig_row = before[before["signal_date"].astype(str) == str(sessions[70])].iloc[0]
+    orig_status = orig_row["tb_status"]
+    update_paper_track(
+        bdir,
+        ledger_path=ledger,
+        as_of=sessions[72],
+        backfill_sessions=20,
+        rules=("G_HYBRID_FRESH_IGNITION",),
+    )
+    after = pd.read_csv(ledger, dtype={"stock_code": str})
+    check_row = after[
+        (after["signal_date"].astype(str) == str(sessions[70]))
+        & (after["stock_code"] == str(orig_row["stock_code"]))
+    ].iloc[0]
+    assert str(check_row["evaluation_as_of_date"]) == str(sessions[85])
+    assert check_row["tb_status"] == orig_status
+
+    # Verify causal cooldown directly with a planted earlier ledger row:
+    # future fresh signal at sessions[70] must NOT mark a newly backfilled sessions[65] row as in_cooldown_10s.
+    ledger2 = tmp_path / "monitor" / "ledger_cd.csv"
+    df_seed = pd.DataFrame([
+        {
+            "signal_date": str(sessions[70]),
+            "stock_code": "00001",
+            "rules_triggered": "G_HYBRID_FRESH_IGNITION",
+            "fresh_rules": "G_HYBRID_FRESH_IGNITION",
+            "in_cooldown_10s": False,
+            "record_mode": "live_recorded",
+            "horizon": 20,
+            "profit_take": 0.30,
+            "stop_loss": -0.15,
+            "tr_close_sig": 10.0,
+        }
+    ])
+    df_seed.to_csv(ledger2, index=False)
+    update_paper_track(
+        bdir,
+        ledger_path=ledger2,
+        as_of=sessions[70],
+        backfill_sessions=15,
+        rules=("G_HYBRID_FRESH_IGNITION",),
+    )
+    cd_out = pd.read_csv(ledger2, dtype={"stock_code": str})
+    earlier = cd_out[cd_out["signal_date"].astype(str) < str(sessions[70])]
+    if not earlier.empty:
+        # Earliest newly backfilled signal for any stock must never be suppressed by a FUTURE fresh signal.
+        first_by_stock = earlier.sort_values("signal_date").groupby("stock_code").first()
+        assert (~first_by_stock["in_cooldown_10s"].astype(bool)).all()
+

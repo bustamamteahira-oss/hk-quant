@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import logging
 import mimetypes
+import os
+import tempfile
 import threading
 import webbrowser
 from datetime import datetime, timezone
@@ -19,12 +21,23 @@ import pandas as pd
 from ..providers.tencent_fundamentals import fetch_tencent_hk_fundamentals, normalize_hk_codes
 from ..research.daily_monitor import evaluate_ledger_custom_params
 from ..research.surge_study import STUDY_SCHEMA_VERSION
-from .jobs import ACTION_LABELS, JobManager, _default_dataset_version, _resolve_child_dir, validate_safe_name
+from .jobs import (
+    ACTION_LABELS,
+    JobManager,
+    _default_dataset_version,
+    _resolve_child_dir,
+    natural_sort_key,
+    validate_safe_name,
+)
 
 LOG = logging.getLogger(__name__)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 FUNDAMENTALS_CACHE_TTL_SECONDS = 6 * 3600
+INTRADAY_QUOTE_TTL_SECONDS = 30
+MAX_FUNDAMENTALS_BATCH = 1000
+_JSON_LOCKS_GUARD = threading.Lock()
+_JSON_WRITE_LOCKS: dict[Path, threading.Lock] = {}
 
 ALLOWED_STUDY_FILES = frozenset({
     "ablation_abcd.csv",
@@ -58,6 +71,16 @@ ALLOWED_STUDY_FILES = frozenset({
     "touch_feature_importance.csv",
     "touch_summary.json",
     "touch_report.md",
+    "pullback_comparison.csv",
+    "pullback_summary.json",
+    "pullback_report.md",
+    "ml_model_comparison.csv",
+    "ml_fold_metrics.csv",
+    "ml_feature_importance.csv",
+    "ml_latest_signals.csv",
+    "ml_equity_curve.csv",
+    "ml_alpha_summary.json",
+    "ml_alpha_report.md",
     "surge_study_latest.md",
 })
 
@@ -72,6 +95,16 @@ ALLOWED_DAILY_FILES = frozenset({
 MAX_JSON_BODY = 256 * 1024  # 256 KB safety limit
 
 
+def _path_lock(path: Path) -> threading.Lock:
+    rp = path.resolve()
+    with _JSON_LOCKS_GUARD:
+        lock = _JSON_WRITE_LOCKS.get(rp)
+        if lock is None:
+            lock = threading.Lock()
+            _JSON_WRITE_LOCKS[rp] = lock
+        return lock
+
+
 def _read_json_file(path: Path, default: Any) -> Any:
     if not path.exists():
         return default
@@ -83,9 +116,18 @@ def _read_json_file(path: Path, default: Any) -> Any:
 
 def _atomic_write_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    with _path_lock(path):
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(payload, ensure_ascii=False, indent=2))
+            os.replace(tmp_name, path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
 
 def _csv_to_records(path: Path) -> list[dict[str, str]]:
@@ -99,7 +141,7 @@ def _discover_workspace(repo_root: Path, jobs: JobManager, db_path: Path | None 
     bundle_root = repo_root / "dist" / "hk_market_data"
     bundles: list[dict[str, Any]] = []
     if bundle_root.exists():
-        for p in sorted(bundle_root.iterdir(), reverse=True):
+        for p in sorted(bundle_root.iterdir(), key=lambda x: natural_sort_key(x.name), reverse=True):
             mf = p / "manifest.json"
             if p.is_dir() and mf.exists():
                 info = _read_json_file(mf, {})
@@ -116,9 +158,13 @@ def _discover_workspace(repo_root: Path, jobs: JobManager, db_path: Path | None 
     study_dirs: list[dict[str, Any]] = []
     mc_dirs: list[dict[str, Any]] = []
     touch_dirs: list[dict[str, Any]] = []
+    pullback_dirs: list[dict[str, Any]] = []
+    ml_dirs: list[dict[str, Any]] = []
     if reports_root.exists():
-        for p in sorted(reports_root.iterdir(), reverse=True):
-            if p.is_dir() and (p / "ablation_abcd.csv").exists():
+        for p in sorted(reports_root.iterdir(), key=lambda x: natural_sort_key(x.name), reverse=True):
+            if not p.is_dir():
+                continue
+            if (p / "ablation_abcd.csv").exists():
                 csv_count = sum(1 for f in p.glob("*.csv") if f.name in ALLOWED_STUDY_FILES)
                 mtime = datetime.fromtimestamp(
                     (p / "ablation_abcd.csv").stat().st_mtime, tz=timezone.utc
@@ -129,7 +175,7 @@ def _discover_workspace(repo_root: Path, jobs: JobManager, db_path: Path | None 
                     "has_2a5": (p / "ignition_ranker_comparison.csv").exists(),
                     "updated_at": mtime,
                 })
-            if p.is_dir() and (p / "mc_top_strategies.csv").exists():
+            if (p / "mc_top_strategies.csv").exists():
                 meta = _read_json_file(p / "mc_summary.json", {})
                 mc_dirs.append({
                     "name": p.name,
@@ -138,7 +184,7 @@ def _discover_workspace(repo_root: Path, jobs: JobManager, db_path: Path | None 
                     "robust_discovered_count": meta.get("robust_discovered_count"),
                     "elapsed_seconds": meta.get("elapsed_seconds"),
                 })
-            if p.is_dir() and (p / "touch_xy_frontier.csv").exists():
+            if (p / "touch_xy_frontier.csv").exists():
                 meta = _read_json_file(p / "touch_summary.json", {})
                 touch_dirs.append({
                     "name": p.name,
@@ -147,22 +193,40 @@ def _discover_workspace(repo_root: Path, jobs: JobManager, db_path: Path | None 
                     "robust_liquid_discovered_count": meta.get("robust_liquid_discovered_count"),
                     "elapsed_seconds": meta.get("elapsed_seconds"),
                 })
+            if (p / "pullback_comparison.csv").exists():
+                meta = _read_json_file(p / "pullback_summary.json", {})
+                pullback_dirs.append({
+                    "name": p.name,
+                    "schema_version": meta.get("schema_version"),
+                    "rules_count": len(meta.get("rules_evaluated") or []),
+                    "elapsed_seconds": meta.get("elapsed_seconds"),
+                })
+            if (p / "ml_model_comparison.csv").exists() or (p / "ml_alpha_summary.json").exists():
+                meta = _read_json_file(p / "ml_alpha_summary.json", {})
+                ml_dirs.append({
+                    "name": p.name,
+                    "backend": meta.get("backend"),
+                    "mean_rank_ic": meta.get("mean_rank_ic"),
+                    "top1pct_surge_capture_rate": meta.get("top1pct_surge_capture_rate"),
+                    "elapsed_seconds": meta.get("elapsed_seconds"),
+                })
 
     daily_dir = reports_root / "daily_monitor"
+    ledger_csv = daily_dir / "paper_track_ledger.csv"
+    ledger_rows = 0
+    if ledger_csv.exists():
+        with ledger_csv.open(encoding="utf-8") as lfh:
+            ledger_rows = max(0, sum(1 for _ in lfh) - 1)
     daily_status = {
         "dir": "daily_monitor",
         "has_scan": (daily_dir / "daily_scan_latest.csv").exists(),
-        "has_ledger": (daily_dir / "paper_track_ledger.csv").exists(),
+        "has_ledger": ledger_csv.exists(),
         "scan_updated_at": (
             datetime.fromtimestamp((daily_dir / "daily_scan_latest.csv").stat().st_mtime, tz=timezone.utc).isoformat()
             if (daily_dir / "daily_scan_latest.csv").exists()
             else None
         ),
-        "ledger_rows": (
-            max(0, sum(1 for _ in (daily_dir / "paper_track_ledger.csv").open(encoding="utf-8")) - 1)
-            if (daily_dir / "paper_track_ledger.csv").exists()
-            else 0
-        ),
+        "ledger_rows": ledger_rows,
     }
 
     eff_db = db_path if db_path is not None else (repo_root / "data" / "research.duckdb")
@@ -203,6 +267,8 @@ def _discover_workspace(repo_root: Path, jobs: JobManager, db_path: Path | None 
         "study_dirs": study_dirs,
         "mc_dirs": mc_dirs,
         "touch_dirs": touch_dirs,
+        "pullback_dirs": pullback_dirs,
+        "ml_dirs": ml_dirs,
         "daily_monitor": daily_status,
         "db": db_info,
         "actions": ACTION_LABELS,
@@ -211,7 +277,7 @@ def _discover_workspace(repo_root: Path, jobs: JobManager, db_path: Path | None 
 
 
 class WorkbenchHandler(BaseHTTPRequestHandler):
-    server_version = "HKQuantWorkbench/2.0"
+    server_version = "HKQuantWorkbench/3.0"
 
     def __init__(
         self,
@@ -231,11 +297,17 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         LOG.debug("HTTP %s - %s", self.address_string(), format % args)
 
+    def _send_security_headers(self) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+
     def _send_json(self, code: int, payload: Any) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
+        self._send_security_headers()
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -245,24 +317,36 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", content_type)
         self.send_header("Cache-Control", "no-store")
+        self._send_security_headers()
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
-    def _check_local_origin(self) -> bool:
+    def _check_local_host(self) -> bool:
         host_hdr = (self.headers.get("Host") or "").strip()
-        if host_hdr:
+        if not host_hdr:
+            return True
+        try:
             parsed_host = urlparse(f"http://{host_hdr}")
-            if parsed_host.hostname not in ("127.0.0.1", "localhost", "::1"):
-                return False
+            _ = parsed_host.port
+        except ValueError:
+            return False
+        return parsed_host.hostname in ("127.0.0.1", "localhost", "::1")
+
+    def _check_local_origin(self) -> bool:
+        if not self._check_local_host():
+            return False
         origin = self.headers.get("Origin")
         if not origin:
             return True
-        parsed = urlparse(origin)
+        try:
+            parsed = urlparse(origin)
+            origin_port = parsed.port if parsed.port is not None else 80
+        except ValueError:
+            return False
         if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
             return False
         server_port = self.server.server_address[1]
-        origin_port = parsed.port if parsed.port is not None else 80
         return origin_port == server_port
 
     def _read_json_body(self) -> dict[str, Any]:
@@ -271,9 +355,11 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             length = int(length_raw)
         except ValueError as exc:
             raise ValueError("Invalid Content-Length") from exc
+        if length < 0:
+            raise ValueError("Invalid Content-Length")
         if length > MAX_JSON_BODY:
             raise ValueError("Request body too large")
-        if length <= 0:
+        if length == 0:
             return {}
         raw = self.rfile.read(length)
         data = json.loads(raw.decode("utf-8"))
@@ -282,6 +368,9 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         return data
 
     def do_GET(self) -> None:
+        if not self._check_local_host():
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Invalid Host header"})
+            return
         parsed = urlparse(self.path)
         path = parsed.path
         qs = parse_qs(parsed.query)
@@ -322,6 +411,10 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             self._handle_study_bundle(qs)
             return
 
+        if path == "/api/bars":
+            self._handle_bars(qs)
+            return
+
         if path == "/api/fundamentals":
             self._handle_fundamentals(qs)
             return
@@ -329,6 +422,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         if path == "/api/paper-ledger":
             daily_dir = self.repo_root / "reports" / "daily_monitor"
             self._send_json(HTTPStatus.OK, {
+                "daily_scan": _csv_to_records(daily_dir / "daily_scan_latest.csv"),
                 "ledger": _csv_to_records(daily_dir / "paper_track_ledger.csv"),
                 "summary": _csv_to_records(daily_dir / "paper_track_summary.csv"),
                 "summary_md": (daily_dir / "paper_track_summary.md").read_text(encoding="utf-8") if (daily_dir / "paper_track_summary.md").exists() else "",
@@ -373,6 +467,23 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Job not found: {jid}"})
             return
 
+        if path == "/api/fundamentals":
+            try:
+                body = self._read_json_body()
+                raw_codes = body.get("codes")
+                if isinstance(raw_codes, str):
+                    tokens = [c.strip() for c in raw_codes.split(",") if c.strip()]
+                elif isinstance(raw_codes, list):
+                    tokens = [str(c).strip() for c in raw_codes if str(c).strip()]
+                else:
+                    tokens = []
+                force_refresh = bool(body.get("refresh", False))
+                ttl_mode = str(body.get("mode") or "").strip().lower()
+                self._handle_fundamentals_list(tokens, force_refresh=force_refresh, intraday=(ttl_mode == "intraday"))
+            except (ValueError, TypeError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+
         if path == "/api/notes":
             try:
                 body = self._read_json_body()
@@ -390,6 +501,12 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, {"ok": True, "key": key, "value": val})
             except ValueError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+
+        if path == "/api/manual-paper/clear":
+            obs_path = self.repo_root / "reports" / "daily_monitor" / "manual_observations.json"
+            _atomic_write_json(obs_path, {})
+            self._send_json(HTTPStatus.OK, {"ok": True})
             return
 
         if path == "/api/manual-paper":
@@ -475,7 +592,12 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         if target.parent.parent != reports_root or not target.exists():
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"File not found: {dname}/{raw_name}"})
             return
-        ctype = "text/markdown; charset=utf-8" if raw_name.endswith(".md") else "text/csv; charset=utf-8"
+        if raw_name.endswith(".md"):
+            ctype = "text/markdown; charset=utf-8"
+        elif raw_name.endswith(".json"):
+            ctype = "application/json; charset=utf-8"
+        else:
+            ctype = "text/csv; charset=utf-8"
         self._send_text(HTTPStatus.OK, target.read_text(encoding="utf-8"), ctype)
 
     def _handle_study_bundle(self, qs: dict[str, list[str]]) -> None:
@@ -515,16 +637,145 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             "fundamentals": _read_json_file(ddir / "fundamentals_cache.json", {}),
         })
 
-    def _handle_fundamentals(self, qs: dict[str, list[str]]) -> None:
-        raw_codes = (qs.get("codes") or [""])[0]
-        force_refresh = ((qs.get("refresh") or ["0"])[0]).strip().lower() in ("1", "true", "yes")
-        tokens = [c.strip() for c in raw_codes.split(",") if c.strip()]
+    def _handle_bars(self, qs: dict[str, list[str]]) -> None:
+        raw_code = (qs.get("code") or [""])[0].strip()
         try:
-            codes = normalize_hk_codes(tokens, max_codes=200)
-        except ValueError as exc:
+            codes = normalize_hk_codes([raw_code], max_codes=1)
+            if not codes:
+                raise ValueError("Missing code query parameter")
+            code = codes[0]
+            days = int((qs.get("days") or ["120"])[0])
+            if not (20 <= days <= 500):
+                raise ValueError("days must be in [20, 500]")
+            raw_ds = (qs.get("dataset") or [""])[0].strip()
+            ds_ver = validate_safe_name(raw_ds, label="dataset") if raw_ds else _default_dataset_version(self.repo_root)
+            bundle_root = self.repo_root / "dist" / "hk_market_data"
+            bundle_dir = _resolve_child_dir(bundle_root, ds_ver, label="dataset")
+        except (ValueError, TypeError) as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             return
 
+        pq_tr = bundle_dir / "daily_bars_tr_verified.parquet"
+        pq_raw = bundle_dir / "daily_bars_raw.parquet"
+        if pq_tr.exists():
+            pq_path = pq_tr
+            price_basis = "tr_verified"
+        elif pq_raw.exists():
+            pq_path = pq_raw
+            price_basis = "raw"
+        else:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": f"No parquet bars found in dataset: {ds_ver}"})
+            return
+
+        con = duckdb.connect(":memory:")
+        try:
+            df = con.execute(
+                "SELECT CAST(trade_date AS VARCHAR) AS trade_date, "
+                "open, high, low, close, volume, amount "
+                "FROM read_parquet(?) "
+                "WHERE LPAD(CAST(stock_code AS VARCHAR), 5, '0') = ? "
+                "ORDER BY trade_date",
+                [str(pq_path), code],
+            ).fetchdf()
+        except Exception as exc:
+            LOG.exception("Failed reading bars parquet for %s", code)
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+            return
+        finally:
+            con.close()
+
+        if df.empty:
+            self._send_json(HTTPStatus.OK, {
+                "code": code,
+                "name_zh": "",
+                "dataset_version": ds_ver,
+                "price_basis": price_basis,
+                "bars": [],
+                "markers": [],
+            })
+            return
+
+        close_s = pd.to_numeric(df["close"], errors="coerce")
+        df["ma5"] = close_s.rolling(5, min_periods=5).mean()
+        df["ma20"] = close_s.rolling(20, min_periods=20).mean()
+        df["ma60"] = close_s.rolling(60, min_periods=60).mean()
+        tail = df.tail(days).reset_index(drop=True)
+
+        def _num(v: Any) -> float | None:
+            try:
+                fv = float(v)
+                return round(fv, 4) if pd.notna(fv) else None
+            except (TypeError, ValueError):
+                return None
+
+        bars = [
+            {
+                "date": str(r["trade_date"])[:10],
+                "open": _num(r["open"]),
+                "high": _num(r["high"]),
+                "low": _num(r["low"]),
+                "close": _num(r["close"]),
+                "volume": _num(r["volume"]),
+                "amount": _num(r["amount"]),
+                "ma5": _num(r["ma5"]),
+                "ma20": _num(r["ma20"]),
+                "ma60": _num(r["ma60"]),
+            }
+            for r in tail.to_dict("records")
+        ]
+        min_bar_d = bars[0]["date"] if bars else ""
+        max_bar_d = bars[-1]["date"] if bars else ""
+
+        markers: list[dict[str, str]] = []
+        daily_dir = self.repo_root / "reports" / "daily_monitor"
+        ledger_path = daily_dir / "paper_track_ledger.csv"
+        if ledger_path.exists() and ledger_path.stat().st_size > 0:
+            try:
+                ldf = pd.read_csv(ledger_path, dtype=str, keep_default_na=False)
+                if "stock_code" in ldf.columns:
+                    sub = ldf[ldf["stock_code"].astype(str).str.zfill(5) == code]
+                    for rec in sub.to_dict("records"):
+                        sig_d = str(rec.get("signal_date") or "")[:10]
+                        ent_d = str(rec.get("entry_date") or "")[:10]
+                        ext_d = str(rec.get("tb_exit_date") or "")[:10]
+                        if (sig_d and min_bar_d <= sig_d <= max_bar_d) or (ent_d and min_bar_d <= ent_d <= max_bar_d) or (ext_d and min_bar_d <= ext_d <= max_bar_d):
+                            markers.append({
+                                "signal_date": sig_d,
+                                "entry_date": ent_d,
+                                "exit_date": ext_d,
+                                "rules_triggered": str(rec.get("rules_triggered") or ""),
+                                "tb_status": str(rec.get("tb_status") or ""),
+                                "gross_return_so_far": str(rec.get("gross_return_so_far") or ""),
+                            })
+            except Exception:
+                pass
+
+        f_cache = _read_json_file(daily_dir / "fundamentals_cache.json", {})
+        name_zh = ""
+        if isinstance(f_cache, dict) and isinstance(f_cache.get(code), dict):
+            name_zh = str(f_cache[code].get("name_zh") or "")
+
+        self._send_json(HTTPStatus.OK, {
+            "code": code,
+            "name_zh": name_zh,
+            "dataset_version": ds_ver,
+            "price_basis": price_basis,
+            "bars": bars,
+            "markers": markers[-30:],
+        })
+
+    def _handle_fundamentals(self, qs: dict[str, list[str]]) -> None:
+        raw_codes = (qs.get("codes") or [""])[0]
+        force_refresh = ((qs.get("refresh") or ["0"])[0]).strip().lower() in ("1", "true", "yes")
+        ttl_mode = ((qs.get("mode") or [""])[0]).strip().lower()
+        tokens = [c.strip() for c in raw_codes.split(",") if c.strip()]
+        try:
+            self._handle_fundamentals_list(tokens, force_refresh=force_refresh, intraday=(ttl_mode == "intraday"))
+        except ValueError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+
+    def _handle_fundamentals_list(self, tokens: list[str], *, force_refresh: bool, intraday: bool = False) -> None:
+        codes = normalize_hk_codes(tokens, max_codes=MAX_FUNDAMENTALS_BATCH)
         cache_path = self.repo_root / "reports" / "daily_monitor" / "fundamentals_cache.json"
         cache_data = _read_json_file(cache_path, {})
         if not isinstance(cache_data, dict):
@@ -534,6 +785,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, {"items": cache_data, "warnings": [], "stale_fallback": False})
             return
 
+        ttl_sec = INTRADAY_QUOTE_TTL_SECONDS if intraday else FUNDAMENTALS_CACHE_TTL_SECONDS
         now_ts = datetime.now(timezone.utc)
         to_fetch: list[str] = []
         for code in codes:
@@ -545,29 +797,35 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             try:
                 age = (now_ts - datetime.fromisoformat(str(fetched_raw))).total_seconds()
             except (TypeError, ValueError):
-                age = FUNDAMENTALS_CACHE_TTL_SECONDS + 1
-            if age > FUNDAMENTALS_CACHE_TTL_SECONDS:
+                age = ttl_sec + 1
+            if age > ttl_sec:
                 to_fetch.append(code)
 
         warnings: list[str] = []
         stale_fallback = False
+        fetched_count = 0
         if to_fetch:
-            try:
-                fresh = fetch_tencent_hk_fundamentals(to_fetch)
-                cache_data.update(fresh)
+            for idx in range(0, len(to_fetch), 200):
+                chunk = to_fetch[idx : idx + 200]
+                try:
+                    fresh = fetch_tencent_hk_fundamentals(chunk)
+                    cache_data.update(fresh)
+                    fetched_count += len(fresh)
+                    missing = [c for c in chunk if c not in fresh]
+                    if missing:
+                        warnings.append(f"部分标的未返回估值快照: {', '.join(missing[:10])}")
+                except Exception as exc:
+                    stale_fallback = True
+                    warnings.append(f"实时估值拉取失败，已回退本地缓存: {exc}")
+                    break
+            if fetched_count > 0:
                 _atomic_write_json(cache_path, cache_data)
-                missing = [c for c in to_fetch if c not in fresh]
-                if missing:
-                    warnings.append(f"部分标的未返回估值快照: {', '.join(missing[:10])}")
-            except Exception as exc:
-                stale_fallback = True
-                warnings.append(f"实时估值拉取失败，已回退本地缓存: {exc}")
 
         items = {c: cache_data[c] for c in codes if c in cache_data}
         self._send_json(HTTPStatus.OK, {
             "items": items,
             "requested": len(codes),
-            "fetched": len(to_fetch) if not stale_fallback else 0,
+            "fetched": fetched_count if not stale_fallback else 0,
             "stale_fallback": stale_fallback,
             "warnings": warnings,
         })
@@ -591,6 +849,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", ctype or "application/octet-stream")
         self.send_header("Cache-Control", "no-store")
+        self._send_security_headers()
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -627,7 +886,7 @@ def run_server(
     config_path: Path | None = None,
     db_path: Path | None = None,
 ) -> None:
-    httpd, _ = create_server(repo_root, host=host, port=port, config_path=config_path, db_path=db_path)
+    httpd, jobs = create_server(repo_root, host=host, port=port, config_path=config_path, db_path=db_path)
     actual_port = httpd.server_address[1]
     url = f"http://{host}:{actual_port}"
     print(f"HK Quant Research Workbench running at {url} (Ctrl+C to stop)")
@@ -638,4 +897,5 @@ def run_server(
     except KeyboardInterrupt:
         print("\nStopping workbench server...")
     finally:
+        jobs.shutdown()
         httpd.server_close()

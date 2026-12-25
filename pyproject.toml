@@ -25,12 +25,16 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8.0.0", "ruff>=0.5.0"]
 tickflow = ["tickflow>=0.1.27"]
+ml = ["lightgbm>=4.0.0", "scikit-learn>=1.4.0"]
 
 [project.scripts]
 hkrocket = "hkrocket.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+hkrocket = ["web/static/*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

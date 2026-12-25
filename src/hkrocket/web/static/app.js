@@ -73,6 +73,12 @@
     "touch_best_by_xy.csv",
     "touch_top_strategies.csv",
     "touch_feature_importance.csv",
+    "pullback_comparison.csv",
+    "ml_model_comparison.csv",
+    "ml_fold_metrics.csv",
+    "ml_feature_importance.csv",
+    "ml_latest_signals.csv",
+    "ml_equity_curve.csv",
   ];
 
   const OOS_RULES = [
@@ -103,24 +109,29 @@
     "regime_breadth_40", "regime_breadth_50", "regime_ew_ma60", "regime_on_dual",
     "clean_only", "passes_mt_bar", "all_pos_splits", "all_pos_excess_splits",
     "embargo_applied", "is_adaptive", "in_cooldown_10s", "upper_hit_any_so_far",
-    "upper_hit_any_full_window", "exit_day_path_ambiguous",
+    "upper_hit_any_full_window", "exit_day_path_ambiguous", "is_rule_g",
     ...RULE_ORDER,
   ]);
 
   const STR_COLS = new Set([
     "stock_code", "trade_date", "signal_date", "entry_date", "latest_date", "tb_exit_date",
-    "train_start_date", "train_end_date", "test_start_date", "test_end_date",
+    "train_start_date", "train_end_date", "test_start_date", "test_end_date", "train_end", "test_start", "test_end",
     "board", "win_cov_20_status", "rule", "scope", "scope_note", "tier", "rv20_tier",
     "tr_status", "slice", "evaluation_scope", "score_version", "filter", "vr_mode",
     "config", "selector", "regime_filter", "regime_state", "pool_scope", "record_mode",
     "rules_triggered", "fresh_rules", "hit_reason", "entry_status", "entry_timing", "full_window_status", "tb_status",
-    "source_tag", "exit_label", "breakout_mode", "regime_filter", "param", "value", "params_json",
+    "source_tag", "exit_label", "breakout_mode", "param", "value", "params_json",
     "xy_label", "liquidity_tier", "rule_desc", "best_liq1m_rule_desc",
+    "baseline_scope_train", "baseline_scope_val", "baseline_scope_test", "test_matched_ci_status", "test_ci_status",
+    "strategy", "label_zh", "feature", "entry_route", "ml_backend",
+    "mode", "mode_label", "fill_assumption", "split",
+    "rule_label_zh", "entry_mode", "entry_label_zh", "breakout_level_col",
   ]);
 
   const state = {
     backendOnline: false,
     workspace: null,
+    targetBundle: "",
     activeStudyDir: "",
     activeMcDir: "",
     mcData: {},
@@ -128,6 +139,12 @@
     activeTouchDir: "",
     touchData: {},
     touchSummary: null,
+    activeMlDir: "",
+    mlData: {},
+    mlSummary: null,
+    activePullbackDir: "",
+    pbData: {},
+    pbSummary: null,
     activeMcPreset: loadJsonStorage(STORAGE_MC_PRESET_KEY, null),
     ignoreMcRegime: false,
     activeTab: "overview",
@@ -153,6 +170,13 @@
     jobsList: [],
     pollTimer: null,
     hitAreas: new WeakMap(),
+    klineCode: "",
+    klineDays: 120,
+    klineExtraRow: null,
+    klinePayload: null,
+    klineHoverIdx: -1,
+    cmdItems: [],
+    cmdSelectedIdx: 0,
   };
 
   // ---------------------------------------------------------------------------
@@ -216,12 +240,12 @@
 
   function seriesPalette() {
     return [
-      cssVar("--cyan", "#42d5c4"),
-      cssVar("--blue", "#4ea4f5"),
-      cssVar("--purple", "#a78bfa"),
-      cssVar("--amber", "#e9b65e"),
-      cssVar("--green", "#38c990"),
-      cssVar("--red", "#f07878"),
+      cssVar("--cyan", "#22d3ee"),
+      cssVar("--blue", "#3b82f6"),
+      cssVar("--sky", "#38bdf8"),
+      cssVar("--amber", "#f59e0b"),
+      cssVar("--green", "#10b981"),
+      cssVar("--red", "#f43f5e"),
     ];
   }
 
@@ -392,16 +416,17 @@
       const obj = {};
       headers.forEach((h, idx) => {
         const raw = (cells[idx] ?? "").trim();
-        if (raw === "" || raw.toLowerCase() === "nan" || raw.toLowerCase() === "none" || raw.toLowerCase() === "null") {
+        const low = raw.toLowerCase();
+        if (raw === "" || low === "nan" || low === "null" || (low === "none" && !STR_COLS.has(h))) {
           obj[h] = null;
-        } else if (BOOL_COLS.has(h) && (raw.toLowerCase() === "true" || raw.toLowerCase() === "false")) {
-          obj[h] = raw.toLowerCase() === "true";
+        } else if (BOOL_COLS.has(h) && (low === "true" || low === "false")) {
+          obj[h] = low === "true";
         } else if (STR_COLS.has(h)) {
           obj[h] = h === "stock_code" && /^\d+$/.test(raw) ? raw.padStart(5, "0") : raw;
         } else if (/^-?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(raw)) {
           obj[h] = Number(raw);
-        } else if (raw.toLowerCase() === "true" || raw.toLowerCase() === "false") {
-          obj[h] = raw.toLowerCase() === "true";
+        } else if (low === "true" || low === "false") {
+          obj[h] = low === "true";
         } else {
           obj[h] = raw;
         }
@@ -411,8 +436,19 @@
   }
 
   function csvEscape(v) {
-    const s = String(v ?? "");
+    let s = String(v ?? "");
+    if (/^[=+\-@\t\r]/.test(s)) {
+      s = `'${s}`;
+    }
     return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  }
+
+  function debounce(fn, delayMs = 150) {
+    let t = null;
+    return (...args) => {
+      clearTimeout(t);
+      t = setTimeout(() => fn(...args), delayMs);
+    };
   }
 
   function downloadCsv(filename, cols, rows) {
@@ -776,12 +812,15 @@
       const r = 7 + 16 * Math.sqrt(Math.max(0, p.signal_count || 0) / maxSig);
       const good = isFiniteNum(p.u_over_ul) && p.u_over_ul >= 1 / 3;
       const col = good ? goodCol : badCol;
-      ctx.fillStyle = col + "55";
-      ctx.strokeStyle = col;
-      ctx.lineWidth = 1.8;
       ctx.beginPath();
       ctx.arc(x, y, r, 0, Math.PI * 2);
+      ctx.save();
+      ctx.fillStyle = col;
+      ctx.globalAlpha = 0.30;
       ctx.fill();
+      ctx.restore();
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 1.8;
       ctx.stroke();
 
       // Collision-avoidant label placement
@@ -789,14 +828,15 @@
       let lx = x;
       let ly = y - r - 5;
       const offsets = [
-        [0, -r - 6], [0, r + 13], [r + 16, 3], [-r - 16, 3],
-        [r + 12, -r - 2], [-r - 12, r + 10], [-r - 14, -r - 2], [r + 14, r + 10],
-        [0, -r - 20], [0, r + 26], [r + 28, -10], [-r - 28, -10],
+        [0, -r - 6], [0, r + 14], [r + 34, 4], [-r - 34, 4],
+        [r + 28, -r - 4], [-r - 28, r + 12], [-r - 28, -r - 4], [r + 28, r + 12],
+        [0, -r - 22], [0, r + 30], [r + 48, -14], [-r - 48, -14],
+        [r + 48, 20], [-r - 48, 20], [0, -r - 38], [0, r + 44],
       ];
       for (const [ox, oy] of offsets) {
-        const cx = Math.max(pad.l + 14, Math.min(w - pad.r - 14, x + ox));
+        const cx = Math.max(pad.l + 24, Math.min(w - pad.r - 24, x + ox));
         const cy = Math.max(pad.t + 12, Math.min(pad.t + ph - 4, y + oy));
-        if (!placed.some((q) => Math.abs(q.x - cx) < 30 && Math.abs(q.y - cy) < 13)) {
+        if (!placed.some((q) => Math.abs(q.x - cx) < 54 && Math.abs(q.y - cy) < 15)) {
           lx = cx;
           ly = cy;
           break;
@@ -843,9 +883,19 @@
   // ---------------------------------------------------------------------------
   // Data loading: Backend API mode & Offline folder / recursive drag-drop
   // ---------------------------------------------------------------------------
+  function resetCustomEvalState() {
+    state.customEval = null;
+    $("customEvalResetBtn")?.classList.add("hidden");
+    const stEl = $("customEvalStatus");
+    if (stEl) {
+      stEl.innerHTML = "说明：仅改变<strong>卖出/验证标准</strong>（如 5% / 5天），<strong>不会改变筛选出的股票池</strong>；选股由上方「筛选策略」决定，不改原台账";
+    }
+  }
+
   function ingestFilesMap(filesMap, dailyMap = {}, label = "本地目录") {
     state.data = {};
     state.dailyData = {};
+    resetCustomEvalState();
     Object.entries(filesMap || {}).forEach(([name, text]) => {
       if (name === "surge_study_latest.md") {
         state.summaryMd = text;
@@ -856,10 +906,16 @@
     Object.entries(dailyMap || {}).forEach(([name, text]) => {
       if (name.endsWith(".csv")) state.dailyData[name] = parseCsv(text);
     });
-    // Also support daily files dropped directly inside a flat folder.
+    // Also support daily/ML/pullback files dropped directly inside a flat folder.
     ["daily_scan_latest.csv", "paper_track_ledger.csv", "paper_track_summary.csv"].forEach((k) => {
       if (!state.dailyData[k] && state.data[k]) state.dailyData[k] = state.data[k];
     });
+    ["ml_model_comparison.csv", "ml_fold_metrics.csv", "ml_feature_importance.csv", "ml_latest_signals.csv", "ml_equity_curve.csv"].forEach((k) => {
+      if (state.data[k] && !hasRows(state.mlData[k])) state.mlData[k] = state.data[k];
+    });
+    if (state.data["pullback_comparison.csv"] && !hasRows(state.pbData["pullback_comparison.csv"])) {
+      state.pbData["pullback_comparison.csv"] = state.data["pullback_comparison.csv"];
+    }
 
     // Smart default candidate source (daily scan > full market > preview)
     const sel = $("candidateSource");
@@ -902,6 +958,8 @@
     $("backfillDaysSelect")?.classList.toggle("hidden", !state.backendOnline);
     $("backfill40Btn").classList.toggle("hidden", !state.backendOnline);
     if ($("customEvalBtn")) $("customEvalBtn").disabled = !state.backendOnline;
+    if ($("runMlQuickBtn")) $("runMlQuickBtn").disabled = !state.backendOnline || Boolean(state.activeJobId);
+    if ($("runPbQuickBtn")) $("runPbQuickBtn").disabled = !state.backendOnline || Boolean(state.activeJobId);
     $("notesSyncTag").textContent = state.backendOnline ? "备注自动同步至本地 JSON" : "备注保存在浏览器 localStorage";
     document.querySelectorAll("[data-job]").forEach((btn) => {
       btn.disabled = !state.backendOnline || Boolean(state.activeJobId);
@@ -925,30 +983,63 @@
     return data;
   }
 
+  function populateTargetBundleSelect(bundles) {
+    const sel = $("opTargetBundle");
+    if (!sel) return;
+    if (!bundles || !bundles.length) {
+      sel.innerHTML = `<option value="">（尚无 Parquet 数据包）</option>`;
+      state.targetBundle = "";
+      return;
+    }
+    sel.innerHTML = bundles.map((b) =>
+      `<option value="${esc(b.version)}">${esc(b.version)}${b.policy_version ? ` (${esc(b.policy_version)})` : ""}</option>`
+    ).join("");
+    if (state.targetBundle && bundles.some((b) => b.version === state.targetBundle)) {
+      sel.value = state.targetBundle;
+    } else {
+      state.targetBundle = bundles[0].version;
+      sel.value = state.targetBundle;
+    }
+  }
+
   async function bootstrapBackend() {
     try {
       const ws = await apiGet("/api/workspace");
       state.backendOnline = true;
       state.workspace = ws;
+      resetCustomEvalState();
+      populateTargetBundleSelect(ws.bundles || []);
       updateBackendUi();
       populateStudyDirSelect(ws.study_dirs || []);
       populateMcDirSelect(ws.mc_dirs || []);
       populateTouchDirSelect(ws.touch_dirs || []);
+      populateMlDirSelect(ws.ml_dirs || []);
+      populatePullbackDirSelect(ws.pullback_dirs || []);
       renderOps();
-      const mcDirs = ws.mc_dirs || [];
-      if (mcDirs.length) {
-        await loadMcDirFromBackend(state.activeMcDir || mcDirs[0].name);
+
+      const tasks = [];
+      if ((ws.mc_dirs || []).length) {
+        tasks.push(loadMcDirFromBackend(state.activeMcDir || ws.mc_dirs[0].name));
       }
-      const touchDirs = ws.touch_dirs || [];
-      if (touchDirs.length) {
-        await loadTouchDirFromBackend(state.activeTouchDir || touchDirs[0].name);
+      if ((ws.touch_dirs || []).length) {
+        tasks.push(loadTouchDirFromBackend(state.activeTouchDir || ws.touch_dirs[0].name));
       }
+      if ((ws.ml_dirs || []).length) {
+        tasks.push(loadMlDirFromBackend(state.activeMlDir || ws.ml_dirs[0].name));
+      }
+      if ((ws.pullback_dirs || []).length) {
+        tasks.push(loadPullbackDirFromBackend(state.activePullbackDir || ws.pullback_dirs[0].name));
+      }
+      await Promise.all(tasks);
 
       // Resume polling if a job is currently running.
       if (ws.active_job && ws.active_job.job_id) {
         state.activeJobId = ws.active_job.job_id;
         state.inspectedJobId = ws.active_job.job_id;
+        updateTopJobPill(ws.active_job);
         startJobPolling();
+      } else {
+        updateTopJobPill(null);
       }
       await refreshJobsList();
 
@@ -957,7 +1048,6 @@
         const preferred = dirs.find((d) => d.has_2a5)?.name || dirs[0].name;
         await loadStudyDirFromBackend(state.activeStudyDir || preferred);
       } else {
-        setLoadState(false, "服务在线 · 尚无研究输出目录");
         const ledger = await apiGet("/api/paper-ledger").catch(() => null);
         if (ledger) {
           state.notes = ledger.notes || state.notes;
@@ -965,14 +1055,22 @@
           if (ledger.fundamentals && typeof ledger.fundamentals === "object") {
             state.fundamentals = { ...state.fundamentals, ...ledger.fundamentals };
           }
+          state.dailyData["daily_scan_latest.csv"] = (ledger.daily_scan || []).map((r) => parseCsvRowObject(r));
           state.dailyData["paper_track_ledger.csv"] = (ledger.ledger || []).map((r) => parseCsvRowObject(r));
           state.dailyData["paper_track_summary.csv"] = (ledger.summary || []).map((r) => parseCsvRowObject(r));
+          if (hasRows(state.dailyData["daily_scan_latest.csv"])) {
+            state.watchSource = "daily_scan_latest.csv";
+            if ($("candidateSource")) $("candidateSource").value = state.watchSource;
+          }
         }
+        const scanN = (state.dailyData["daily_scan_latest.csv"] || []).length;
+        setLoadState(scanN > 0 || (ws.ml_dirs || []).length > 0, scanN > 0 ? `服务在线 · 每日候选 ${scanN} 条` : "服务在线 · 尚无研究输出目录");
         renderAll();
       }
     } catch {
       state.backendOnline = false;
       updateBackendUi();
+      updateTopJobPill(null);
       setLoadState(false, "离线静态模式 · 请载入本地目录");
       renderAll();
     }
@@ -982,14 +1080,17 @@
     const out = {};
     Object.entries(rawObj || {}).forEach(([h, raw0]) => {
       const raw = String(raw0 ?? "").trim();
-      if (raw === "" || raw.toLowerCase() === "nan" || raw.toLowerCase() === "none") {
+      const low = raw.toLowerCase();
+      if (raw === "" || low === "nan" || low === "null" || (low === "none" && !STR_COLS.has(h))) {
         out[h] = null;
-      } else if (BOOL_COLS.has(h) && (raw.toLowerCase() === "true" || raw.toLowerCase() === "false")) {
-        out[h] = raw.toLowerCase() === "true";
+      } else if (BOOL_COLS.has(h) && (low === "true" || low === "false")) {
+        out[h] = low === "true";
       } else if (STR_COLS.has(h)) {
         out[h] = h === "stock_code" && /^\d+$/.test(raw) ? raw.padStart(5, "0") : raw;
       } else if (/^-?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(raw)) {
         out[h] = Number(raw);
+      } else if (low === "true" || low === "false") {
+        out[h] = low === "true";
       } else {
         out[h] = raw;
       }
@@ -1087,6 +1188,78 @@
     }
   }
 
+  function populateMlDirSelect(dirs) {
+    const sel = $("mlDirSelect");
+    if (!sel) return;
+    if (!dirs.length) {
+      sel.classList.add("hidden");
+      return;
+    }
+    sel.classList.remove("hidden");
+    sel.innerHTML = dirs.map((d) =>
+      `<option value="${esc(d.name)}">${esc(d.name)}${d.backend ? ` (${esc(d.backend)})` : ""}</option>`
+    ).join("");
+    if (state.activeMlDir && dirs.some((d) => d.name === state.activeMlDir)) {
+      sel.value = state.activeMlDir;
+    }
+  }
+
+  async function loadMlDirFromBackend(dirName) {
+    try {
+      const bundle = await apiGet(`/api/study-bundle?dir=${encodeURIComponent(dirName)}`);
+      state.activeMlDir = bundle.dir;
+      if ($("mlDirSelect")) $("mlDirSelect").value = bundle.dir;
+      const files = bundle.files || {};
+      state.mlData = {};
+      ["ml_model_comparison.csv", "ml_fold_metrics.csv", "ml_feature_importance.csv", "ml_latest_signals.csv", "ml_equity_curve.csv"].forEach((k) => {
+        if (files[k]) state.mlData[k] = parseCsv(files[k]);
+      });
+      try {
+        state.mlSummary = files["ml_alpha_summary.json"] ? JSON.parse(files["ml_alpha_summary.json"]) : null;
+      } catch {
+        state.mlSummary = null;
+      }
+      if (state.activeTab === "ai") renderAiTab();
+    } catch (err) {
+      toast(`加载 AI 模型目录失败: ${err.message}`);
+    }
+  }
+
+  function populatePullbackDirSelect(dirs) {
+    const sel = $("pullbackDirSelect");
+    if (!sel) return;
+    if (!dirs.length) {
+      sel.classList.add("hidden");
+      return;
+    }
+    sel.classList.remove("hidden");
+    sel.innerHTML = dirs.map((d) => `<option value="${esc(d.name)}">${esc(d.name)}</option>`).join("");
+    if (state.activePullbackDir && dirs.some((d) => d.name === state.activePullbackDir)) {
+      sel.value = state.activePullbackDir;
+    }
+  }
+
+  async function loadPullbackDirFromBackend(dirName) {
+    try {
+      const bundle = await apiGet(`/api/study-bundle?dir=${encodeURIComponent(dirName)}`);
+      state.activePullbackDir = bundle.dir;
+      if ($("pullbackDirSelect")) $("pullbackDirSelect").value = bundle.dir;
+      const files = bundle.files || {};
+      state.pbData = {};
+      if (files["pullback_comparison.csv"]) {
+        state.pbData["pullback_comparison.csv"] = parseCsv(files["pullback_comparison.csv"]);
+      }
+      try {
+        state.pbSummary = files["pullback_summary.json"] ? JSON.parse(files["pullback_summary.json"]) : null;
+      } catch {
+        state.pbSummary = null;
+      }
+      if (state.activeTab === "ai") renderPullbackSection();
+    } catch (err) {
+      toast(`加载回踩研究目录失败: ${err.message}`);
+    }
+  }
+
   async function loadStudyDirFromBackend(dirName) {
     try {
       const bundle = await apiGet(`/api/study-bundle?dir=${encodeURIComponent(dirName)}`);
@@ -1111,6 +1284,14 @@
       const name = f.name;
       if (STUDY_CSV_NAMES.includes(name) || name === "surge_study_latest.md") {
         filesMap[name] = await f.text();
+      } else if (name === "ml_alpha_summary.json") {
+        try { state.mlSummary = JSON.parse(await f.text()); } catch { /* ignore */ }
+      } else if (name === "pullback_summary.json") {
+        try { state.pbSummary = JSON.parse(await f.text()); } catch { /* ignore */ }
+      } else if (name === "mc_summary.json") {
+        try { state.mcSummary = JSON.parse(await f.text()); } catch { /* ignore */ }
+      } else if (name === "touch_summary.json") {
+        try { state.touchSummary = JSON.parse(await f.text()); } catch { /* ignore */ }
       }
     }
     if (!Object.keys(filesMap).length) {
@@ -1146,9 +1327,10 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Render helpers for all 8 tabs
+  // Render helpers for all 9 tabs
   // ---------------------------------------------------------------------------
   function renderAll() {
+    if ($("ruleCountTag")) $("ruleCountTag").textContent = `${RULE_ORDER.length} Rules`;
     renderRegimeBadges();
     renderOverview();
     renderAblation();
@@ -1160,6 +1342,7 @@
     renderAutoPaper();
     renderManualPaper();
     renderOps();
+    renderAiTab();
   }
 
   function renderActiveTab() {
@@ -1172,6 +1355,7 @@
       case "quality": renderQuality(); break;
       case "watchlist": renderWatchlist(); renderAutoPaper(); renderManualPaper(); break;
       case "ops": renderOps(); break;
+      case "ai": renderAiTab(); break;
       default: break;
     }
   }
@@ -1769,12 +1953,16 @@
     const bestRows = state.touchData["touch_best_by_xy.csv"] || state.data["touch_best_by_xy.csv"] || [];
     const imp = state.touchData["touch_feature_importance.csv"] || state.data["touch_feature_importance.csv"] || [];
 
-    const bestPos = bestRows.filter((r) => isFiniteNum(r.test_end_ret_mean) && r.test_end_ret_mean > 0 && isFiniteNum(r.test_excess_pp));
-    const starRow = [...bestPos].sort((a, b) => (b.test_excess_pp || -9) - (a.test_excess_pp || -9))[0];
+    const bestPos = bestRows.filter((r) => isFiniteNum(r.test_end_ret_mean) && r.test_end_ret_mean > 0 && (isFiniteNum(r.test_matched_excess_pp) || isFiniteNum(r.test_excess_pp)));
+    const starRow = [...bestPos].sort((a, b) => {
+      const av = isFiniteNum(a.test_matched_excess_pp) ? a.test_matched_excess_pp : (a.test_excess_pp ?? -9);
+      const bv = isFiniteNum(b.test_matched_excess_pp) ? b.test_matched_excess_pp : (b.test_excess_pp ?? -9);
+      return bv - av;
+    })[0];
     renderKpis("touchSummaryKpis", [
       { label: "理论 / 实际评估组合", val: s ? `${fmtInt(s.n_trials_total)} / ${fmtInt(s.n_trials_evaluated)}` : "—", sub: s ? `${fmtInt(s.n_signals)} 信号 × ${s.horizons?.length || 0}x × ${s.targets?.length || 0}y` : "在 Tab 08 或脚本运行 touch-study" },
       { label: "Train/Val 选出 (≥100万)", val: s ? String(s.robust_liquid_discovered_count ?? 0) : "—", sub: s ? `z_bar=${Number(s.bonferroni_z_bar || 0).toFixed(2)} · 测段正超额 ${s.robust_liquid_test_positive_count ?? "—"}` : "仅用 Train/Val 选优" },
-      { label: "明星甜点 (到期毛均>0)", val: starRow ? `${starRow.xy_label} · ${fmtPct(starRow.test_hit_rate, 1)}` : "—", sub: starRow ? `Lift ${Number(starRow.test_lift || 0).toFixed(2)}x · 到期毛均 ${fmtPct(starRow.test_end_ret_mean, 1, true)}` : "同时看命中与到期收益" },
+      { label: "明星甜点 (到期毛均>0)", val: starRow ? `${starRow.xy_label} · ${fmtPct(starRow.test_hit_rate, 1)}` : "—", sub: starRow ? `匹配Lift ${Number(starRow.test_matched_lift ?? starRow.test_lift ?? 0).toFixed(2)}x · 到期毛均 ${fmtPct(starRow.test_end_ret_mean, 1, true)}` : "同时看匹配超额与到期收益" },
       { label: "留出测试段起点", val: s?.test_start_date || "—", sub: s ? `clean 阈值 ${Math.round((s.clean_stop ?? -0.15) * 100)}%` : "严格净化 Purge" },
     ]);
 
@@ -1784,7 +1972,7 @@
         heat.innerHTML = `<div class="empty-note">尚未加载 touch_study 结果：请在 Tab 08 点击「开始触达概率挖掘」或命令行运行 ./scripts/run_touch_study_local.sh</div>`;
       } else {
         const mode = $("touchMatrixMode")?.value || "best_liq1m";
-        const metric = $("touchMatrixMetric")?.value || "test_hit";
+        const metric = $("touchMatrixMetric")?.value || "test_matched_excess_pp";
         const hs = [...new Set(frontier.map((r) => Number(r.horizon)).filter(isFiniteNum))].sort((a, b) => a - b);
         const ys = [...new Set(frontier.map((r) => Number(r.target_y)).filter(isFiniteNum))].sort((a, b) => a - b);
         const lookup = new Map();
@@ -1794,6 +1982,12 @@
           if (!r) return null;
           if (mode === "base") return metric === "test_hit" ? r.base_test_hit_rate : null;
           const prefix = mode === "g_dual_rv6" ? "g_dual_rv6_" : "best_liq1m_";
+          if (metric === "test_matched_excess_pp") {
+            return isFiniteNum(r[`${prefix}test_matched_excess_pp`]) ? r[`${prefix}test_matched_excess_pp`] : r[`${prefix}test_excess_pp`];
+          }
+          if (metric === "test_matched_lift") {
+            return isFiniteNum(r[`${prefix}test_matched_lift`]) ? r[`${prefix}test_matched_lift`] : r[`${prefix}test_lift`];
+          }
           if (metric === "test_hit") return r[`${prefix}test_hit`];
           if (metric === "test_lift") return r[`${prefix}test_lift`];
           if (metric === "test_excess_pp") return r[`${prefix}test_excess_pp`];
@@ -1806,11 +2000,12 @@
         heat.style.setProperty("--cols", String(ys.length));
         const fmtCell = (v, r) => {
           if (!isFiniteNum(v)) return "—";
-          if (metric === "test_lift") return `${v.toFixed(2)}x`;
-          if (metric === "test_excess_pp") return `${(v * 100 > 0 ? "+" : "")}${(v * 100).toFixed(1)}pp`;
+          if (metric === "test_lift" || metric === "test_matched_lift") return `${v.toFixed(2)}x`;
+          if (metric === "test_excess_pp" || metric === "test_matched_excess_pp") return `${(v * 100 > 0 ? "+" : "")}${(v * 100).toFixed(1)}pp`;
           if (metric === "test_mae_med") return `${(v * 100).toFixed(1)}%`;
           if (mode !== "base") {
-            const lf = r?.[`${mode === "g_dual_rv6" ? "g_dual_rv6_" : "best_liq1m_"}test_lift`];
+            const pfx = mode === "g_dual_rv6" ? "g_dual_rv6_" : "best_liq1m_";
+            const lf = isFiniteNum(r?.[`${pfx}test_matched_lift`]) ? r?.[`${pfx}test_matched_lift`] : r?.[`${pfx}test_lift`];
             return `${(v * 100).toFixed(1)}%${isFiniteNum(lf) ? ` (${lf.toFixed(1)}x)` : ""}`;
           }
           return `${(v * 100).toFixed(1)}%`;
@@ -1825,11 +2020,11 @@
               html += `<div class="heat-cell empty">—</div>`;
             } else {
               const t = hi === lo ? 0.5 : (v - lo) / (hi - lo);
-              const cr = Math.round(185 - 144 * t);
-              const cg = Math.round(79 + 79 * t);
-              const cb = Math.round(95 + 50 * t);
+              const cr = Math.round(225 - 220 * t);
+              const cg = Math.round(29 + 121 * t);
+              const cb = Math.round(72 + 33 * t);
               const tip = mode === "best_liq1m" && r?.best_liq1m_rule_desc ? `规则: ${r.best_liq1m_rule_desc}` : "";
-              html += `<div class="heat-cell" title="${esc(tip)}" style="background:rgba(${cr},${cg},${cb},0.65);color:#fff">${esc(fmtCell(v, r))}</div>`;
+              html += `<div class="heat-cell" title="${esc(tip)}" style="background:rgba(${cr},${cg},${cb},0.68);color:#fff">${esc(fmtCell(v, r))}</div>`;
             }
           });
           html += `</div>`;
@@ -1857,10 +2052,13 @@
         title: "按交易日分块 Bootstrap 的匹配超额 95% 置信区间",
         render: (_, r) => (isFiniteNum(r.test_ci_lo) && isFiniteNum(r.test_ci_hi))
           ? esc(`[${(r.test_ci_lo * 100 >= 0 ? "+" : "")}${(r.test_ci_lo * 100).toFixed(1)}, ${(r.test_ci_hi * 100 >= 0 ? "+" : "")}${(r.test_ci_hi * 100).toFixed(1)}]pp`)
-          : "—",
+          : esc(r.test_ci_status && r.test_ci_status !== "ok" ? r.test_ci_status : "—"),
       },
+      { key: "test_matched_lift", label: "匹配Lift", render: (v, r) => {
+        const val = isFiniteNum(v) ? v : r.test_lift;
+        return esc(isFiniteNum(val) ? `${val.toFixed(2)}x` : "—");
+      } },
       { key: "test_base_rate", label: "全池基准", type: "pct", title: "全合格池随机入场命中率" },
-      { key: "test_lift", label: "Lift", render: (v) => esc(isFiniteNum(v) ? `${v.toFixed(2)}x` : "—") },
       { key: "test_close_hit_rate", label: "收盘触达", type: "pct", title: "过滤盘中瞬间插针" },
       { key: "test_clean_hit_rate", label: "稳稳触达", type: "pct", title: "摸+y%前未跌破止损阈值" },
       { key: "test_days_to_hit_med", label: "中位天数", render: (v) => esc(isFiniteNum(v) ? `${v.toFixed(1)}d` : "—") },
@@ -1923,7 +2121,7 @@
         title: "一键把该行参数载入 Tab 07 候选看板进行筛选与盯盘",
         render: (_, __, idx) => `<button class="mini-btn mc-apply-btn" data-mc-apply="${idx}">载入看板</button>`,
       },
-      { key: "source_tag", label: "来源", title: "锚点对照策略或蒙特卡洛新发现", render: (v) => `<span class="badge ${v === "mc_discovered" ? "badge-purple" : "badge-blue"}">${esc(v)}</span>` },
+      { key: "source_tag", label: "来源", title: "锚点对照策略或蒙特卡洛新发现", render: (v) => `<span class="badge ${v === "mc_discovered" ? "badge-sky" : "badge-blue"}">${esc(v)}</span>` },
       { key: "exit_label", label: "退出障碍", title: "h=持有交易日，pt=止盈%，sl=止损%" },
       { key: "z_hkd", label: "成交额≥", type: "hkd", title: "当日原始港元成交额门槛（30万为极低流动性，注意实盘滑点）" },
       { key: "lookback", label: "回看x", type: "int", title: "量额放大的回看 XHKG 交易日窗口" },
@@ -1937,16 +2135,33 @@
       { key: "rv20_max", label: "RV20≤", type: "pct", title: "过去 20 日实现日波动率上限" },
       { key: "regime_filter", label: "状态开关", title: "因果市场状态过滤：dual_b45_ma60=广度+合成均线双开，ew_ma60=合成均线" },
       { key: "train_n", label: "训n", type: "int", title: "训练段有效去重信号数" },
-      { key: "train_excess_gross", label: "训超额", type: "spct", title: "训练段毛均收益 − 同障碍随机基准" },
+      { key: "train_matched_excess_gross", label: "训匹配超额", render: (v, r) => {
+        const val = isFiniteNum(v) ? v : r.train_excess_gross;
+        return `<span class="${isFiniteNum(val) ? (val > 0 ? "pos" : "neg") : "neutral"}">${esc(fmtPct(val, 2, true))}</span>`;
+      }, title: "优先显示同 (z_hkd, active_days_min) 冷却匹配超额" },
       { key: "train_t_stat_excess", label: "训t值", type: "num2", title: "训练段超额 t 统计量，需大于 z 门槛" },
       { key: "passes_mt_bar", label: "过门槛", type: "bool", title: "训t值是否通过 √(2·ln N) 多重检验门槛" },
       { key: "val_n", label: "验n", type: "int", title: "验证段有效信号数" },
-      { key: "val_excess_gross", label: "验超额", type: "spct", title: "验证段毛均收益 − 同障碍随机基准", cls: (v) => isFiniteNum(v) ? (v > 0 ? "pos" : "neg") : "neutral" },
+      { key: "val_matched_excess_gross", label: "验匹配超额", render: (v, r) => {
+        const val = isFiniteNum(v) ? v : r.val_excess_gross;
+        return `<span class="${isFiniteNum(val) ? (val > 0 ? "pos" : "neg") : "neutral"}">${esc(fmtPct(val, 2, true))}</span>`;
+      }, title: "优先显示验证段冷却匹配超额" },
       { key: "test_n", label: "测n", type: "int", title: "留出测试段有效信号数（最干净样本外）" },
-      { key: "test_excess_gross", label: "测超额", type: "spct", title: "测试段毛均收益 − 同障碍随机基准", cls: (v) => isFiniteNum(v) ? (v > 0 ? "pos" : "neg") : "neutral" },
+      { key: "test_matched_excess_gross", label: "测匹配超额", render: (v, r) => {
+        const val = isFiniteNum(v) ? v : r.test_excess_gross;
+        return `<span class="${isFiniteNum(val) ? (val > 0 ? "pos" : "neg") : "neutral"}">${esc(fmtPct(val, 2, true))}</span>`;
+      }, title: "优先显示留出测试段冷却匹配超额" },
+      {
+        key: "test_matched_ci_lo",
+        label: "95%CI(分块)",
+        title: "匹配基准精确截断配对区块 Bootstrap 95% 置信区间",
+        render: (_, r) => (isFiniteNum(r.test_matched_ci_lo) && isFiniteNum(r.test_matched_ci_hi))
+          ? esc(`[${fmtPct(r.test_matched_ci_lo, 2, true)}, ${fmtPct(r.test_matched_ci_hi, 2, true)}]`)
+          : esc(r.test_matched_ci_status && r.test_matched_ci_status !== "ok" ? r.test_matched_ci_status : "—"),
+      },
       { key: "test_gross_mean", label: "测毛均", type: "spct", title: "测试段未扣费/滑点的真实平均毛收益", cls: (v) => isFiniteNum(v) ? (v >= 0 ? "pos" : "neg") : "neutral" },
       { key: "test_u_over_ul", label: "测u/(u+l)比", type: "pct", title: "仅统计先止盈/先止损的条件比例（剔除了超时单，非总胜率）" },
-      { key: "all_pos_splits", label: "三段同正", type: "bool", title: "训练 / 验证 / 测试三段超额是否全为正（不代表毛均全正）" },
+      { key: "all_pos_splits", label: "三段同正", type: "bool", title: "训练 / 验证 / 测试三段匹配超额是否全为正" },
     ], "尚未运行蒙特卡洛挖掘：请在 Tab 08 点击「开始 10 万组挖掘」或命令行运行 hkrocket monte-carlo");
 
     $("mcTopTable").querySelectorAll("[data-mc-apply]").forEach((btn) => {
@@ -2134,16 +2349,12 @@
     state.watchPreset = "mc_custom";
     saveJsonStorage(STORAGE_MC_PRESET_KEY, preset);
 
-    // Clear unrelated manual filters and mirror supported fields visibly in the filter panel.
+    // Clear unrelated manual filters so preset constraints live strictly in #activeMcBanner without hidden input conflicts.
     ["searchCode", "boardFilter", "minAmount", "minVr", "minPersist", "maxRv20", "minDivYield", "maxPe", "maxPb", "minMcap", "maxMcap", "maxLot"].forEach((id) => {
       if ($(id)) $(id).value = "";
     });
     if ($("hideWarnings")) $("hideWarnings").checked = false;
     if ($("onlyProfitable")) $("onlyProfitable").checked = false;
-    if ($("minAmount") && isFiniteNum(preset.z_hkd)) $("minAmount").value = String(preset.z_hkd);
-    if ($("minVr") && isFiniteNum(preset.vr_min) && preset.lookback === 20 && preset.vr_mode !== "median") $("minVr").value = String(preset.vr_min);
-    if ($("minPersist") && isFiniteNum(preset.persist_5d_min) && preset.persist_5d_min > 0) $("minPersist").value = String(preset.persist_5d_min);
-    if ($("maxRv20") && isFiniteNum(preset.rv20_max)) $("maxRv20").value = String(Number((preset.rv20_max * 100).toFixed(2)));
     $("watchChips")?.querySelectorAll(".chip").forEach((x) => x.classList.remove("active"));
 
     activateTab("watchlist");
@@ -2236,7 +2447,7 @@
       return;
     }
     const chips = [
-      `<span class="badge badge-purple">已载入参数筛选</span>`,
+      `<span class="badge badge-sky">已载入参数筛选</span>`,
       `<span class="mc-param-chip">目标/退出 ${esc(p.exit_label)}</span>`,
     ];
     if (isFiniteNum(p.z_hkd)) chips.push(`<span class="mc-param-chip ${p.z_hkd < 1_000_000 ? "warn" : ""}">成交额≥${esc(fmtHkd(p.z_hkd))}${p.z_hkd < 1_000_000 ? " (低流动性)" : ""}</span>`);
@@ -2344,10 +2555,9 @@
   async function ensureFundamentals(codes, forceRefresh = false) {
     if (!state.backendOnline || state.fundLoading) return;
     const uniq = [...new Set((codes || []).filter((c) => /^\d{5}$/.test(c)))];
-    const filtered = forceRefresh
+    const target = forceRefresh
       ? uniq
       : uniq.filter((c) => !state.fundamentals[c] && !state.fundAttempted.has(c));
-    const target = filtered.slice(0, 200);
     if (!target.length) {
       if ($("fundStatusText") && !state.fundLoading) $("fundStatusText").textContent = latestQuoteTimeLabel();
       return;
@@ -2355,25 +2565,39 @@
     state.fundLoading = true;
     const statusEl = $("fundStatusText");
     if (statusEl) statusEl.textContent = `正在刷新 ${target.length} 只盘中报价/估值…`;
-    target.forEach((c) => state.fundAttempted.add(c));
+    let totalFetched = 0;
+    let staleFallback = false;
+    let lastWarn = "";
     try {
-      const resp = await apiGet(`/api/fundamentals?codes=${encodeURIComponent(target.join(","))}&refresh=${forceRefresh ? "1" : "0"}`);
-      if (resp.items && typeof resp.items === "object") {
-        state.fundamentals = { ...state.fundamentals, ...resp.items };
+      for (let i = 0; i < target.length; i += 200) {
+        const chunk = target.slice(i, i + 200);
+        const resp = await apiPost("/api/fundamentals", {
+          codes: chunk,
+          refresh: forceRefresh,
+          mode: forceRefresh ? "intraday" : "default",
+        });
+        if (resp.items && typeof resp.items === "object") {
+          state.fundamentals = { ...state.fundamentals, ...resp.items };
+          totalFetched += Object.keys(resp.items).length;
+        }
+        chunk.forEach((c) => state.fundAttempted.add(c));
+        if (resp.stale_fallback) staleFallback = true;
+        if (resp.warnings && resp.warnings.length) lastWarn = resp.warnings[0];
       }
-      if (resp.warnings && resp.warnings.length) {
-        toast(resp.warnings[0]);
+      if (lastWarn) {
+        toast(lastWarn);
       } else if (forceRefresh) {
-        toast(`已刷新 ${Object.keys(resp.items || {}).length} 只盘中报价与估值${filtered.length > 200 ? "（优先前 200 只）" : ""}`);
+        toast(`已刷新 ${totalFetched} 只盘中报价与估值`);
       }
       if (statusEl) {
-        statusEl.textContent = resp.stale_fallback ? "报价回退本地缓存" : latestQuoteTimeLabel();
+        statusEl.textContent = staleFallback ? "报价回退本地缓存" : latestQuoteTimeLabel();
       }
       if (state.activeTab === "watchlist") {
         renderWatchlist();
         renderAutoPaper();
       }
     } catch (err) {
+      // Do NOT permanently blacklist codes when a transient network error occurs.
       if (statusEl) statusEl.textContent = "报价暂不可用";
       if (forceRefresh) toast(`估值拉取失败: ${err.message}`);
     } finally {
@@ -2572,11 +2796,16 @@
     host.querySelectorAll("th.sortable").forEach((th) => {
       th.addEventListener("click", () => {
         const sk = th.dataset.sortKey;
+        const ascDefault = sk === "pe_ttm" || sk === "pb" || sk === "ignition_rank" || sk === "rv_20_prev" || sk === "stock_code" || sk === "name_zh";
         if (state.watchSort.key === sk) {
-          if (state.watchSort.dir === "desc") state.watchSort.dir = "asc";
-          else state.watchSort = { key: "default", dir: "desc" };
+          if (ascDefault) {
+            if (state.watchSort.dir === "asc") state.watchSort.dir = "desc";
+            else state.watchSort = { key: "default", dir: "desc" };
+          } else {
+            if (state.watchSort.dir === "desc") state.watchSort.dir = "asc";
+            else state.watchSort = { key: "default", dir: "desc" };
+          }
         } else {
-          const ascDefault = sk === "pe_ttm" || sk === "pb" || sk === "ignition_rank" || sk === "rv_20_prev" || sk === "stock_code" || sk === "name_zh";
           state.watchSort = { key: sk, dir: ascDefault ? "asc" : "desc" };
         }
         renderWatchlist();
@@ -2591,7 +2820,7 @@
     host.querySelectorAll("[data-detail]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const row = all.find((r) => r.stock_code === btn.dataset.detail);
-        if (row) openCandidateModal(row);
+        if (row) openKlineDrawer(row.stock_code, row);
       });
     });
     host.querySelectorAll("[data-note-key]").forEach((inp) => {
@@ -2744,7 +2973,7 @@
     const statsEl = $("autoPaperFilterStats");
     if (statsEl) {
       const ceTag = state.customEval
-        ? `<span class="badge badge-purple">卖出/验证目标：${state.customEval.horizon}天 / +${(state.customEval.profit_take * 100).toFixed(1)}% / ${state.customEval.stop_loss === null ? "无止损" : `${(state.customEval.stop_loss * 100).toFixed(1)}%`}（股票池不变）</span>`
+        ? `<span class="badge badge-sky">卖出/验证目标：${state.customEval.horizon}天 / +${(state.customEval.profit_take * 100).toFixed(1)}% / ${state.customEval.stop_loss === null ? "无止损" : `${(state.customEval.stop_loss * 100).toFixed(1)}%`}（股票池不变）</span>`
         : "";
       statsEl.innerHTML = [
         ceTag,
@@ -2771,9 +3000,11 @@
       pagerEl?.classList.add("hidden");
     }
 
+    drawPaperEquityChart(filtered);
+
     $("autoPaperTable").innerHTML = tableHtml(pageRows, [
       { key: "signal_date", label: "挖出日期" },
-      { key: "stock_code", label: "代码 / 名称(雪球)", render: (v, r) => `<span class="table-code">${esc(v)}</span> ${xueqiuLinkHtml(v, r.name_zh || "雪球")}` },
+      { key: "stock_code", label: "代码 / 名称(雪球)", render: (v, r) => `<button class="mini-btn" data-led-kline="${esc(v)}">${esc(v)}</button> ${xueqiuLinkHtml(v, r.name_zh || "雪球")}` },
       {
         key: "quote_price",
         label: "盘中现价",
@@ -2805,7 +3036,7 @@
           const h = isFiniteNum(r.horizon) ? `${r.horizon}天` : "—";
           const pt = isFiniteNum(r.profit_take) ? `+${Number((r.profit_take * 100).toFixed(1))}%` : "—";
           const sl = r.stop_loss === null || r.stop_loss === undefined ? "无止损" : (isFiniteNum(r.stop_loss) ? `${Number((r.stop_loss * 100).toFixed(1))}%` : "—");
-          const cls = state.customEval ? "badge-purple" : (isFiniteNum(r.horizon) && r.horizon >= 30 ? "badge-warning" : (isFiniteNum(r.horizon) && r.horizon <= 15 ? "badge-purple" : "badge-blue"));
+          const cls = state.customEval ? "badge-sky" : (isFiniteNum(r.horizon) && r.horizon >= 30 ? "badge-warning" : (isFiniteNum(r.horizon) && r.horizon <= 15 ? "badge-sky" : "badge-blue"));
           return `<span class="badge ${cls}">${esc(`${h} ${pt}/${sl}`)}</span>`;
         },
       },
@@ -2840,6 +3071,13 @@
       { key: "tb_exit_date", label: "结算日" },
       { key: "tb_exit_ret", label: "结算毛收益", type: "spct", cls: (v) => isFiniteNum(v) ? (v >= 0 ? "pos" : "neg") : "neutral" },
     ], "暂无符合筛选条件的记录（可点右上角「回填历史并重算走势」拉取近 120 / 250 / 500 天历史）");
+    $("autoPaperTable").querySelectorAll("[data-led-kline]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const code = btn.dataset.ledKline;
+        const row = pageRows.find((r) => r.stock_code === code) || null;
+        openKlineDrawer(code, row);
+      });
+    });
   }
 
   function renderManualPaper() {
@@ -2965,7 +3203,24 @@
     }
   }
 
+  function updateTopJobPill(job) {
+    const pill = $("topJobPill");
+    const txt = $("topJobPillText");
+    if (!pill || !txt) return;
+    if (job && (job.status === "queued" || job.status === "running")) {
+      pill.classList.remove("hidden");
+      txt.textContent = `运行中 ${job.step_index || 0}/${job.step_count || 1}`;
+    } else {
+      pill.classList.add("hidden");
+    }
+  }
+
+  function currentTargetBundle() {
+    return $("opTargetBundle")?.value?.trim() || state.targetBundle || "";
+  }
+
   function collectJobParams(action) {
+    const readBundle = currentTargetBundle();
     if (action === "daily_sync_and_scan") {
       return {
         lookback_days: $("opSyncLookback")?.value || 10,
@@ -2975,13 +3230,13 @@
     if (action === "daily_scan_only") {
       return {
         as_of: $("opScanDate")?.value || "",
-        dataset_version: $("opSyncDataset")?.value?.trim() || "",
+        dataset_version: readBundle,
       };
     }
     if (action === "paper_track_backfill") {
       return {
-        backfill_sessions: $("opBackfillN")?.value || 40,
-        dataset_version: $("opSyncDataset")?.value?.trim() || "",
+        backfill_sessions: $("opBackfillN")?.value || 120,
+        dataset_version: readBundle,
       };
     }
     if (action === "run_surge_study") {
@@ -2992,7 +3247,7 @@
         stop_loss: $("opStudySl")?.value || -0.15,
         cooldown: $("opStudyCd")?.value || 10,
         output_dir: $("opStudyOut")?.value?.trim() || "",
-        dataset_version: $("opSyncDataset")?.value?.trim() || "",
+        dataset_version: readBundle,
       };
     }
     if (action === "run_monte_carlo") {
@@ -3002,7 +3257,7 @@
         min_train_signals: $("opMcMinN")?.value || 150,
         seed: $("opMcSeed")?.value || 42,
         output_dir: $("opMcOut")?.value?.trim() || "",
-        dataset_version: $("opSyncDataset")?.value?.trim() || "",
+        dataset_version: readBundle,
       };
     }
     if (action === "run_touch_study") {
@@ -3012,7 +3267,24 @@
         targets: $("opTouchTargets")?.value?.trim() || "0.12,0.15,0.20,0.25,0.30,0.35,0.40,0.50",
         min_train_signals: $("opTouchMinN")?.value || 500,
         output_dir: $("opTouchOut")?.value?.trim() || "",
-        dataset_version: $("opSyncDataset")?.value?.trim() || "",
+        dataset_version: readBundle,
+      };
+    }
+    if (action === "run_pullback_study") {
+      return {
+        cooldown: $("opPbCooldown")?.value || 10,
+        output_dir: $("opPbOut")?.value?.trim() || "",
+        dataset_version: readBundle,
+      };
+    }
+    if (action === "run_ml_alpha") {
+      return {
+        backend: $("opMlBackend")?.value || "auto",
+        horizon: $("opMlHorizon")?.value || 30,
+        trail_pct: $("opMlTrailPct")?.value || 0.12,
+        top_k: $("opMlTopK")?.value || 5,
+        output_dir: $("opMlOut")?.value?.trim() || "",
+        dataset_version: readBundle,
       };
     }
     if (action === "backfill_bars") {
@@ -3039,6 +3311,7 @@
       state.activeJobId = rec.job_id;
       state.inspectedJobId = rec.job_id;
       updateBackendUi();
+      updateTopJobPill(rec);
       renderJobConsole(rec);
       toast(`已启动: ${rec.label}`);
       startJobPolling();
@@ -3053,7 +3326,7 @@
     const b = $("jobStatusBadge");
     b.textContent = String(rec.status || "IDLE").toUpperCase();
     b.className = `badge ${rec.status === "succeeded" ? "badge-good" : rec.status === "failed" ? "badge-bad" : rec.status === "running" ? "badge-blue" : ""}`;
-    $("cancelJobBtn").disabled = !(rec.status === "queued" || rec.status === "running");
+    $("cancelJobBtn").disabled = !state.activeJobId || !(rec.job_id === state.activeJobId && (rec.status === "queued" || rec.status === "running"));
     const pre = $("jobConsole");
     pre.textContent = (rec.logs || []).join("\n") || "等待日志输出…";
     pre.scrollTop = pre.scrollHeight;
@@ -3062,17 +3335,29 @@
   async function pollJobDetail(jobId, refreshOnFinish = true) {
     try {
       const rec = await apiGet(`/api/jobs/${encodeURIComponent(jobId)}`);
-      renderJobConsole(rec);
+      const isActivePoll = Boolean(state.activeJobId && jobId === state.activeJobId);
+      if (state.inspectedJobId === jobId || isActivePoll) {
+        if (!state.inspectedJobId || state.inspectedJobId === jobId) {
+          renderJobConsole(rec);
+        }
+      }
+      if (isActivePoll) {
+        updateTopJobPill(rec);
+      }
       if (rec.status === "queued" || rec.status === "running") return true;
-      state.activeJobId = null;
-      $("sideJobLabel").textContent = "空闲";
-      updateBackendUi();
-      await refreshJobsList();
-      if (refreshOnFinish && rec.status === "succeeded") {
-        toast(`任务完成: ${rec.label}，正在刷新数据`);
-        await bootstrapBackend();
-      } else if (refreshOnFinish && rec.status === "failed") {
-        toast(`任务失败: ${rec.error || rec.label}`);
+      // Only clear active state & unlock buttons when the ACTUAL active job completes!
+      if (isActivePoll) {
+        state.activeJobId = null;
+        $("sideJobLabel").textContent = "空闲";
+        updateTopJobPill(null);
+        updateBackendUi();
+        await refreshJobsList();
+        if (refreshOnFinish && rec.status === "succeeded") {
+          toast(`任务完成: ${rec.label}，正在刷新数据`);
+          await bootstrapBackend();
+        } else if (refreshOnFinish && rec.status === "failed") {
+          toast(`任务失败: ${rec.error || rec.label}`);
+        }
       }
       return false;
     } catch {
@@ -3095,6 +3380,651 @@
   }
 
   // ---------------------------------------------------------------------------
+  // v3.0 Charts: Paper-Track Equity Curve, ML Equity Curve, Importance Bars
+  // ---------------------------------------------------------------------------
+  function drawMultiLineEquityChart(canvas, emptyEl, legendId, seriesList) {
+    const validSeries = (seriesList || []).filter((s) => s.points && s.points.length > 0);
+    const setup = setupCanvas(canvas, emptyEl, validSeries.length > 0);
+    renderHtmlLegend(legendId, validSeries.map((s) => ({ label: s.label, color: s.color, dashed: Boolean(s.dashed) })));
+    if (!setup || !validSeries.length) return;
+    const { ctx, w, h } = setup;
+    const allDates = [...new Set(validSeries.flatMap((s) => s.points.map((p) => p.date)))].sort();
+    const allVals = validSeries.flatMap((s) => s.points.map((p) => p.value)).filter(isFiniteNum);
+    if (!allDates.length || !allVals.length) return;
+
+    let yMin = Math.min(...allVals);
+    let yMax = Math.max(...allVals);
+    const span = Math.max(0.02, yMax - yMin);
+    yMin -= span * 0.1;
+    yMax += span * 0.12;
+    const pad = { l: 54, r: 18, t: 16, b: 30 };
+    const { pw, ph, yToPx } = drawAxes(ctx, w, h, pad, yMin, yMax, (v) => v.toFixed(2));
+    const dateIdx = new Map(allDates.map((d, i) => [d, i]));
+    const xToPx = (i) => pad.l + (allDates.length <= 1 ? pw / 2 : (pw * i) / (allDates.length - 1));
+
+    if (yMin <= 1.0 && yMax >= 1.0) {
+      drawRefLine(ctx, w, pad, yToPx(1.0), "基准 1.00", cssVar("--line2", "#2f4665"));
+    }
+
+    // X date ticks
+    ctx.fillStyle = cssVar("--muted", "#8ea2bc");
+    ctx.font = "10px Inter, system-ui, sans-serif";
+    ctx.textAlign = "center";
+    const step = Math.max(1, Math.floor(allDates.length / 5));
+    for (let i = 0; i < allDates.length; i += step) {
+      ctx.fillText(allDates[i].slice(2), xToPx(i), h - 10);
+    }
+
+    validSeries.forEach((s) => {
+      ctx.save();
+      ctx.strokeStyle = s.color;
+      ctx.lineWidth = s.width || 2;
+      if (s.dashed) ctx.setLineDash([5, 4]);
+      ctx.beginPath();
+      let started = false;
+      s.points.forEach((pt) => {
+        const xi = dateIdx.get(pt.date);
+        if (xi === undefined || !isFiniteNum(pt.value)) return;
+        const px = xToPx(xi);
+        const py = yToPx(pt.value);
+        if (!started) { ctx.moveTo(px, py); started = true; }
+        else ctx.lineTo(px, py);
+      });
+      ctx.stroke();
+      ctx.restore();
+    });
+
+    // Hover columns across dates
+    const colW = Math.max(6, pw / Math.max(1, allDates.length));
+    const valueMaps = validSeries.map((s) => new Map(s.points.map((p) => [p.date, p.value])));
+    allDates.forEach((d, i) => {
+      const lines = [`<b>${esc(d)}</b>`];
+      validSeries.forEach((s, si) => {
+        const val = valueMaps[si].get(d);
+        if (isFiniteNum(val)) {
+          lines.push(`<span style="color:${esc(s.color)}">●</span> ${esc(s.label)}: <b>${val.toFixed(3)}</b> (${((val - 1) * 100 >= 0 ? "+" : "")}${((val - 1) * 100).toFixed(2)}%)`);
+        }
+      });
+      addHitArea(canvas, { type: "rect", x: xToPx(i) - colW / 2, y: pad.t, w: colW, h: ph, html: lines.join("<br>") });
+    });
+  }
+
+  function drawPaperEquityChart(filteredRows) {
+    const canvas = $("paperEquityChart");
+    const emptyEl = $("paperEquityEmpty");
+    if (!canvas) return;
+    const closedStatuses = new Set(["complete_upper_hit", "complete_lower_hit", "complete_ambiguous_same_day", "complete_timeout"]);
+    const buildCurve = (mode) => {
+      const trades = (filteredRows || [])
+        .filter((r) => r.record_mode === mode && closedStatuses.has(r.tb_status) && isFiniteNum(r.tb_exit_ret) && r.tb_exit_date)
+        .sort((a, b) => String(a.tb_exit_date).localeCompare(String(b.tb_exit_date)));
+      if (!trades.length) return [];
+      const byDay = new Map();
+      trades.forEach((t) => {
+        const d = String(t.tb_exit_date).slice(0, 10);
+        const cur = byDay.get(d) || [];
+        cur.push(t.tb_exit_ret);
+        byDay.set(d, cur);
+      });
+      let eq = 1.0;
+      const pts = [];
+      [...byDay.keys()].sort().forEach((d) => {
+        const rets = byDay.get(d);
+        const dayMean = rets.reduce((a, b) => a + b, 0) / rets.length;
+        eq *= Math.max(0.05, 1.0 + dayMean * 0.10);
+        pts.push({ date: d, value: eq });
+      });
+      return pts;
+    };
+    const pal = seriesPalette();
+    drawMultiLineEquityChart(canvas, emptyEl, "paperEquityLegend", [
+      { label: "实盘前向 (10%/批复合模拟)", color: pal[4], points: buildCurve("live_recorded"), width: 2.2 },
+      { label: "历史回放 (10%/批复合模拟)", color: pal[0], points: buildCurve("seeded_replay"), width: 1.8, dashed: true },
+    ]);
+  }
+
+  function drawHorizontalImportanceBars(canvas, emptyEl, rows) {
+    const items = (rows || []).filter((r) => isFiniteNum(r.importance)).slice(0, 15);
+    const setup = setupCanvas(canvas, emptyEl, items.length > 0);
+    if (!setup || !items.length) return;
+    const { ctx, w, h } = setup;
+    const pad = { l: 132, r: 44, t: 10, b: 20 };
+    const pw = w - pad.l - pad.r;
+    const ph = h - pad.t - pad.b;
+    const maxV = Math.max(1e-6, ...items.map((r) => r.importance));
+    const rowH = ph / items.length;
+    const barH = Math.max(6, Math.min(14, rowH * 0.62));
+    const cyan = cssVar("--cyan", "#22d3ee");
+    const blue = cssVar("--blue", "#3b82f6");
+    const textCol = cssVar("--text", "#eaf0f8");
+    const mutedCol = cssVar("--muted", "#8ea2bc");
+
+    items.forEach((r, idx) => {
+      const y = pad.t + idx * rowH + (rowH - barH) / 2;
+      const bw = Math.max(2, (r.importance / maxV) * pw);
+      ctx.fillStyle = idx < 5 ? cyan : blue;
+      ctx.fillRect(pad.l, y, bw, barH);
+      ctx.fillStyle = textCol;
+      ctx.font = "10.5px Inter, system-ui, sans-serif";
+      ctx.textAlign = "right";
+      ctx.fillText(String(r.label_zh || r.feature).slice(0, 14), pad.l - 8, y + barH - 1);
+      ctx.fillStyle = mutedCol;
+      ctx.textAlign = "left";
+      ctx.fillText(`${(r.importance * 100).toFixed(1)}%`, pad.l + bw + 6, y + barH - 1);
+      addHitArea(canvas, {
+        type: "rect", x: 0, y: pad.t + idx * rowH, w, h: rowH,
+        html: `<b>${esc(r.label_zh || r.feature)}</b><br><code>${esc(r.feature)}</code><br>归一化权重: <b>${(r.importance * 100).toFixed(2)}%</b>`,
+      });
+    });
+  }
+
+  // Tab 09 AI Alpha & Pullback
+  function renderAiTab() {
+    const s = state.mlSummary;
+    const comp = state.mlData["ml_model_comparison.csv"] || state.data["ml_model_comparison.csv"] || [];
+    const folds = state.mlData["ml_fold_metrics.csv"] || state.data["ml_fold_metrics.csv"] || [];
+    const imp = state.mlData["ml_feature_importance.csv"] || state.data["ml_feature_importance.csv"] || [];
+    const sigs = state.mlData["ml_latest_signals.csv"] || state.data["ml_latest_signals.csv"] || [];
+    const eq = state.mlData["ml_equity_curve.csv"] || state.data["ml_equity_curve.csv"] || [];
+
+    const chRow = comp.find((r) => r.strategy === "ML_TopK_Chandelier");
+    const gRow = comp.find((r) => r.strategy === "Rule_G_FixedTB");
+    renderKpis("aiKpis", [
+      {
+        label: "当前 ML 后端 / 折数",
+        val: s ? `${s.backend} · ${s.n_folds_evaluated}折` : "—",
+        sub: s ? `${s.feature_count || 48} 个严格因果特征 · 耗时 ${s.elapsed_seconds}s` : "在右上角点击「运行 AI 多头研究」",
+      },
+      {
+        label: "样本外 Rank IC 均值",
+        val: s && isFiniteNum(s.mean_rank_ic) ? s.mean_rank_ic.toFixed(4) : "—",
+        cls: s && isFiniteNum(s.mean_rank_ic) ? (s.mean_rank_ic > 0 ? "pos" : "neg") : "",
+        sub: s ? `样本外有效信号 ${fmtInt(s.oos_signal_count)}` : "Spearman 截面排序相关性",
+      },
+      {
+        label: "Top-1% 大暴涨捕获率",
+        val: s && isFiniteNum(s.top1pct_surge_capture_rate) ? fmtPct(s.top1pct_surge_capture_rate, 1) : "—",
+        cls: s && isFiniteNum(s.top1pct_surge_capture_rate) && s.top1pct_surge_capture_rate > 0.05 ? "pos" : "",
+        sub: "每日 Top-10 命中最肥 1% 标的占比",
+      },
+      {
+        label: "AI 移动止盈 vs 规则 G 固定",
+        val: chRow ? fmtPct(chRow.event_gross_mean, 2, true) : "—",
+        cls: chRow && isFiniteNum(chRow.event_gross_mean) ? (chRow.event_gross_mean >= 0 ? "pos" : "neg") : "",
+        sub: gRow ? `规则 G 固定障碍: ${fmtPct(gRow.event_gross_mean, 2, true)}` : "无封顶吊灯止盈（纯毛收益）",
+      },
+    ]);
+
+    const pal = seriesPalette();
+    const stratDefs = [
+      { key: "ML_TopK_Chandelier", label: "AI Top-K + 移动止盈", color: pal[4], width: 2.4 },
+      { key: "ML_TopK_FixedTB", label: "AI Top-K + 固定障碍", color: pal[0], width: 1.8 },
+      { key: "Rule_G_Chandelier", label: "规则 G + 移动止盈", color: pal[3], width: 1.8 },
+      { key: "Rule_G_FixedTB", label: "规则 G + 固定障碍", color: pal[1], width: 1.5, dashed: true },
+      { key: "Pool_Baseline_Chandelier", label: "全流动池基准", color: cssVar("--muted2", "#637792"), width: 1.4, dashed: true },
+    ];
+    const eqSeries = stratDefs.map((d) => ({
+      ...d,
+      points: eq
+        .filter((r) => r.strategy === d.key && r.trade_date && isFiniteNum(r.equity))
+        .map((r) => ({ date: String(r.trade_date).slice(0, 10), value: Number(r.equity) })),
+    }));
+    drawMultiLineEquityChart($("mlEquityChart"), $("mlEquityEmpty"), "mlEquityLegend", eqSeries);
+    drawHorizontalImportanceBars($("mlImpChart"), $("mlImpEmpty"), imp);
+
+    $("mlCompTable").innerHTML = tableHtml(comp, [
+      { key: "label_zh", label: "策略" },
+      { key: "signal_n", label: "信号数", type: "int" },
+      { key: "event_gross_mean", label: "单笔毛均", type: "spct", cls: (v) => isFiniteNum(v) ? (v >= 0 ? "pos" : "neg") : "neutral" },
+      { key: "event_gross_median", label: "单笔中位", type: "spct" },
+      { key: "surge_20_rate", label: "冲+20%率", type: "pct" },
+      { key: "surge_30_rate", label: "冲+30%率", type: "pct" },
+      { key: "portfolio_trades", label: "组合交易", type: "int" },
+      { key: "portfolio_total_gross_ret", label: "累计毛利", type: "spct", cls: (v) => isFiniteNum(v) ? (v >= 0 ? "pos" : "neg") : "neutral" },
+      { key: "portfolio_cagr_gross", label: "年化毛利", type: "spct" },
+      { key: "portfolio_max_dd", label: "最大回撤", type: "spct" },
+      { key: "portfolio_sharpe_approx", label: "Sharpe", type: "num2" },
+    ], "等待 ml_model_comparison.csv");
+
+    $("mlFoldTable").innerHTML = tableHtml(folds, [
+      { key: "fold", label: "折", type: "int" },
+      { key: "train_end", label: "训练截止" },
+      { key: "test_start", label: "测试起" },
+      { key: "test_end", label: "测试止" },
+      { key: "test_n", label: "测试n", type: "int" },
+      { key: "rank_ic_spearman", label: "Rank IC", render: (v) => isFiniteNum(v) ? `<span class="${v >= 0 ? "pos" : "neg"}">${v.toFixed(4)}</span>` : "—" },
+      { key: "topk_chandelier_gross_mean", label: "TopK移动止盈", type: "spct", cls: (v) => isFiniteNum(v) ? (v >= 0 ? "pos" : "neg") : "neutral" },
+      { key: "topk_fixed_tb_gross_mean", label: "TopK固定障碍", type: "spct" },
+      { key: "rule_g_fixed_tb_gross_mean", label: "规则G固定", type: "spct" },
+      { key: "excess_vs_pool_pp", label: "超额(vs池)", type: "pp", cls: (v) => isFiniteNum(v) ? (v >= 0 ? "pos" : "neg") : "neutral" },
+    ], "等待 ml_fold_metrics.csv");
+
+    if ($("mlSignalsDateTag")) {
+      $("mlSignalsDateTag").textContent = sigs.length ? `${sigs[0].signal_date || ""} · Top ${sigs.length}` : "—";
+    }
+    const enrichedSigs = sigs.map(enrichRowWithFundamentals);
+    $("mlSignalsTable").innerHTML = tableHtml(enrichedSigs.slice(0, 60), [
+      { key: "ml_rank", label: "#", type: "int" },
+      { key: "stock_code", label: "代码 (K线)", render: (v) => `<button class="mini-btn" data-ml-kline="${esc(v)}">${esc(v)}</button>` },
+      { key: "name_zh", label: "名称(雪球)", render: (v, r) => xueqiuLinkHtml(r.stock_code, v) },
+      { key: "entry_route", label: "入场路由建议", render: (v) => String(v || "").includes("回踩") ? `<span class="route-badge-pullback">${esc(v)}</span>` : `<span class="route-badge-open">${esc(v || "T+1开盘+移动止盈")}</span>` },
+      { key: "ml_alpha_score", label: "综合分", type: "num2", cls: (v) => isFiniteNum(v) && v > 0 ? "pos" : "" },
+      { key: "pred_chandelier_ret", label: "预测移动毛利", type: "spct", cls: (v) => isFiniteNum(v) ? (v >= 0 ? "pos" : "neg") : "neutral" },
+      { key: "pred_p_surge20", label: "冲+20%概率", type: "pct" },
+      { key: "pred_p_crash15", label: "急跌-15%概率", type: "pct", cls: (v) => isFiniteNum(v) && v >= 0.45 ? "neg" : "" },
+      { key: "is_rule_g", label: "命中规则G", type: "bool" },
+      { key: "raw_close", label: "收盘价", type: "num2" },
+      { key: "amount", label: "成交额", type: "hkd" },
+      { key: "vr20_mean", label: "20日量比", type: "num2" },
+      { key: "ret_5d", label: "5日涨跌", type: "spct" },
+    ], "等待 ml_latest_signals.csv");
+
+    $("mlSignalsTable").querySelectorAll("[data-ml-kline]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const code = btn.dataset.mlKline;
+        const row = enrichedSigs.find((r) => r.stock_code === code) || null;
+        openKlineDrawer(code, row);
+      });
+    });
+
+    renderPullbackSection();
+  }
+
+  function renderPullbackSection() {
+    const ps = state.pbSummary;
+    const rows = state.pbData["pullback_comparison.csv"] || state.data["pullback_comparison.csv"] || [];
+    const testRows = rows.filter((r) => String(r.split || "") === "test" || !r.split);
+    const meanOf = (r) => (isFiniteNum(r.filled_gross_mean) ? r.filled_gross_mean : r.event_gross_mean);
+    const bestTest = [...testRows].filter((r) => isFiniteNum(meanOf(r))).sort((a, b) => meanOf(b) - meanOf(a))[0];
+    const bestMean = bestTest ? meanOf(bestTest) : null;
+    renderKpis("pbSummaryKpis", [
+      { label: "Pullback 引擎版本", val: ps?.schema_version ? "v2.4 因果挂单" : (rows.length ? "已加载" : "—"), sub: ps?.schema_version || "无收盘前视挂单 + 坏K保留已完成单" },
+      { label: "规则 × 模式组合", val: ps ? `${(ps.rules_evaluated || []).length} × ${(ps.entry_modes || []).length}` : (rows.length ? String(rows.length) : "—"), sub: ps ? `耗时 ${ps.elapsed_seconds}s` : "共同母队列对比" },
+      { label: "测试段最高单笔毛均", val: isFiniteNum(bestMean) ? fmtPct(bestMean, 2, true) : "—", cls: isFiniteNum(bestMean) && bestMean >= 0 ? "pos" : "", sub: bestTest ? `${bestTest.rule_label_zh || bestTest.rule || ""} · ${bestTest.entry_label_zh || bestTest.entry_mode || ""}` : "等待 pullback_comparison.csv" },
+      { label: "成交假设声明", val: bestTest?.fill_assumption ? String(bestTest.fill_assumption).slice(0, 14) : "—", sub: "Mode B 为无收盘前视盘中触价成交" },
+    ]);
+
+    const prefCols = rows.length
+      ? [
+          { key: "rule", label: "规则", render: (v, r) => esc(r.rule_label_zh || v || "—") },
+          { key: "split", label: "切分" },
+          { key: "entry_mode", label: "入场模式", render: (v, r) => esc(r.entry_label_zh || v || r.mode_label || r.mode || "—") },
+          { key: "cohort_signal_n", label: "母队列n", type: "int" },
+          { key: "valid_observation_n", label: "有效n", type: "int" },
+          { key: "filled_n", label: "成交n", type: "int" },
+          { key: "fill_rate_valid", label: "成交率", type: "pct" },
+          { key: "filled_gross_mean", label: "成交毛均", type: "spct", cls: (v) => isFiniteNum(v) ? (v >= 0 ? "pos" : "neg") : "neutral" },
+          { key: "opportunity_adjusted_event_mean", label: "机会成本毛均", type: "spct", cls: (v) => isFiniteNum(v) ? (v >= 0 ? "pos" : "neg") : "neutral" },
+          { key: "mae_until_exit_med", label: "退出前MAE中位", type: "spct" },
+          { key: "fill_assumption", label: "成交假设" },
+        ].filter((c) => Object.prototype.hasOwnProperty.call(rows[0], c.key) || (c.key === "entry_mode" && (Object.prototype.hasOwnProperty.call(rows[0], "mode") || Object.prototype.hasOwnProperty.call(rows[0], "mode_label"))))
+      : [];
+    $("pbCompTable").innerHTML = tableHtml(rows.slice(0, 120), prefCols, "尚未加载 pullback_comparison.csv，请点击右上角「运行回踩对比研究」");
+  }
+
+  // ---------------------------------------------------------------------------
+  // Slide-over K-Line Candlestick Drawer
+  // ---------------------------------------------------------------------------
+  async function openKlineDrawer(code, extraRow = null) {
+    const normCode = String(code || "").padStart(5, "0");
+    state.klineCode = normCode;
+    state.klineExtraRow = extraRow ? enrichRowWithFundamentals(extraRow) : null;
+    state.klinePayload = null;
+    state.klineHoverIdx = -1;
+
+    $("klineBackdrop")?.classList.add("open");
+    const drawer = $("klineDrawer");
+    drawer?.classList.add("open");
+    drawer?.setAttribute("aria-hidden", "false");
+
+    const f = state.fundamentals[normCode] || {};
+    const nameZh = state.klineExtraRow?.name_zh || f.name_zh || "";
+    $("klineTitle").textContent = `${normCode}${nameZh ? ` ${nameZh}` : ""}`;
+    $("klineSub").textContent = "正在拉取日 K 与信号标记…";
+    const xq = $("klineXueqiuLink");
+    if (xq) xq.href = `https://xueqiu.com/S/${normCode}`;
+    if ($("klineNoteInput")) $("klineNoteInput").value = state.notes[normCode] || "";
+
+    renderKlineMetrics(state.klineExtraRow || { stock_code: normCode, ...f });
+    await loadAndDrawKline(normCode, state.klineDays);
+  }
+
+  function closeKlineDrawer() {
+    $("klineBackdrop")?.classList.remove("open");
+    const drawer = $("klineDrawer");
+    drawer?.classList.remove("open");
+    drawer?.setAttribute("aria-hidden", "true");
+  }
+
+  function renderKlineMetrics(r) {
+    const host = $("klineMetrics");
+    if (!host || !r) return;
+    const pairs = [
+      ["信号收盘", fmtVal(r.raw_close, "num2")],
+      ["成交额", fmtVal(r.amount, "hkd")],
+      ["20日量比", fmtVal(r.vr20_mean, "num2")],
+      ["5日涨跌", fmtVal(r.ret_5d, "spct")],
+      ["20日波动率", fmtVal(r.rv_20_prev, "pct")],
+      ["PE(TTM)", fmtVal(r.pe_ttm, "num2")],
+      ["PB", fmtVal(r.pb, "num2")],
+      ["股息率", fmtDivPct(r.dividend_yield_pct)],
+      ["市值(亿)", fmtVal(r.market_cap_hkd_yi, "num2")],
+    ];
+    host.innerHTML = pairs.map(([k, v]) => `<div class="detail-item"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join("");
+  }
+
+  async function loadAndDrawKline(code, days) {
+    const emptyEl = $("klineEmpty");
+    if (!state.backendOnline) {
+      if (emptyEl) {
+        emptyEl.textContent = "离线静态模式不支持读取本地 Parquet K 线，请启动 hkrocket serve。";
+        emptyEl.classList.add("show");
+      }
+      return;
+    }
+    if (emptyEl) {
+      emptyEl.textContent = "正在加载日 K 数据…";
+      emptyEl.classList.add("show");
+    }
+    try {
+      const ds = currentTargetBundle();
+      const qs = `code=${encodeURIComponent(code)}&days=${encodeURIComponent(days)}${ds ? `&dataset=${encodeURIComponent(ds)}` : ""}`;
+      const payload = await apiGet(`/api/bars?${qs}`);
+      if (state.klineCode !== code) return;
+      state.klinePayload = payload;
+      const nm = payload.name_zh || state.klineExtraRow?.name_zh || "";
+      $("klineTitle").textContent = `${payload.code}${nm ? ` ${nm}` : ""}`;
+      $("klineSub").textContent = `数据包 ${payload.dataset_version} · ${payload.bars?.length || 0} 根 K 线 · 命中标记 ${payload.markers?.length || 0} 条`;
+      if ($("klineBasisTag")) $("klineBasisTag").textContent = payload.price_basis || "—";
+      drawKlineChart();
+    } catch (err) {
+      if ($("klineSub")) $("klineSub").textContent = `加载失败：${err.message}`;
+      if (emptyEl) {
+        emptyEl.textContent = `K 线加载失败：${err.message}`;
+        emptyEl.classList.add("show");
+      }
+    }
+  }
+
+  function bindKlineHover(canvas) {
+    if (canvas._klineHoverBound) return;
+    canvas._klineHoverBound = true;
+    canvas.addEventListener("mousemove", (ev) => {
+      const bars = state.klinePayload?.bars || [];
+      if (!bars.length) return;
+      const rect = canvas.getBoundingClientRect();
+      const mx = ev.clientX - rect.left;
+      const padL = 56;
+      const padR = 14;
+      const pw = Math.max(10, rect.width - padL - padR);
+      const idx = Math.max(0, Math.min(bars.length - 1, Math.floor(((mx - padL) / pw) * bars.length)));
+      if (idx !== state.klineHoverIdx) {
+        state.klineHoverIdx = idx;
+        drawKlineChart();
+      }
+    });
+    canvas.addEventListener("mouseleave", () => {
+      state.klineHoverIdx = -1;
+      drawKlineChart();
+    });
+  }
+
+  function drawKlineChart() {
+    const canvas = $("klineCanvas");
+    const emptyEl = $("klineEmpty");
+    const bars = state.klinePayload?.bars || [];
+    const markers = state.klinePayload?.markers || [];
+    const setup = setupCanvas(canvas, emptyEl, bars.length > 0);
+    if (!setup || !bars.length) return;
+    bindKlineHover(canvas);
+    const { ctx, w, h } = setup;
+
+    const padL = 56;
+    const padR = 14;
+    const padT = 14;
+    const volH = 62;
+    const gap = 16;
+    const padB = 22;
+    const priceH = Math.max(120, h - padT - volH - gap - padB);
+    const pw = w - padL - padR;
+
+    const highs = bars.map((b) => b.high).filter(isFiniteNum);
+    const lows = bars.map((b) => b.low).filter(isFiniteNum);
+    const maVals = bars.flatMap((b) => [b.ma5, b.ma20, b.ma60]).filter(isFiniteNum);
+    let pMin = Math.min(...lows, ...maVals);
+    let pMax = Math.max(...highs, ...maVals);
+    const pSpan = Math.max(1e-4, pMax - pMin);
+    pMin -= pSpan * 0.06;
+    pMax += pSpan * 0.08;
+    const pToY = (v) => padT + priceH * (1 - (v - pMin) / Math.max(1e-9, pMax - pMin));
+
+    const vMax = Math.max(1, ...bars.map((b) => b.volume || 0));
+    const vTop = padT + priceH + gap;
+    const vToY = (v) => vTop + volH * (1 - (v || 0) / vMax);
+
+    // Price grid
+    const lineCol = cssVar("--line", "#22344d");
+    const mutedCol = cssVar("--muted", "#8ea2bc");
+    ctx.strokeStyle = lineCol;
+    ctx.lineWidth = 1;
+    ctx.font = "10px ui-monospace, monospace";
+    for (let i = 0; i <= 4; i++) {
+      const t = i / 4;
+      const y = padT + priceH * (1 - t);
+      ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(w - padR, y); ctx.stroke();
+      ctx.fillStyle = mutedCol;
+      ctx.textAlign = "right";
+      ctx.fillText((pMin + (pMax - pMin) * t).toFixed(2), padL - 6, y + 3);
+    }
+
+    const colW = pw / bars.length;
+    const bodyW = Math.max(2, Math.min(10, colW * 0.66));
+    const xAt = (i) => padL + (i + 0.5) * colW;
+    const upCol = cssVar("--green", "#10b981");
+    const dnCol = cssVar("--red", "#f43f5e");
+
+    // Candles & Volume
+    bars.forEach((b, i) => {
+      if (!isFiniteNum(b.open) || !isFiniteNum(b.close) || !isFiniteNum(b.high) || !isFiniteNum(b.low)) return;
+      const x = xAt(i);
+      const isUp = b.close >= b.open;
+      const col = isUp ? upCol : dnCol;
+      ctx.strokeStyle = col;
+      ctx.fillStyle = col;
+      ctx.lineWidth = 1.1;
+      ctx.beginPath(); ctx.moveTo(x, pToY(b.high)); ctx.lineTo(x, pToY(b.low)); ctx.stroke();
+      const yO = pToY(b.open);
+      const yC = pToY(b.close);
+      const bh = Math.max(1.2, Math.abs(yC - yO));
+      ctx.fillRect(x - bodyW / 2, Math.min(yO, yC), bodyW, bh);
+
+      ctx.save();
+      ctx.globalAlpha = 0.45;
+      const vy = vToY(b.volume);
+      ctx.fillRect(x - bodyW / 2, vy, bodyW, vTop + volH - vy);
+      ctx.restore();
+    });
+
+    // Moving averages
+    const drawMa = (key, color) => {
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      let started = false;
+      bars.forEach((b, i) => {
+        if (!isFiniteNum(b[key])) return;
+        const x = xAt(i);
+        const y = pToY(b[key]);
+        if (!started) { ctx.moveTo(x, y); started = true; }
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+      ctx.restore();
+    };
+    drawMa("ma5", cssVar("--amber", "#f59e0b"));
+    drawMa("ma20", cssVar("--cyan", "#22d3ee"));
+    drawMa("ma60", cssVar("--blue", "#3b82f6"));
+
+    // Paper-track markers
+    const dToI = new Map(bars.map((b, i) => [b.date, i]));
+    const sky = cssVar("--sky", "#38bdf8");
+    markers.forEach((m) => {
+      const si = dToI.get(m.signal_date);
+      if (si !== undefined && isFiniteNum(bars[si].low)) {
+        const x = xAt(si);
+        const y = Math.min(padT + priceH - 4, pToY(bars[si].low) + 12);
+        ctx.fillStyle = sky;
+        ctx.beginPath();
+        ctx.moveTo(x, y - 6); ctx.lineTo(x - 4.5, y + 2); ctx.lineTo(x + 4.5, y + 2);
+        ctx.closePath(); ctx.fill();
+      }
+      const xi = dToI.get(m.exit_date);
+      if (xi !== undefined && isFiniteNum(bars[xi].high)) {
+        const x = xAt(xi);
+        const y = Math.max(padT + 6, pToY(bars[xi].high) - 10);
+        ctx.fillStyle = String(m.tb_status).includes("upper") ? upCol : dnCol;
+        ctx.beginPath(); ctx.arc(x, y, 3.6, 0, Math.PI * 2); ctx.fill();
+      }
+    });
+
+    // Date ticks
+    ctx.fillStyle = mutedCol;
+    ctx.textAlign = "center";
+    const tStep = Math.max(1, Math.floor(bars.length / 5));
+    for (let i = 0; i < bars.length; i += tStep) {
+      ctx.fillText(bars[i].date.slice(2), xAt(i), h - 6);
+    }
+
+    // Hover crosshair & HUD
+    const hi = state.klineHoverIdx >= 0 ? state.klineHoverIdx : bars.length - 1;
+    const hb = bars[hi];
+    if (state.klineHoverIdx >= 0) {
+      const hx = xAt(hi);
+      ctx.save();
+      ctx.strokeStyle = cssVar("--muted2", "#637792");
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath(); ctx.moveTo(hx, padT); ctx.lineTo(hx, vTop + volH); ctx.stroke();
+      ctx.restore();
+    }
+    const hud = $("klineHud");
+    if (hud && hb) {
+      hud.innerHTML = [
+        `<b>${esc(hb.date)}</b>`,
+        `O <b>${fmtVal(hb.open, "num2")}</b>`,
+        `H <b>${fmtVal(hb.high, "num2")}</b>`,
+        `L <b>${fmtVal(hb.low, "num2")}</b>`,
+        `C <b>${fmtVal(hb.close, "num2")}</b>`,
+        `量 <b>${fmtHkd(hb.volume)}</b>`,
+        `MA5 ${fmtVal(hb.ma5, "num2")}`,
+        `MA20 ${fmtVal(hb.ma20, "num2")}`,
+        `MA60 ${fmtVal(hb.ma60, "num2")}`,
+      ].join(" ");
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Command Palette (Ctrl+K / Cmd+K)
+  // ---------------------------------------------------------------------------
+  const TAB_LABELS = [
+    ["overview", "01 研究总览", "Overview"],
+    ["ablation", "02 策略与障碍", "Rules & Stops"],
+    ["oos", "03 样本外验证", "WF & Nested"],
+    ["tiers", "04 状态与分层", "Regime & Tiers"],
+    ["grids", "05 参数实验室", "MC / Touch / Grids"],
+    ["quality", "06 数据质量", "raw vs tr_verified"],
+    ["watchlist", "07 每日盯盘台账", "Watchlist & Paper"],
+    ["ops", "08 数据与任务", "Sync & Train"],
+    ["ai", "09 AI 模型与回踩", "ML Alpha & Pullback"],
+  ];
+
+  function collectCmdItems(query) {
+    const q = String(query || "").trim().toLowerCase();
+    const items = [];
+    TAB_LABELS.forEach(([id, title, sub]) => {
+      items.push({ group: "页面跳转", label: title, sub, run: () => activateTab(id) });
+    });
+    items.push({ group: "快捷操作", label: "切换亮 / 暗主题", sub: "Theme", run: () => applyTheme(document.documentElement.classList.contains("light") ? "dark" : "light") });
+    if (state.backendOnline) {
+      items.push({ group: "快捷操作", label: "秒级收盘扫描 + 更新台账", sub: "daily_scan_only", run: () => { activateTab("ops"); launchJob("daily_scan_only"); } });
+      items.push({ group: "快捷操作", label: "运行 AI 多头预测研究", sub: "run_ml_alpha", run: () => { activateTab("ops"); launchJob("run_ml_alpha"); } });
+    }
+    if (state.summaryMd) {
+      items.push({ group: "快捷操作", label: "打开研究摘要报告", sub: "surge_study_latest.md", run: () => $("summaryDialog")?.showModal() });
+    }
+
+    // Deduplicated stock universe from watchlist + ML signals + ledger
+    const seen = new Set();
+    const stockPool = [
+      ...getCandidateRows(),
+      ...(state.mlData["ml_latest_signals.csv"] || []),
+      ...(state.dailyData["paper_track_ledger.csv"] || []).slice(0, 200),
+    ];
+    stockPool.forEach((r) => {
+      const code = String(r.stock_code || "").padStart(5, "0");
+      if (!/^\d{5}$/.test(code) || seen.has(code)) return;
+      seen.add(code);
+      const enr = enrichRowWithFundamentals(r);
+      items.push({
+        group: "打开个股 K 线抽屉",
+        label: `${code} ${enr.name_zh || ""}`.trim(),
+        sub: enr.board || "HK",
+        run: () => openKlineDrawer(code, enr),
+      });
+    });
+
+    const filtered = q
+      ? items.filter((it) => `${it.label} ${it.sub} ${it.group}`.toLowerCase().includes(q))
+      : items;
+    return filtered.slice(0, 24);
+  }
+
+  function renderCmdList() {
+    const listEl = $("cmdList");
+    if (!listEl) return;
+    const items = state.cmdItems;
+    if (!items.length) {
+      listEl.innerHTML = `<div class="empty-note" style="margin:8px">未找到匹配项</div>`;
+      return;
+    }
+    let lastGroup = "";
+    const html = [];
+    items.forEach((it, idx) => {
+      if (it.group !== lastGroup) {
+        html.push(`<div class="cmd-group-label">${esc(it.group)}</div>`);
+        lastGroup = it.group;
+      }
+      html.push(`<button class="cmd-item ${idx === state.cmdSelectedIdx ? "selected" : ""}" data-cmd-idx="${idx}"><span>${esc(it.label)}</span><small>${esc(it.sub)}</small></button>`);
+    });
+    listEl.innerHTML = html.join("");
+    listEl.querySelectorAll("[data-cmd-idx]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.dataset.cmdIdx);
+        runCmdItem(idx);
+      });
+    });
+  }
+
+  function runCmdItem(idx) {
+    const item = state.cmdItems[idx];
+    if (!item) return;
+    $("cmdPalette")?.close();
+    item.run();
+  }
+
+  function openCmdPalette() {
+    const dlg = $("cmdPalette");
+    if (!dlg) return;
+    const inp = $("cmdInput");
+    if (inp) inp.value = "";
+    state.cmdItems = collectCmdItems("");
+    state.cmdSelectedIdx = 0;
+    renderCmdList();
+    if (!dlg.open) dlg.showModal();
+    setTimeout(() => inp?.focus(), 20);
+  }
+
+  // ---------------------------------------------------------------------------
   // Event wiring
   // ---------------------------------------------------------------------------
   function bindEvents() {
@@ -3104,6 +4034,76 @@
     document.querySelectorAll("[data-close]").forEach((b) => {
       b.addEventListener("click", () => $(b.dataset.close)?.close());
     });
+    $("topJobPill")?.addEventListener("click", () => activateTab("ops"));
+    $("cmdPaletteBtn")?.addEventListener("click", openCmdPalette);
+    $("cmdInput")?.addEventListener("input", (ev) => {
+      state.cmdItems = collectCmdItems(ev.target.value);
+      state.cmdSelectedIdx = 0;
+      renderCmdList();
+    });
+    $("cmdInput")?.addEventListener("keydown", (ev) => {
+      if (ev.key === "ArrowDown") {
+        ev.preventDefault();
+        if (state.cmdItems.length) {
+          state.cmdSelectedIdx = (state.cmdSelectedIdx + 1) % state.cmdItems.length;
+          renderCmdList();
+        }
+      } else if (ev.key === "ArrowUp") {
+        ev.preventDefault();
+        if (state.cmdItems.length) {
+          state.cmdSelectedIdx = (state.cmdSelectedIdx - 1 + state.cmdItems.length) % state.cmdItems.length;
+          renderCmdList();
+        }
+      } else if (ev.key === "Enter") {
+        ev.preventDefault();
+        runCmdItem(state.cmdSelectedIdx);
+      }
+    });
+
+    // Global keyboard shortcuts
+    window.addEventListener("keydown", (ev) => {
+      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "k") {
+        ev.preventDefault();
+        openCmdPalette();
+        return;
+      }
+      if (ev.key === "Escape") {
+        if ($("klineDrawer")?.classList.contains("open")) closeKlineDrawer();
+        return;
+      }
+      const tag = (document.activeElement?.tagName || "").toLowerCase();
+      if (tag === "input" || tag === "textarea" || tag === "select" || $("cmdPalette")?.open) return;
+      if (ev.key === "/") {
+        ev.preventDefault();
+        activateTab("watchlist");
+        setTimeout(() => $("searchCode")?.focus(), 20);
+        return;
+      }
+      const num = Number(ev.key);
+      if (num >= 1 && num <= 9) {
+        const pair = TAB_LABELS[num - 1];
+        if (pair) activateTab(pair[0]);
+      }
+    });
+
+    // K-Line Drawer events
+    $("klineCloseBtn")?.addEventListener("click", closeKlineDrawer);
+    $("klineBackdrop")?.addEventListener("click", closeKlineDrawer);
+    $("klineTfBtns")?.querySelectorAll("button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const days = Number(btn.dataset.days || 120);
+        state.klineDays = days;
+        $("klineTfBtns").querySelectorAll("button").forEach((b) => b.classList.toggle("active", b === btn));
+        if (state.klineCode) loadAndDrawKline(state.klineCode, days);
+      });
+    });
+    $("klineNoteSaveBtn")?.addEventListener("click", async () => {
+      if (!state.klineCode) return;
+      const val = ($("klineNoteInput")?.value || "").trim();
+      await saveNote(state.klineCode, val);
+      toast("备注已保存");
+    });
+
     $("summaryBtn")?.addEventListener("click", () => $("summaryDialog").showModal());
     $("themeBtn")?.addEventListener("click", () => {
       const next = document.documentElement.classList.contains("light") ? "dark" : "light";
@@ -3124,6 +4124,23 @@
     $("touchDirSelect")?.addEventListener("change", (ev) => {
       if (ev.target.value) loadTouchDirFromBackend(ev.target.value);
     });
+    $("mlDirSelect")?.addEventListener("change", (ev) => {
+      if (ev.target.value) loadMlDirFromBackend(ev.target.value);
+    });
+    $("pullbackDirSelect")?.addEventListener("change", (ev) => {
+      if (ev.target.value) loadPullbackDirFromBackend(ev.target.value);
+    });
+    $("opTargetBundle")?.addEventListener("change", (ev) => {
+      state.targetBundle = ev.target.value || "";
+    });
+    $("runMlQuickBtn")?.addEventListener("click", () => {
+      activateTab("ops");
+      launchJob("run_ml_alpha");
+    });
+    $("runPbQuickBtn")?.addEventListener("click", () => {
+      activateTab("ops");
+      launchJob("run_pullback_study");
+    });
     ["touchMatrixMode", "touchMatrixMetric"].forEach((id) => $(id)?.addEventListener("change", renderTouchStudy));
 
     // Recursive folder drag-and-drop
@@ -3140,7 +4157,7 @@
     $("regimeRuleFilter")?.addEventListener("change", renderTiers);
     ["gridAlgo", "gridMetric"].forEach((id) => $(id)?.addEventListener("change", renderGrids));
 
-    // Watchlist controls
+    // Watchlist controls (with 150ms debounce on text search)
     $("candidateSource")?.addEventListener("change", (ev) => {
       state.watchSource = ev.target.value;
       renderWatchlist();
@@ -3151,7 +4168,9 @@
         renderWatchlist();
       });
     });
-    ["searchCode", "boardFilter", "minAmount", "minVr", "minPersist", "maxRv20", "minDivYield", "maxPe", "maxPb", "minMcap", "maxMcap", "maxLot", "hideWarnings", "onlyProfitable"].forEach((id) => {
+    const debouncedWatch = debounce(renderWatchlist, 150);
+    $("searchCode")?.addEventListener("input", debouncedWatch);
+    ["boardFilter", "minAmount", "minVr", "minPersist", "maxRv20", "minDivYield", "maxPe", "maxPb", "minMcap", "maxMcap", "maxLot", "hideWarnings", "onlyProfitable"].forEach((id) => {
       $(id)?.addEventListener("input", renderWatchlist);
       $(id)?.addEventListener("change", renderWatchlist);
     });
@@ -3236,10 +4255,11 @@
         renderAutoPaper();
       });
     });
-    $("ledSearch")?.addEventListener("input", () => {
+    const debouncedLedSearch = debounce(() => {
       state.ledPage = 1;
       renderAutoPaper();
-    });
+    }, 150);
+    $("ledSearch")?.addEventListener("input", debouncedLedSearch);
     $("ledPrevBtn")?.addEventListener("click", () => {
       state.ledPage = Math.max(1, state.ledPage - 1);
       renderAutoPaper();
@@ -3252,7 +4272,7 @@
       ["ledRuleFilter", "ledModeFilter", "ledFreshFilter", "ledStatusFilter", "ledStartDate", "ledEndDate", "ledSearch"].forEach((id) => {
         if ($(id)) $(id).value = "";
       });
-      if ($("ledPageSize")) $("ledPageSize").value = "0";
+      if ($("ledPageSize")) $("ledPageSize").value = "100";
       state.ledPage = 1;
       renderAutoPaper();
     });
@@ -3270,7 +4290,7 @@
           profit_take_pct: Number(ptRaw),
           horizon: Number(hRaw),
           stop_loss_pct: slRaw === "" ? null : Number(slRaw),
-          dataset_version: $("opSyncDataset")?.value?.trim() || "",
+          dataset_version: currentTargetBundle(),
         });
         state.customEval = resp;
         state.ledPage = 1;
@@ -3287,10 +4307,8 @@
       }
     });
     $("customEvalResetBtn")?.addEventListener("click", () => {
-      state.customEval = null;
+      resetCustomEvalState();
       state.ledPage = 1;
-      $("customEvalResetBtn")?.classList.add("hidden");
-      if ($("customEvalStatus")) $("customEvalStatus").textContent = "已恢复各策略默认目标与止损（可随时重新填写如 5% / 5天）";
       renderAutoPaper();
     });
     $("exportPaper")?.addEventListener("click", () => {
@@ -3298,11 +4316,19 @@
       if (!rows.length) { toast("暂无手工台账数据"); return; }
       downloadCsv("manual_observations.csv", ["key", "observed_price", "spread_pct", "status", "note"], rows);
     });
-    $("clearPaper")?.addEventListener("click", () => {
+    $("clearPaper")?.addEventListener("click", async () => {
+      if (state.backendOnline) {
+        try {
+          await apiPost("/api/manual-paper/clear", {});
+        } catch (err) {
+          toast(`清空服务端台账失败: ${err.message}`);
+          return;
+        }
+      }
       state.manualObs = {};
       saveJsonStorage(STORAGE_MANUAL_KEY, {});
       renderManualPaper();
-      toast("已清空本地手工台账视图");
+      toast("已清空手工盘口观察台账");
     });
 
     // Ops & quick-action buttons
@@ -3313,7 +4339,7 @@
     $("backfill40Btn")?.addEventListener("click", () => {
       const days = Number($("backfillDaysSelect")?.value || 120);
       activateTab("ops");
-      launchJob("paper_track_backfill", { backfill_sessions: days });
+      launchJob("paper_track_backfill", { backfill_sessions: days, dataset_version: currentTargetBundle() });
     });
     $("refreshWorkspaceBtn")?.addEventListener("click", () => bootstrapBackend());
     document.querySelectorAll("[data-job]").forEach((btn) => {
@@ -3334,7 +4360,10 @@
     let rt;
     window.addEventListener("resize", () => {
       clearTimeout(rt);
-      rt = setTimeout(renderActiveTab, 120);
+      rt = setTimeout(() => {
+        renderActiveTab();
+        if ($("klineDrawer")?.classList.contains("open")) drawKlineChart();
+      }, 120);
     });
   }
 

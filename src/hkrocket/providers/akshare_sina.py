@@ -5,6 +5,7 @@ from datetime import date
 import pandas as pd
 
 from ..normalization import normalize_stock_code
+from .base import normalize_provider_adjustment
 
 
 class AkShareSinaProvider:
@@ -25,10 +26,11 @@ class AkShareSinaProvider:
     def get_daily_bars(
         self, stock_code: str, start_date: date, end_date: date, adjustment: str = ""
     ) -> pd.DataFrame:
+        _, wire_adj = normalize_provider_adjustment(adjustment)
         frame = self.ak.stock_hk_hist_sina(
             symbol=normalize_stock_code(stock_code),
             period="daily",
-            adjust=adjustment or "",
+            adjust=wire_adj,
         )
         if frame is None or frame.empty:
             return pd.DataFrame()

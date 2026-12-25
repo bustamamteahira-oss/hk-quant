@@ -17,6 +17,7 @@ from ..normalization import (
     is_hkd_currency,
     normalize_stock_code,
 )
+from ..providers.base import RateLimitError
 from ..providers.hkex_daily_quotations import (
     HKEXDailyQuotationsProvider,
     archive_version_sort_key,
@@ -309,6 +310,8 @@ def sync_sina_factors(
                     events = client.get_factors(code, raw_dir=settings.raw_dir)
                     if not events.empty:
                         summary["events_saved"] += store.save_corporate_actions(events)
+                except RateLimitError:
+                    raise
                 except Exception as exc:
                     LOG.warning("Failed to fetch Sina factors for %s: %s", code, exc)
                     summary["failed"] += 1
@@ -337,7 +340,7 @@ def _is_near_action(
     trade_date: date,
     action_dates: set[date],
     calendar: HKEXCalendar,
-    window_days: int = 4,
+    window_days: int = 12,
 ) -> bool:
     for ex_date in action_dates:
         if abs((trade_date - ex_date).days) <= window_days:
@@ -517,11 +520,11 @@ def reconcile_bars(
                 for rec in hkex.to_dict("records"):
                     hkex_map[(rec["stock_code"], rec["trade_date"])] = rec
 
-            ca_where = (
-                f"{meta_code_sql} AND action_type IN ('split', 'consolidation', 'dividend', 'bonus_or_rights', 'hfq_factor', 'qfq_factor')"
-                if meta_code_sql is not None
-                else "action_type IN ('split', 'consolidation', 'dividend', 'bonus_or_rights', 'hfq_factor', 'qfq_factor')"
+            ca_base = (
+                "action_type IN ('split', 'consolidation', 'dividend', 'bonus_or_rights', 'hfq_factor', 'qfq_factor') "
+                "AND NOT (action_type = 'bonus_or_rights' AND COALESCE(description, '') LIKE '%回购%')"
             )
+            ca_where = f"{meta_code_sql} AND {ca_base}" if meta_code_sql is not None else ca_base
             ca = store.query_df(
                 f"""
                 SELECT stock_code, ex_date, action_type, split_ratio
@@ -638,10 +641,12 @@ def reconcile_bars(
                 conflict_type = "corporate_action_boundary"
                 detail_parts.append(f"close_spread={close_spread:.4f} near recorded ex_date")
             elif zero_vol_present and pos_vol_present:
+                off_odd_f = _safe_float(official.get("odd_lot_volume")) if official is not None else None
+                off_high_f = _safe_float(official.get("high")) if official is not None else None
                 is_odd_lot_case = (
                     (board_lot > 0 and vol_max is not None and vol_max < board_lot)
                     or (amt_max is not None and amt_max < 100.0)
-                    or (official is not None and int(official.get("odd_lot_volume") or 0) > 0 and official.get("high") is None)
+                    or (official is not None and off_odd_f is not None and off_odd_f > 0 and off_high_f is None)
                 )
                 if is_odd_lot_case:
                     conflict_type = "odd_lot_or_sub50hkd_rounding"
@@ -754,7 +759,8 @@ def reconcile_bars(
                 primary_name = None
                 primary_row = None
                 selection_reason = ""
-                if norm_policy == "policy_v2" and conflict_type == "price_mismatch":
+                has_price_mismatch = close_spread is not None and close_spread > price_rel_tol
+                if norm_policy == "policy_v2" and has_price_mismatch:
                     hk_rec = by_provider.get("hkex_daily_quotations")
                     tc_rec = by_provider.get("tencent_finance")
                     if hk_rec is not None and (_is_valid_ohlc_row(hk_rec) or _is_nominal_outside_hl(hk_rec)):
@@ -766,7 +772,11 @@ def reconcile_bars(
                         primary_row = tc_rec
                         selection_reason = f"{norm_policy}:price_mismatch_prefer_tencent_finance"
 
-                confirmed_nominal_vs_range = conflict_type == "nominal_close_vs_trade_range"
+                confirmed_nominal_vs_range = (
+                    conflict_type == "nominal_close_vs_trade_range"
+                    and len(providers) >= 2
+                    and (close_spread is None or close_spread <= price_rel_tol)
+                )
                 if primary_row is None:
                     for candidate in _CANONICAL_PRIMARY_ORDER:
                         rec = by_provider.get(candidate)
@@ -874,10 +884,13 @@ def reconcile_bars(
                 is_zero_trade = bool(
                     (sel_vol == 0) and (sel_amt is None or sel_amt == 0.0)
                 )
+                off_odd_num = _safe_float(official.get("odd_lot_volume")) if official is not None else None
+                off_high_num = _safe_float(official.get("high")) if official is not None else None
                 is_odd_lot_only = bool(
                     official is not None
-                    and int(official.get("odd_lot_volume") or 0) > 0
-                    and official.get("high") is None
+                    and off_odd_num is not None
+                    and off_odd_num > 0
+                    and off_high_num is None
                 ) or bool(
                     board_lot > 0
                     and sel_vol is not None

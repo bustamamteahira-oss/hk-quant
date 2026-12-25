@@ -98,13 +98,15 @@ def compute_triple_barrier_for_security(
     cal = calendar if calendar is not None else HKEXCalendar()
     price_basis, complete_status = price_basis_label(adjustment_type)
 
-    df = bars.sort_values("trade_date").reset_index(drop=True)
+    df = bars.copy()
+    df["_parsed_td"] = pd.to_datetime(df["trade_date"], errors="coerce").dt.date
+    df = df.dropna(subset=["_parsed_td"]).sort_values("_parsed_td").reset_index(drop=True)
+    if df.empty:
+        return pd.DataFrame(columns=TRIPLE_BARRIER_COLUMNS)
     n_rows = len(df)
     codes = df["stock_code"].astype(str).to_numpy()
-    date_values = pd.to_datetime(df["trade_date"], errors="coerce").dt.date.to_numpy()
-    valid_dates = [d for d in date_values if d is not None and not pd.isna(d)]
-    if not valid_dates:
-        return pd.DataFrame(columns=TRIPLE_BARRIER_COLUMNS)
+    date_values = df["_parsed_td"].to_numpy()
+    valid_dates = date_values.tolist()
 
     if len(set(valid_dates)) != len(valid_dates):
         seen: set[object] = set()
@@ -127,15 +129,9 @@ def compute_triple_barrier_for_security(
     closes = _numeric_array(df["close"])
     volumes = _numeric_array(df["volume"])
 
-    sidx_arr = np.full(n_rows, -10**9, dtype="int64")
-    date_valid_mask = np.zeros(n_rows, dtype=bool)
-    for i, d in enumerate(date_values):
-        if d is None or pd.isna(d):
-            continue
-        date_valid_mask[i] = True
-        sidx_arr[i] = int(date_to_sidx[d])
-
-    max_sidx = int(sidx_arr[date_valid_mask].max()) if date_valid_mask.any() else -10**9
+    sidx_arr = np.array([int(date_to_sidx[d]) for d in date_values], dtype="int64")
+    date_valid_mask = np.ones(n_rows, dtype=bool)
+    max_sidx = int(sidx_arr.max())
     outputs: list[pd.DataFrame] = []
 
     for horizon in sorted({int(v) for v in horizons}):
@@ -190,7 +186,7 @@ def compute_triple_barrier_for_security(
                 continue
 
             if not (np.isfinite(e_price) and e_price > 0 and np.isfinite(e_vol) and e_vol > 0):
-                entry_timings[i] = "gap_entry"
+                entry_timings[i] = "invalid_entry_data"
                 statuses[i] = "entry_not_tradable_or_invalid"
                 continue
 

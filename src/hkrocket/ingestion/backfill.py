@@ -74,6 +74,10 @@ def backfill_bars(
     """
     source = normalize_source_name(source)
     end_date = end_date or hong_kong_today()
+    cal = HKEXCalendar()
+    if start_date < date(2007, 1, 2) and not cal.is_authoritative_range(start_date, start_date):
+        LOG.info("Clamping start_date %s to XHKG authoritative start 2007-01-02", start_date)
+        start_date = date(2007, 1, 2)
     if codes_file is not None and limit is not None:
         raise ValueError("--limit cannot be combined with --codes-file")
     with DuckDBStore(settings.db_path, settings.raw_dir) as store:
@@ -90,7 +94,7 @@ def backfill_bars(
     if limit is not None:
         codes = codes[:limit]
 
-    sessions = HKEXCalendar().sessions_in_range(start_date, end_date, allow_approx=False)
+    sessions = cal.sessions_in_range(start_date, end_date, allow_approx=False)
     expected_first = sessions[0] if sessions else start_date
     expected_last = sessions[-1] if sessions else end_date
     completed_cap = completed_hk_date()
@@ -200,7 +204,7 @@ def backfill_bars(
                     ):
                         counts["skipped"] += 1
                         continue
-                if not retry_failed and status in {"failed", "rate_limited"}:
+                if not force and not retry_failed and status in {"failed", "rate_limited"}:
                     counts["skipped"] += 1
                     continue
                 try:
@@ -295,13 +299,15 @@ def update_daily(settings: Settings, source: str = "auto", lookback_days: int = 
     provider = make_provider(source)
     try:
         with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+            latest_map = store.latest_bar_dates_map(provider.name, adjustment_type)
             for index, code in enumerate(codes, start=1):
-                latest = store.latest_bar_date(code, provider.name, adjustment_type)
+                latest = latest_map.get(code)
                 start = max(start_floor, latest - timedelta(days=lookback_days)) if latest else start_floor
                 try:
                     rows = fetch_and_store_one(
                         settings, source, code, start, today, settings.adjustment,
                         provider=provider, store=store,
+                        version_on_raw_sha_change=False,
                     )
                     counts["success" if rows else "no_data"] += 1
                     counts["rows"] += rows

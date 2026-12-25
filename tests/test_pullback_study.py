@@ -407,3 +407,54 @@ def test_pullback_post_exit_gap_hv_down_support_break_and_zero_vol_exclusion() -
     assert np.isclose(vol_ma20[21], 1000.0, atol=1e-9), "Once 15/20 prev bars are positive, mean must ignore zeros"
 
 
+def test_pullback_mode_b_no_intraday_close_lookahead_and_bad_bar_after_exit() -> None:
+    code_id, sidx, opens, highs, lows, closes, vols, amts, brk_levels, atr14, pre20 = _base_arrays()
+    # brk_lvl = 10.0, limit_px = 10.05, trig_px(baseline) = 10.05, ATR = 0.40 -> support_floor = 9.80.
+    mode_b = EntryModeSpec("B", "B", "limit_retest", fill_scenario="baseline", max_wait=5)
+
+    # 1a) Bar 1 opens >= support_floor (10.20), low=9.40 <= close=9.50 < support_floor=9.80 <= limit_px=10.05.
+    #     Causally, the resting limit fills intraday BEFORE close; it MUST NOT peek at bar 1 close to cancel!
+    opens_b = opens.copy()
+    highs_b = highs.copy()
+    lows_b = lows.copy()
+    closes_b = closes.copy()
+    opens_b[1], highs_b[1], lows_b[1], closes_b[1] = 10.20, 10.30, 9.40, 9.50
+    opens_b[2], highs_b[2], lows_b[2], closes_b[2] = 9.60, 10.40, 9.55, 10.20
+    st_b, res_b = _simulate_single_entry(
+        code_id, sidx, opens_b, highs_b, lows_b, closes_b, vols, amts, brk_levels, atr14, pre20,
+        0, mode_b, horizon=3, profit_take=0.15, stop_loss=-0.15,
+    )
+    assert st_b == "filled" and res_b is not None
+    assert res_b["wait_sessions"] == 1.0
+    # fill_pos=1, fill_px=10.05; holding window ends on bar 4 (high=12.5 >= 11.5575 -> PT +15%)
+    # and fill-day low=9.40 sets mae_until_exit = 9.40 / 10.05 - 1.0, proving fill_px == 10.05.
+    assert np.isclose(res_b["gross_return"], 0.15, atol=1e-9)
+    assert np.isclose(res_b["mae_until_exit"], 9.40 / 10.05 - 1.0, atol=1e-9)
+    assert np.isclose(res_b["pullback_depth"], (10.6 - 9.40) / 10.6, atol=1e-9)
+
+    # 1b) If bar 1 OPENS below support_floor (9.70 < 9.80), cancel causally BEFORE fill.
+    opens_gap = opens.copy()
+    lows_gap = lows.copy()
+    opens_gap[1], lows_gap[1] = 9.70, 9.60
+    st_gap, _ = _simulate_single_entry(
+        code_id, sidx, opens_gap, highs, lows_gap, closes, vols, amts, brk_levels, atr14, pre20,
+        0, mode_b, horizon=3, profit_take=0.15, stop_loss=-0.15,
+    )
+    assert st_gap == "cancelled_gap_below_support"
+
+    # 2) Clean PT hit on holding day 1, followed by zero-volume bad bar on holding day 2 ->
+    #    MUST keep filled trade and mark full_window_status == 'bad_bar_after_exit'.
+    opens_pt = opens.copy()
+    highs_pt = highs.copy()
+    lows_pt = lows.copy()
+    closes_pt = closes.copy()
+    vols_bad = vols.copy()
+    opens_pt[1], highs_pt[1], lows_pt[1], closes_pt[1] = 10.0, 12.0, 9.9, 11.6
+    vols_bad[2] = 0.0
+    st_bb, res_bb = _simulate_single_entry(
+        code_id, sidx, opens_pt, highs_pt, lows_pt, closes_pt, vols_bad, amts, brk_levels, atr14, pre20,
+        0, EntryModeSpec("A", "A", "chase_open", max_wait=1), horizon=3, profit_take=0.15, stop_loss=-0.15,
+    )
+    assert st_bb == "filled" and res_bb is not None
+    assert np.isclose(res_bb["gross_return"], 0.15, atol=1e-9)
+    assert res_bb["full_window_status"] == "bad_bar_after_exit"

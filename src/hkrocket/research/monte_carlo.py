@@ -153,8 +153,12 @@ def _paired_moving_block_bootstrap_diff(
         boot_bs += tail_bs[t_starts]
         boot_bc += tail_bc[t_starts]
 
+    s_active_days = int((strat_cnt_by_day > 0.0).sum())
+    if s_active_days < 5:
+        return (np.nan, np.nan, np.nan, np.nan)
     valid = (boot_sc > 0.0) & (boot_bc > 0.0)
-    if valid.sum() < 5:
+    min_valid = max(5, int(math.ceil(0.80 * n_boot)))
+    if valid.sum() < min_valid:
         return (np.nan, np.nan, np.nan, np.nan)
     diffs = (boot_ss[valid] / boot_sc[valid]) - (boot_bs[valid] / boot_bc[valid])
     se = float(np.std(diffs, ddof=1)) if len(diffs) > 1 else np.nan
@@ -313,10 +317,17 @@ def sample_signal_configs(
                 cfg[k] = 0
             elif k == "regime_filter" and rng.random() < 0.45:
                 cfg[k] = "none"
-            elif k == "clean_only" and rng.random() < 0.65:
-                cfg[k] = False
+            elif k == "clean_only":
+                cfg[k] = bool(rng.random() < 0.35)
             else:
-                non_off = [c for c in choices if c not in (None, "none", 0, False)] if k in (optional_off_keys | {"breakout_mode", "persist_5d_min", "regime_filter"}) else list(choices)
+                if k in optional_off_keys:
+                    non_off = [c for c in choices if c is not None]
+                elif k in ("breakout_mode", "regime_filter"):
+                    non_off = [c for c in choices if c != "none"]
+                elif k == "persist_5d_min":
+                    non_off = [c for c in choices if c != 0]
+                else:
+                    non_off = list(choices)
                 cfg[k] = non_off[int(rng.integers(0, len(non_off)))]
         # Keep configurations economically meaningful: require at least one volume/amount/price trigger.
         if cfg["vr_min"] is None and cfg["ar_min"] is None and cfg["breakout_mode"] == "none":
@@ -733,6 +744,8 @@ def run_monte_carlo_search(
             avg_exc = float(np.mean(sig_exc_vals))
             is_pos = 1.0 if avg_exc > 0.0 else 0.0
             for k in SIGNAL_PARAM_SPACE:
+                if k in ("lookback", "vr_mode") and scfg["vr_min"] is None:
+                    continue
                 pkey = (k, "None" if scfg[k] is None else str(scfg[k]))
                 acc = param_stats.get(pkey)
                 if acc is None:
@@ -929,17 +942,21 @@ def run_monte_carlo_search(
 
         # Unified Stage 2 selection criterion: MATCHED (z_hkd, active_days_min) cooldown-deduplicated baseline!
         # Wide-baseline flags are retained separately for reference.
+        scope_tr = "matched" if (np.isfinite(tr_mb_mean) and int(mb["tr_n"]) >= 2) else "unavailable"
+        scope_va = "matched" if (np.isfinite(va_mb_mean) and int(mb["va_n"]) >= 2) else "unavailable"
+        scope_te = "matched" if (np.isfinite(te_mb_mean) and int(mb["te_n"]) >= 2) else "unavailable"
         wide_tv_pos = (
             np.isfinite(tr_s["excess_gross"]) and tr_s["excess_gross"] > 0
             and np.isfinite(va_s["excess_gross"]) and va_s["excess_gross"] > 0
         )
         wide_passes_mt = bool(np.isfinite(tr_s["t_stat_excess"]) and tr_s["t_stat_excess"] >= mt_bar)
         tv_pos = (
-            np.isfinite(tr_mexc) and tr_mexc > 0
+            scope_tr == "matched" and scope_va == "matched"
+            and np.isfinite(tr_mexc) and tr_mexc > 0
             and np.isfinite(va_mexc) and va_mexc > 0
         )
-        all_pos = bool(tv_pos and np.isfinite(te_mexc) and te_mexc > 0)
-        passes_mt = bool(np.isfinite(tr_mt_z) and tr_mt_z >= mt_bar)
+        all_pos = bool(tv_pos and scope_te == "matched" and np.isfinite(te_mexc) and te_mexc > 0)
+        passes_mt = bool(scope_tr == "matched" and np.isfinite(tr_mt_z) and tr_mt_z >= mt_bar)
         retention = (
             float(te_s["gross_mean"] / tr_s["gross_mean"])
             if (np.isfinite(tr_s["gross_mean"]) and tr_s["gross_mean"] > 0.001 and np.isfinite(te_s["gross_mean"]))
@@ -948,6 +965,9 @@ def run_monte_carlo_search(
 
         top_rows.append({
             "source_tag": source_tag,
+            "baseline_scope_train": scope_tr,
+            "baseline_scope_val": scope_va,
+            "baseline_scope_test": scope_te,
             "exit_label": ecfg["label"],
             "horizon": ecfg["horizon"],
             "profit_take": ecfg["profit_take"],

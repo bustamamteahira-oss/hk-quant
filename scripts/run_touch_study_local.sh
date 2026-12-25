@@ -23,8 +23,9 @@ if [ -z "${BUNDLE_DIR:-}" ]; then
   BUNDLE_DIR="$(dirname "${LATEST_MANIFEST}")"
 fi
 
-BASE_OUT="reports/touch_study_$(TZ=Asia/Hong_Kong date +%Y%m%d)"
-OUTPUT_DIR="${OUTPUT_DIR:-${BASE_OUT}}"
+DEFAULT_OUT="reports/touch_study_$(TZ=Asia/Hong_Kong date +%Y%m%d)"
+BASE_OUT="${OUTPUT_DIR:-${DEFAULT_OUT}}"
+OUTPUT_DIR="${BASE_OUT}"
 if [ -d "${OUTPUT_DIR}" ] && [ "${OVERWRITE:-0}" != "1" ]; then
   IDX=2
   while [ -d "${BASE_OUT}_${IDX}" ]; do

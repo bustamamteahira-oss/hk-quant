@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from datetime import date, timedelta
 from functools import lru_cache
 
@@ -18,6 +18,12 @@ def _load_xhkg_calendar():
     import exchange_calendars as xcals
 
     return xcals.get_calendar(EXCHANGE_CODE)
+
+
+@lru_cache(maxsize=1)
+def get_hkex_calendar() -> "HKEXCalendar":
+    """Return a cached singleton HKEXCalendar instance."""
+    return HKEXCalendar()
 
 
 class HKEXCalendar:
@@ -82,6 +88,10 @@ class HKEXCalendar:
     def _global_session_index(self, day: date) -> int:
         if day in self._session_to_index:
             return self._session_to_index[day]
+        if self.is_authoritative_date(day):
+            raise ValueError(f"{day} is not an XHKG trading session")
+        if day.weekday() >= 5:
+            raise ValueError(f"{day} is a weekend and not a trading session")
         if day < self._first_session:
             return -len(pd.bdate_range(day, self._first_session - timedelta(days=1)))
         return len(self._all_sessions) - 1 + len(
@@ -99,8 +109,8 @@ class HKEXCalendar:
             idx = self._session_to_index[first_day]
             if idx > 0:
                 return self._all_sessions[idx - 1]
-            if not allow_approx:
-                return None
+            # At exact authoritative horizon edge, return None rather than guessing a holiday.
+            return None
         if not allow_approx:
             return None
         prev_day = first_day - timedelta(days=1)
@@ -115,8 +125,8 @@ class HKEXCalendar:
             idx = self._session_to_index[last_day]
             if idx + 1 < len(self._all_sessions):
                 return self._all_sessions[idx + 1]
-            if not allow_approx:
-                return None
+            # At exact authoritative horizon edge, return None rather than guessing a holiday.
+            return None
         if not allow_approx:
             return None
         next_day = last_day + timedelta(days=1)
@@ -141,10 +151,9 @@ class HKEXCalendar:
         mid_start = max(start_date, self._first_session)
         mid_end = min(end_date, self._last_session)
         if mid_start <= mid_end:
-            idx = self._cal.sessions_in_range(
-                pd.Timestamp(mid_start), pd.Timestamp(mid_end)
-            )
-            sessions.extend(ts.date() for ts in idx)
+            lo = bisect_left(self._all_sessions, mid_start)
+            hi = bisect_right(self._all_sessions, mid_end)
+            sessions.extend(self._all_sessions[lo:hi])
 
         if end_date > self._last_session:
             post_start = max(start_date, self._last_session + timedelta(days=1))

@@ -25,7 +25,7 @@ from .surge_study import (
 
 LOG = logging.getLogger(__name__)
 
-PULLBACK_SCHEMA_VERSION = "pullback_study_v2_3_reclaim_audited"
+PULLBACK_SCHEMA_VERSION = "pullback_study_v2_4_causal_limit_audited"
 MAX_WAIT_COHORT = 8
 ATR_WINDOW = 14
 ATR_MIN_PERIODS = 10
@@ -67,9 +67,9 @@ class EntryModeSpec:
 
 DEFAULT_ENTRY_MODES: tuple[EntryModeSpec, ...] = (
     EntryModeSpec("A_chase_t1_open", "A·次日开盘追入(基准)", "chase_open", max_wait=1),
-    EntryModeSpec("B_retest_limit_cons", "B·回踩突破位限价(保守·假设成交区间)", "limit_retest", fill_scenario="conservative"),
-    EntryModeSpec("B_retest_limit_base", "B·回踩突破位限价(基准·假设成交区间)", "limit_retest", fill_scenario="base"),
-    EntryModeSpec("B_retest_limit_opt", "B·回踩突破位限价(乐观·接近限价代理成交，非实际限价成交率)", "limit_retest", fill_scenario="optimistic"),
+    EntryModeSpec("B_retest_limit_cons", "B·回踩锚位限价(保守·假设成交区间)", "limit_retest", fill_scenario="conservative"),
+    EntryModeSpec("B_retest_limit_base", "B·回踩锚位限价(基准·假设成交区间)", "limit_retest", fill_scenario="base"),
+    EntryModeSpec("B_retest_limit_opt", "B·回踩锚位限价(乐观·接近限价代理成交，钳制在日内区间)", "limit_retest", fill_scenario="optimistic"),
     EntryModeSpec("C_dryup_reclaim_fixed", "C·缩量回踩+收复确认+次日开盘(固定止损)", "dryup_reclaim", structural_stop=False),
     EntryModeSpec("C_dryup_reclaim_struct", "C·缩量回踩+收复确认+次日开盘(结构止损)", "dryup_reclaim", structural_stop=True),
     EntryModeSpec("D_dryup_no_confirm", "D·缩量回踩未确认+次日开盘(消融对照)", "dryup_no_confirm"),
@@ -78,7 +78,7 @@ DEFAULT_ENTRY_MODES: tuple[EntryModeSpec, ...] = (
 
 PULLBACK_RULE_SPECS: tuple[dict[str, Any], ...] = (
     {"rule": "TOUCH_10D_P15_VR5_P3", "label_zh": "10天冲+15%", "horizon": 10, "profit_take": 0.15, "stop_loss": -0.15, "level_col": "high_max_40_prev"},
-    {"rule": "TOUCH_15D_P15_VR4_P4", "label_zh": "15天冲+15%", "horizon": 15, "profit_take": 0.15, "stop_loss": -0.15, "level_col": "high_max_20_prev"},
+    {"rule": "TOUCH_15D_P15_VR4_P4", "label_zh": "15天冲+15%", "horizon": 15, "profit_take": 0.15, "stop_loss": -0.15, "level_col": "signal_mid"},
     {"rule": "TOUCH_15D_P30_VR5_P4", "label_zh": "15天冲+30%", "horizon": 15, "profit_take": 0.30, "stop_loss": -0.15, "level_col": "high_max_40_prev"},
     {"rule": "G_HYBRID_FRESH_IGNITION", "label_zh": "20天混合启动(G)", "horizon": 20, "profit_take": 0.30, "stop_loss": -0.15, "level_col": "high_max_40_prev"},
     {"rule": "G_DUAL_RV6_H30_P50_S20", "label_zh": "30天冷静启动(G+环境+低波)", "horizon": 30, "profit_take": 0.50, "stop_loss": -0.20, "level_col": "high_max_40_prev"},
@@ -111,51 +111,54 @@ def _compute_causal_structural_arrays(
     vols: np.ndarray,
     opens: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Compute strictly causal ``atr_14`` (min 10/14 valid OHLC TRs) and ``vol_mean_20_prev`` (min 15/20 positive vols)."""
+    """Vectorized strictly causal ``atr_14`` (min 10/14 positive-vol valid OHLC TRs) and ``vol_mean_20_prev``."""
     n = len(code_id)
-    atr14 = np.full(n, np.nan, dtype="float64")
-    vol_ma20_prev = np.full(n, np.nan, dtype="float64")
-    tr = np.full(n, np.nan, dtype="float64")
-    for i in range(n):
-        if opens is not None:
-            ok_cur = _ohlc_valid_positive(float(opens[i]), float(highs[i]), float(lows[i]), float(closes[i]))
-        else:
-            ok_cur = np.isfinite(highs[i]) and np.isfinite(lows[i]) and np.isfinite(closes[i]) and lows[i] > 0 and highs[i] >= lows[i] and lows[i] <= closes[i] <= highs[i]
-        if ok_cur:
-            prev_ok = (
-                i > 0 and code_id[i - 1] == code_id[i] and sidx[i] == sidx[i - 1] + 1
-                and (
-                    _ohlc_valid_positive(float(opens[i - 1]), float(highs[i - 1]), float(lows[i - 1]), float(closes[i - 1]))
-                    if opens is not None
-                    else (
-                        np.isfinite(highs[i - 1]) and np.isfinite(lows[i - 1]) and np.isfinite(closes[i - 1])
-                        and lows[i - 1] > 0 and highs[i - 1] >= lows[i - 1] and lows[i - 1] <= closes[i - 1] <= highs[i - 1]
-                    )
-                )
-            )
-            if prev_ok:
-                pc = closes[i - 1]
-                tr[i] = max(highs[i] - lows[i], abs(highs[i] - pc), abs(lows[i] - pc))
-            else:
-                tr[i] = highs[i] - lows[i]
+    if n == 0:
+        return np.array([], dtype="float64"), np.array([], dtype="float64")
 
-    clean_vols = np.where(np.isfinite(vols) & (vols > 0.0), vols, np.nan)
-    s = pd.DataFrame({"c": code_id, "s": sidx, "tr": tr, "v": clean_vols})
-    for _, grp in s.groupby("c", sort=False):
-        idx = grp.index.to_numpy()
-        g_s = grp["s"].to_numpy(dtype="int64")
-        g_tr = grp["tr"].to_numpy(dtype="float64")
-        g_v = grp["v"].to_numpy(dtype="float64")
-        tr_ser = pd.Series(g_tr)
-        v_ser = pd.Series(g_v)
-        s_ser = pd.Series(g_s)
-        atr_vals = tr_ser.rolling(ATR_WINDOW, min_periods=ATR_MIN_PERIODS).mean().to_numpy(dtype="float64")
-        atr_ok = (s_ser - s_ser.shift(ATR_WINDOW - 1)).to_numpy(dtype="float64") == float(ATR_WINDOW - 1)
-        atr14[idx] = np.where(atr_ok, atr_vals, np.nan)
+    pos_vol = np.isfinite(vols) & (vols > 0.0)
+    if opens is not None:
+        ok_cur = (
+            np.isfinite(opens) & np.isfinite(highs) & np.isfinite(lows) & np.isfinite(closes)
+            & (opens > 0.0) & (highs > 0.0) & (lows > 0.0) & (closes > 0.0)
+            & (highs >= lows) & (highs >= np.maximum(opens, closes)) & (lows <= np.minimum(opens, closes))
+            & pos_vol
+        )
+    else:
+        ok_cur = (
+            np.isfinite(highs) & np.isfinite(lows) & np.isfinite(closes)
+            & (lows > 0.0) & (highs >= lows) & (lows <= closes) & (closes <= highs)
+            & pos_vol
+        )
 
-        v_prev = v_ser.shift(1).rolling(VOL20_WINDOW, min_periods=VOL20_MIN_PERIODS).mean().to_numpy(dtype="float64")
-        v_ok = (s_ser - s_ser.shift(VOL20_WINDOW)).to_numpy(dtype="float64") == float(VOL20_WINDOW)
-        vol_ma20_prev[idx] = np.where(v_ok, v_prev, np.nan)
+    same_prev = np.zeros(n, dtype=bool)
+    prev_ok = np.zeros(n, dtype=bool)
+    if n > 1:
+        same_prev[1:] = (code_id[1:] == code_id[:-1]) & (sidx[1:] == sidx[:-1] + 1)
+        prev_ok[1:] = same_prev[1:] & ok_cur[:-1]
+
+    hl = highs - lows
+    tr = np.where(ok_cur, hl, np.nan)
+    if n > 1:
+        pc = closes[:-1]
+        tr_adj = np.maximum(hl[1:], np.maximum(np.abs(highs[1:] - pc), np.abs(lows[1:] - pc)))
+        use_adj = ok_cur[1:] & prev_ok[1:]
+        tr[1:] = np.where(use_adj, tr_adj, tr[1:])
+
+    clean_vols = np.where(pos_vol, vols, np.nan)
+    df = pd.DataFrame({"c": code_id, "s": sidx, "tr": tr, "v": clean_vols})
+    g = df.groupby("c", sort=False)
+
+    atr_vals = g["tr"].rolling(ATR_WINDOW, min_periods=ATR_MIN_PERIODS).mean().reset_index(level=0, drop=True).to_numpy(dtype="float64")
+    s_shift_atr = g["s"].shift(ATR_WINDOW - 1).to_numpy(dtype="float64")
+    atr_ok = (sidx.astype("float64") - s_shift_atr) == float(ATR_WINDOW - 1)
+    atr14 = np.where(atr_ok, atr_vals, np.nan)
+
+    v_prev = g["v"].shift(1)
+    v_roll = v_prev.groupby(df["c"], sort=False).rolling(VOL20_WINDOW, min_periods=VOL20_MIN_PERIODS).mean().reset_index(level=0, drop=True).to_numpy(dtype="float64")
+    s_shift_v = g["s"].shift(VOL20_WINDOW).to_numpy(dtype="float64")
+    v_ok = (sidx.astype("float64") - s_shift_v) == float(VOL20_WINDOW)
+    vol_ma20_prev = np.where(v_ok, v_roll, np.nan)
     return atr14, vol_ma20_prev
 
 
@@ -297,9 +300,10 @@ def _simulate_single_entry(
         wait_s = 1
         entry_gap_after_confirm = float(opens[p] / sig_close - 1.0)
     elif spec.kind == "limit_retest":
-        # Passive assumed-fill sensitivity proxy around breakout level (NOT guaranteed real fills!).
-        # Note: in "optimistic" mode trig_px = limit_px * 1.005 (> limit_px) — an optimistic near-limit
-        # proxy assumption, NOT a literal limit-order touch trigger.
+        # Causal assumed-fill sensitivity proxy around anchor level (NOT guaranteed real fills!).
+        # Order of events on bar p: (1) open gap below support cancels BEFORE fill,
+        # (2) intraday touch fills clamped inside [low, open], (3) ONLY unfilled orders
+        # cancel on closing below support_floor (prevents intraday-close lookahead!).
         limit_px = brk_lvl * 1.005
         trig_mult = 0.995 if spec.fill_scenario == "conservative" else (1.005 if spec.fill_scenario == "optimistic" else 1.000)
         trig_px = limit_px * trig_mult
@@ -309,10 +313,10 @@ def _simulate_single_entry(
                 return _ret("gap_or_bad")
             if not _bar_valid_tradable(opens[p], highs[p], lows[p], closes[p], vols[p]):
                 return _ret("gap_or_bad")
-            if closes[p] < support_floor:
-                return _ret("cancelled_support_break")
+            if opens[p] < support_floor:
+                return _ret("cancelled_gap_below_support")
             if lows[p] <= trig_px:
-                fill_px = float(min(opens[p], limit_px))
+                fill_px = float(min(opens[p], max(limit_px, lows[p])))
                 if fill_px < support_floor:
                     return _ret("cancelled_gap_below_support")
                 fill_pos = p
@@ -322,6 +326,8 @@ def _simulate_single_entry(
                 pb_vol_vs_sig = float(vols[p] / sig_vol)
                 pb_vol_vs_pre20 = float(vols[p] / pre_vol20) if np.isfinite(pre_vol20) else np.nan
                 break
+            if closes[p] < support_floor:
+                return _ret("cancelled_support_break")
         if fill_pos < 0:
             return _ret("unfilled")
     elif spec.kind in ("dryup_reclaim", "dryup_no_confirm"):
@@ -467,13 +473,22 @@ def _simulate_single_entry(
         hi_r0 = float(highs[fill_pos] / fill_px - 1.0)
         mae_full = min(mae_full, lo_r0)
         mfe_full = max(mfe_full, hi_r0)
-        if lows[fill_pos] <= lower:
+        hit_dn0 = lows[fill_pos] <= lower
+        hit_up0 = highs[fill_pos] >= upper
+        if hit_dn0 and hit_up0:
+            outcome = OUTCOME_AMBIGUOUS
+            gret = eff_sl
+            mae_until = min(mae_until, eff_sl)
+            exit_ambig = True
+        elif hit_dn0:
             outcome = OUTCOME_LOWER_HIT
             gret = eff_sl
             mae_until = min(mae_until, eff_sl)
             exit_ambig = bool(hi_r0 > mfe_until or lo_r0 < mae_until)
         else:
             mae_until = min(mae_until, lo_r0)
+            if hit_up0:
+                exit_ambig = True
 
     for k in range(start_offset, end_offset + 1):
         pk = fill_pos + k
@@ -630,6 +645,11 @@ def run_pullback_study(
     closes = pd.to_numeric(panel["tr_close"], errors="coerce").to_numpy(dtype="float64")
     vols = pd.to_numeric(panel["volume"], errors="coerce").to_numpy(dtype="float64")
     amts = pd.to_numeric(panel["amount"], errors="coerce").to_numpy(dtype="float64")
+    signal_mid = np.where(
+        np.isfinite(opens) & np.isfinite(closes) & (opens > 0.0) & (closes > 0.0),
+        0.5 * (opens + closes),
+        np.nan,
+    )
 
     atr14_arr, vol_ma20_prev_arr = _compute_causal_structural_arrays(code_id, sidx, highs, lows, closes, vols, opens=opens)
 
@@ -648,11 +668,12 @@ def run_pullback_study(
         rname = str(rspec["rule"])
         horizon = int(rspec["horizon"])
         lvl_col = str(rspec["level_col"])
-        brk_levels = (
-            pd.to_numeric(panel[lvl_col], errors="coerce").to_numpy(dtype="float64")
-            if lvl_col in panel.columns
-            else np.full(len(panel), np.nan, dtype="float64")
-        )
+        if lvl_col == "signal_mid":
+            brk_levels = signal_mid
+        elif lvl_col in panel.columns:
+            brk_levels = pd.to_numeric(panel[lvl_col], errors="coerce").to_numpy(dtype="float64")
+        else:
+            brk_levels = np.full(len(panel), np.nan, dtype="float64")
         dedup_m = deduplicate_causal_mask(code_id, sidx, rule_masks[rname], cooldown_sessions=cooldown_sessions)
         sig_idx_all = np.flatnonzero(dedup_m)
 
@@ -840,16 +861,16 @@ def run_pullback_study(
         return f"{float(v) * 100:+.2f}%" if signed else f"{float(v) * 100:.1f}%"
 
     md = [
-        "# 放量突破 vs 缩量回踩确认入场 对照研究报告（v2.3 · 审计闭环版）",
+        "# 放量突破 vs 缩量回踩确认入场 对照研究报告（v2.4 · 因果限价与锚位审计版）",
         "",
         f"- 数据包：`{bname}` (`{policy_ver}` / `{summary['code_commit']}`) | 耗时：**{elapsed}s** | 去重冷却：`{cooldown_sessions}` 交易日",
         f"- **严格同队列（Common Cohort）**：所有入场模式 A/B/C/D/E 使用完全相同的 `(rule, split)` 原始信号集合（统一预留 `max_wait={MAX_WAIT_COHORT} + 1 + horizon`）。",
-        f"- 结构参考覆盖规则：ATR 须满足连续 `XHKG` 14 日内至少 **{ATR_MIN_PERIODS}** 根完整合法 OHLC（`low <= O/C <= high`）；前 20 日均量须满足连续 20 日内至少 **{VOL20_MIN_PERIODS}** 根有效**正成交量**（排除零成交日）。",
+        f"- 结构参考覆盖规则：ATR 须满足连续 `XHKG` 14 日内至少 **{ATR_MIN_PERIODS}** 根完整合法**正成交量** OHLC（`low <= O/C <= high`）；前 20 日均量须满足连续 20 日内至少 **{VOL20_MIN_PERIODS}** 根有效**正成交量**（排除零成交日）。",
         f"- 时间切分（严格 Purge，不做自动 Test 选优）：训练截止 `{train_end}` | 验证 `{val_start} ~ {val_end}` | 测试 `{test_start}+`",
         "- **口径与风险提醒**：",
         "  1. `fill_rate_valid` 与 `opportunity_adjusted_event_mean` 的分母均为 **`valid_observation_n`**（排除退出前缺口/坏 K 线/缺失基准等未知样本，不把数据缺失当 0%）；同时单列 `data_missing_rate` 与 `full_window_complete_rate`。",
         "  2. `opportunity_adjusted_event_mean` 是**每信号机会事件均值**（有效观察中未成交/取消记 `0%`），**不是**受资金容量与仓位重叠约束的真实组合收益率。",
-        "  3. B 组保守/基准档为日线 OHLC 的 **`assumed_fill_sensitivity_range`（假设成交敏感性区间）**；**乐观档 `trig_px > limit_px` 属接近限价代理成交（`assumed_fill_proxy_above_limit`）**，不可当成实际限价单成交概率。",
+        "  3. B 组严格按**开盘跳空取消 → 盘中限价成交（钳制在 `[low, open]`）→ 仅未成交单收盘破位取消**执行，消除日内收盘前视与乐观穿底成交。非突破规则 `TOUCH_15D_P15_VR4_P4` 改用信号日中位价 `signal_mid` 作回踩锚位。",
         "  4. C/D/E 全部在确认或失效后的**次日开盘价**执行（C 额外要求：高开 ≤ `+3%`、低开不跌破支撑且不低于突破位；D 已改为次日开盘消除收盘前视）；`C_struct` 止损过紧（`<1%`）或无效时直接取消，不退回宽固定止损。",
         "  5. `hv_down_after_retest_rate` 在支撑破位退出前记录，以**全部有效回踩样本（`retest_seen_n`，含放量跌破支撑取消与最终未收复）**为分母，另列 `hv_down_after_retest_rate_filled` 作条件比例。",
         "  6. `MAE/MFE until_exit` 仅含退出日前完整 K 线极值 + 确认退出价；已干净退出后遇缺口/截断/坏 K **保留成交记录**，并以 `full_window_status` / `full_window_complete_rate` 标注完整性。全部结果均为**纯毛收益（不含佣金/印花税/滑点，存在退市幸存者偏差）**。",
@@ -860,7 +881,7 @@ def run_pullback_study(
         md.extend([
             f"## {rspec['label_zh']}（`{rname}` | 支撑基准 `{rspec['level_col']}` | {rspec['horizon']}日 +{int(round(rspec['profit_take']*100))}%/{int(round(rspec['stop_loss']*100))}%）",
             "",
-            "| 切分 | 模式 | 同队列n | 有效n | 缺失率 | 成交 | 取消 | 有效成交率 | 成交毛均 | 事件均值(有效分母) | 确认前MAE中位 | 全窗完整率 | 放量回踩(全回踩) |",
+            "| 切分 | 模式 | 同队列n | 有效n | 缺失率 | 成交 | 取消 | 有效成交率 | 成交毛均 | 事件均值(有效分母) | 退出前MAE中位 | 全窗完整率 | 放量回踩(全回踩) |",
             "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ])
         sub = df[df["rule"] == rname]

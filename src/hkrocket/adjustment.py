@@ -238,11 +238,12 @@ def compute_tr_verified_bars(
         factors_num = pd.to_numeric(qfq["raw_factor"], errors="coerce")
         has_anchor = bool((qfq["action_type"] == "qfq_anchor").any())
         non_anchor = qfq[qfq["action_type"] == "qfq_factor"]
+        non_anchor_in_scope = non_anchor[non_anchor["ex_date"] <= bar_max_date]
         qfq_factor_dates = non_anchor["ex_date"].tolist() if not non_anchor.empty else []
         unmatched = _unmatched_events(tc_dates_in_scope, qfq_factor_dates, bar_max_date)
         latest_qfq = (
-            float(pd.to_numeric(non_anchor["raw_factor"], errors="coerce").iloc[-1])
-            if not non_anchor.empty
+            float(pd.to_numeric(non_anchor_in_scope["raw_factor"], errors="coerce").iloc[-1])
+            if not non_anchor_in_scope.empty
             else float(factors_num.iloc[-1])
         )
         if unmatched:

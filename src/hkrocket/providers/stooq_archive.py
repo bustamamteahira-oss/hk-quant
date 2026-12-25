@@ -7,6 +7,7 @@ from pathlib import Path
 import pandas as pd
 
 from ..normalization import normalize_stock_code
+from .base import normalize_provider_adjustment
 
 
 class StooqArchiveProvider:
@@ -45,7 +46,8 @@ class StooqArchiveProvider:
     def get_daily_bars(
         self, stock_code: str, start_date: date, end_date: date, adjustment: str = ""
     ) -> pd.DataFrame:
-        if adjustment:
+        _, wire_adj = normalize_provider_adjustment(adjustment)
+        if wire_adj:
             raise ValueError("Stooq archive provides raw/unadjusted prices only")
         path = self._file_index().get(normalize_stock_code(stock_code))
         if path is None:

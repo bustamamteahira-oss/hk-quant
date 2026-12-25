@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import time
+from datetime import date
 from pathlib import Path
 
 import pandas as pd
@@ -39,13 +41,17 @@ def parse_sina_factor_js(text: str, stock_code: str, kind: str = "hfq") -> pd.Da
         if pd.isna(ex_date_ts):
             continue
         ex_date = ex_date_ts.date()
-        is_anchor = ex_date.year < 1980
+        is_anchor = ex_date <= date(1970, 1, 2)
         try:
             raw_factor = float(item["f"])
         except (KeyError, TypeError, ValueError):
             continue
+        if not (math.isfinite(raw_factor) and raw_factor > 0):
+            continue
         try:
             cash_div = float(item.get("c")) if item.get("c") not in (None, "") else None
+            if cash_div is not None and not math.isfinite(cash_div):
+                cash_div = None
         except (TypeError, ValueError):
             cash_div = None
         parsed.append(
@@ -123,7 +129,7 @@ class SinaHKFactorProvider:
         self,
         stock_code: str,
         *,
-        kinds: tuple[str, ...] = ("hfq", "qfq"),
+        kinds: tuple[str, ...] = ("qfq",),
         raw_dir: Path | None = None,
     ) -> pd.DataFrame:
         code = normalize_stock_code(stock_code)

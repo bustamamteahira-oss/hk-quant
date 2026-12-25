@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -27,9 +28,19 @@ _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _HORIZONS_RE = re.compile(r"^\d{1,3}(,\d{1,3}){0,5}$")
 _TARGETS_RE = re.compile(r"^\d+(\.\d+)?(,\d+(\.\d+)?){0,11}$")
+_NUM_SPLIT_RE = re.compile(r"(\d+)")
 
 ALLOWED_POLICIES = frozenset({"policy_v2", "policy_v1"})
 ALLOWED_SOURCES = frozenset({"tencent", "sina", "auto", "yahoo", "eastmoney", "tickflow"})
+ALLOWED_ML_BACKENDS = frozenset({"auto", "lightgbm", "sklearn", "numpy_linear"})
+DB_WRITE_ACTIONS = frozenset({
+    "daily_sync_and_scan",
+    "export_bundle",
+    "backfill_bars",
+    "sync_universe",
+    "sync_factors",
+    "sync_hkex_quotations",
+})
 ALLOWED_RULES = frozenset({
     "TOUCH_10D_P15_VR5_P3",
     "TOUCH_15D_P15_VR4_P4",
@@ -56,12 +67,19 @@ ACTION_LABELS = {
     "run_surge_study": "运行 Phase 2A-5 全量研究 / 训练评估",
     "run_monte_carlo": "蒙特卡洛 10 万组参数挖掘（反过拟合 3 段净化）",
     "run_touch_study": "短中线暴涨触达概率挖掘（x天内曾涨+y%）",
+    "run_pullback_study": "回踩确认 vs T+1 追高对比研究 (v2.4)",
+    "run_ml_alpha": "AI 多头暴涨预测 + 无封顶移动止盈研究",
     "export_bundle": "重建 tr_verified 并导出 Parquet 数据包",
     "backfill_bars": "历史日 K 回补",
     "sync_universe": "刷新 HKEX 当前证券清单",
     "sync_factors": "同步 Sina 复权因子 (qfq/hfq)",
     "sync_hkex_quotations": "同步 HKEX 每日报价单 HTML",
 }
+
+
+def natural_sort_key(name: str) -> tuple[Any, ...]:
+    parts = _NUM_SPLIT_RE.split(str(name))
+    return tuple(int(p) if p.isdigit() else p.lower() for p in parts if p)
 
 
 def validate_safe_name(value: object, *, label: str) -> str:
@@ -112,48 +130,38 @@ def _resolve_child_dir(root: Path, name: str, *, label: str) -> Path:
     return target
 
 
-def _new_dated_dataset_version(repo_root: Path) -> str:
-    bundle_root = repo_root / "dist" / "hk_market_data"
-    base = f"v{datetime.now(timezone.utc).strftime('%Y%m%d')}_p2"
-    if not (bundle_root / base).exists():
+def _new_unique_dated_name(parent: Path, base: str) -> str:
+    if not (parent / base).exists():
         return base
     idx = 2
-    while (bundle_root / f"{base}_{idx}").exists():
+    while (parent / f"{base}_{idx}").exists():
         idx += 1
     return f"{base}_{idx}"
+
+
+def _new_dated_dataset_version(repo_root: Path) -> str:
+    bundle_root = repo_root / "dist" / "hk_market_data"
+    return _new_unique_dated_name(bundle_root, f"v{hong_kong_today().strftime('%Y%m%d')}_p2")
 
 
 def _new_dated_study_dir(repo_root: Path) -> str:
-    reports_root = repo_root / "reports"
-    base = f"phase2a5_surge_study_{datetime.now(timezone.utc).strftime('%Y%m%d')}"
-    if not (reports_root / base).exists():
-        return base
-    idx = 2
-    while (reports_root / f"{base}_{idx}").exists():
-        idx += 1
-    return f"{base}_{idx}"
+    return _new_unique_dated_name(repo_root / "reports", f"phase2a5_surge_study_{hong_kong_today().strftime('%Y%m%d')}")
 
 
 def _new_dated_mc_dir(repo_root: Path) -> str:
-    reports_root = repo_root / "reports"
-    base = f"monte_carlo_{datetime.now(timezone.utc).strftime('%Y%m%d')}"
-    if not (reports_root / base).exists():
-        return base
-    idx = 2
-    while (reports_root / f"{base}_{idx}").exists():
-        idx += 1
-    return f"{base}_{idx}"
+    return _new_unique_dated_name(repo_root / "reports", f"monte_carlo_{hong_kong_today().strftime('%Y%m%d')}")
 
 
 def _new_dated_touch_dir(repo_root: Path) -> str:
-    reports_root = repo_root / "reports"
-    base = f"touch_study_{datetime.now(timezone.utc).strftime('%Y%m%d')}"
-    if not (reports_root / base).exists():
-        return base
-    idx = 2
-    while (reports_root / f"{base}_{idx}").exists():
-        idx += 1
-    return f"{base}_{idx}"
+    return _new_unique_dated_name(repo_root / "reports", f"touch_study_{hong_kong_today().strftime('%Y%m%d')}")
+
+
+def _new_dated_pullback_dir(repo_root: Path) -> str:
+    return _new_unique_dated_name(repo_root / "reports", f"pullback_study_{hong_kong_today().strftime('%Y%m%d')}")
+
+
+def _new_dated_ml_dir(repo_root: Path) -> str:
+    return _new_unique_dated_name(repo_root / "reports", f"ml_alpha_{hong_kong_today().strftime('%Y%m%d')}")
 
 
 def _default_dataset_version(repo_root: Path) -> str:
@@ -161,6 +169,7 @@ def _default_dataset_version(repo_root: Path) -> str:
     if bundle_root.exists():
         candidates = sorted(
             [p.name for p in bundle_root.iterdir() if p.is_dir() and (p / "manifest.json").exists()],
+            key=natural_sort_key,
             reverse=True,
         )
         if candidates:
@@ -394,6 +403,58 @@ def build_action_steps(
         n_y = len(targets.split(","))
         return [(f"运行触达概率挖掘 {n_sig * n_h * n_y:,} 组 → reports/{out_name}", _cmd(*args))]
 
+    if action == "run_pullback_study":
+        if not (bundle_dir / "manifest.json").exists():
+            raise ValueError(f"Bundle not found: {ds_ver} (missing manifest.json)")
+        raw_out = str(p.get("output_dir") or "").strip()
+        out_name = validate_safe_name(raw_out, label="output_dir") if raw_out else _new_dated_pullback_dir(repo_root)
+        out_dir = _resolve_child_dir(reports_root, out_name, label="output_dir")
+        cd = _validate_int(p.get("cooldown"), label="cooldown", lo=1, hi=60, default=10)
+        args = [
+            "pullback-study",
+            "--bundle", str(bundle_dir),
+            "--output-dir", str(out_dir),
+            "--cooldown", str(cd),
+        ]
+        return [(f"运行回踩确认对比研究 (v2.4) → reports/{out_name}", _cmd(*args))]
+
+    if action == "run_ml_alpha":
+        if not (bundle_dir / "manifest.json").exists():
+            raise ValueError(f"Bundle not found: {ds_ver} (missing manifest.json)")
+        raw_out = str(p.get("output_dir") or "").strip()
+        out_name = validate_safe_name(raw_out, label="output_dir") if raw_out else _new_dated_ml_dir(repo_root)
+        out_dir = _resolve_child_dir(reports_root, out_name, label="output_dir")
+        backend = str(p.get("backend") or "auto").strip().lower()
+        if backend not in ALLOWED_ML_BACKENDS:
+            raise ValueError(f"Invalid backend: {backend!r}")
+        h = _validate_int(p.get("horizon"), label="horizon", lo=5, hi=90, default=30)
+        init_sl = _validate_float(p.get("initial_sl"), label="initial_sl", lo=-0.50, hi=-0.02, default=-0.15)
+        r_arm = _validate_float(p.get("ratchet_arm"), label="ratchet_arm", lo=0.05, hi=1.0, default=0.20)
+        r_lock = _validate_float(p.get("ratchet_lock"), label="ratchet_lock", lo=0.0, hi=0.50, default=0.05)
+        t_arm = _validate_float(p.get("trail_arm"), label="trail_arm", lo=0.10, hi=2.0, default=0.30)
+        t_pct = _validate_float(p.get("trail_pct"), label="trail_pct", lo=0.03, hi=0.40, default=0.12)
+        tk = _validate_int(p.get("top_k"), label="top_k", lo=1, hi=30, default=5)
+        ms = _validate_int(p.get("max_slots"), label="max_slots", lo=1, hi=30, default=10)
+        nf = _validate_int(p.get("n_folds"), label="n_folds", lo=1, hi=8, default=4)
+        seed = _validate_int(p.get("seed"), label="seed", lo=0, hi=2_000_000, default=42)
+        args = [
+            "ml-alpha",
+            "--bundle", str(bundle_dir),
+            "--output-dir", str(out_dir),
+            "--backend", backend,
+            "--horizon", str(h),
+            "--initial-sl", str(init_sl),
+            "--ratchet-arm", str(r_arm),
+            "--ratchet-lock", str(r_lock),
+            "--trail-arm", str(t_arm),
+            "--trail-pct", str(t_pct),
+            "--top-k", str(tk),
+            "--max-slots", str(ms),
+            "--n-folds", str(nf),
+            "--seed", str(seed),
+        ]
+        return [(f"运行 AI 多头暴涨预测 ({backend}) → reports/{out_name}", _cmd(*args))]
+
     if action == "daily_sync_and_scan":
         lookback = _validate_int(p.get("lookback_days"), label="lookback_days", lo=1, hi=60, default=10)
         q_today = hong_kong_today()
@@ -549,6 +610,32 @@ class JobManager:
         t.start()
         return rec.to_dict(include_logs=True)
 
+    @staticmethod
+    def _terminate_proc(proc: subprocess.Popen[str], *, force_after: float = 0.0) -> None:
+        if proc.poll() is not None:
+            return
+        try:
+            if os.name == "posix":
+                os.killpg(proc.pid, signal.SIGTERM)
+            else:
+                proc.terminate()
+        except OSError:
+            try:
+                proc.terminate()
+            except OSError:
+                return
+        if force_after > 0:
+            try:
+                proc.wait(timeout=force_after)
+            except subprocess.TimeoutExpired:
+                try:
+                    if os.name == "posix":
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    else:
+                        proc.kill()
+                except OSError:
+                    pass
+
     def cancel(self, job_id: str) -> dict[str, Any]:
         with self._lock:
             job = self._jobs.get(job_id)
@@ -559,11 +646,17 @@ class JobManager:
             self._cancel_requested.add(job_id)
             proc = self._active_proc if self._active_job_id == job_id else None
         if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-            except OSError:
-                pass
+            self._terminate_proc(proc, force_after=0.0)
         return self.get_job(job_id) or {}
+
+    def shutdown(self) -> None:
+        with self._lock:
+            jid = self._active_job_id
+            proc = self._active_proc
+            if jid is not None:
+                self._cancel_requested.add(jid)
+        if proc is not None and proc.poll() is None:
+            self._terminate_proc(proc, force_after=3.0)
 
     def _append_log(self, job: JobRecord, fh: Any, line: str) -> None:
         ts = time.strftime("%H:%M:%S")
@@ -578,49 +671,60 @@ class JobManager:
             job = self._jobs[job_id]
             job.status = "running"
             job.started_at = datetime.now(timezone.utc).isoformat()
+            needs_db_lock = job.action in DB_WRITE_ACTIONS
 
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
-        env["HKROCKET_DATA_DIR"] = env.get("HKROCKET_DATA_DIR", str(self.repo_root / "data"))
 
         lock_fh: Any = None
         lock_path = self.repo_root / "data" / ".hkrocket_write.lock"
         try:
             with Path(job.log_path).open("w", encoding="utf-8") as fh:
-                if fcntl is not None:
+                if needs_db_lock and fcntl is not None:
                     lock_path.parent.mkdir(parents=True, exist_ok=True)
                     lock_fh = lock_path.open("a+", encoding="utf-8")
                     try:
                         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError:
+                        err_msg = "另一个工作台进程正在写入 DuckDB，请等待其完成后重试。"
                         with self._lock:
                             job.status = "failed"
-                            job.error = "另一个工作台进程正在写入 DuckDB，请等待其完成后重试。"
+                            job.error = err_msg
                             job.finished_at = datetime.now(timezone.utc).isoformat()
-                        self._append_log(job, fh, f"[ERROR] {job.error}")
+                        self._append_log(job, fh, f"[ERROR] {err_msg}")
                         return
                 self._append_log(job, fh, f"启动任务: {job.label} ({len(steps)} 步)")
                 for idx, (step_label, argv) in enumerate(steps, start=1):
+                    canceled_before = False
                     with self._lock:
                         if job_id in self._cancel_requested:
                             job.status = "canceled"
                             job.finished_at = datetime.now(timezone.utc).isoformat()
-                            self._append_log(job, fh, "任务已取消。")
-                            return
-                        job.step_index = idx
-                        job.current_step = step_label
+                            canceled_before = True
+                        else:
+                            job.step_index = idx
+                            job.current_step = step_label
+                    if canceled_before:
+                        self._append_log(job, fh, "任务已取消。")
+                        return
                     self._append_log(job, fh, f"--- 步骤 {idx}/{len(steps)}: {step_label} ---")
-                    proc = subprocess.Popen(
-                        argv,
-                        cwd=str(self.repo_root),
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.STDOUT,
-                        text=True,
-                        bufsize=1,
-                        env=env,
-                    )
+                    popen_kwargs: dict[str, Any] = {
+                        "cwd": str(self.repo_root),
+                        "stdout": subprocess.PIPE,
+                        "stderr": subprocess.STDOUT,
+                        "text": True,
+                        "bufsize": 1,
+                        "env": env,
+                    }
+                    if os.name == "posix":
+                        popen_kwargs["start_new_session"] = True
+                    proc = subprocess.Popen(argv, **popen_kwargs)
+                    canceled_immediately = False
                     with self._lock:
                         self._active_proc = proc
+                        canceled_immediately = job_id in self._cancel_requested
+                    if canceled_immediately:
+                        self._terminate_proc(proc, force_after=3.0)
                     assert proc.stdout is not None
                     for raw_line in proc.stdout:
                         self._append_log(job, fh, raw_line)
@@ -636,11 +740,12 @@ class JobManager:
                         self._append_log(job, fh, "任务已被用户取消。")
                         return
                     if rc != 0:
+                        err_msg = f"步骤 '{step_label}' 退出码 {rc}"
                         with self._lock:
                             job.status = "failed"
-                            job.error = f"步骤 '{step_label}' 退出码 {rc}"
+                            job.error = err_msg
                             job.finished_at = datetime.now(timezone.utc).isoformat()
-                        self._append_log(job, fh, f"[ERROR] {job.error}")
+                        self._append_log(job, fh, f"[ERROR] {err_msg}")
                         return
                 with self._lock:
                     job.status = "succeeded"

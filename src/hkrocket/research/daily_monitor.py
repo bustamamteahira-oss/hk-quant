@@ -95,6 +95,7 @@ LEDGER_COLUMNS: tuple[str, ...] = (
     "vr10_med",
     "ar10_med",
     "vr20_mean",
+    "ar20_med",
     "vr40_mean",
     "ret_5d_sig",
     "ret_20d_sig",
@@ -153,6 +154,16 @@ def _fmt_num_or_dash(val: object, fmt: str) -> str:
     return fmt.format(fv) if np.isfinite(fv) else "—"
 
 
+def _safe_opt_float(val: object, scale: float = 1.0) -> float:
+    if val is None or pd.isna(val):
+        return np.nan
+    try:
+        fv = float(val) * scale
+    except (TypeError, ValueError):
+        return np.nan
+    return fv if np.isfinite(fv) else np.nan
+
+
 def format_hit_reasons(row: object, rules: list[str] | tuple[str, ...]) -> str:
     """Build a plain-Chinese explanation showing actual values vs rule thresholds."""
     get = row.get if hasattr(row, "get") else (lambda k, d=None: d)
@@ -164,8 +175,7 @@ def format_hit_reasons(row: object, rules: list[str] | tuple[str, ...]) -> str:
                 return v
         return None
 
-    amt_raw = _pick("amount", "amount_sig")
-    amt_w = _fmt_num_or_dash(float(amt_raw) / 1e4 if amt_raw is not None else np.nan, "{:,.0f}万")
+    amt_w = _fmt_num_or_dash(_safe_opt_float(_pick("amount", "amount_sig"), 1e-4), "{:,.0f}万")
     act20 = _fmt_num_or_dash(_pick("active_days_20"), "{:.0f}天")
     vr5 = _fmt_num_or_dash(_pick("vr5_mean"), "{:.1f}倍")
     ar5 = _fmt_num_or_dash(_pick("ar5_med"), "{:.1f}倍")
@@ -173,19 +183,13 @@ def format_hit_reasons(row: object, rules: list[str] | tuple[str, ...]) -> str:
     ar10 = _fmt_num_or_dash(_pick("ar10_med"), "{:.1f}倍")
     vr20 = _fmt_num_or_dash(_pick("vr20_mean"), "{:.1f}倍")
     ar20 = _fmt_num_or_dash(_pick("ar20_med"), "{:.1f}倍")
-    cp_raw = _pick("close_pos")
-    cp = _fmt_num_or_dash(float(cp_raw) * 100.0 if cp_raw is not None else np.nan, "{:.0f}%")
+    cp = _fmt_num_or_dash(_safe_opt_float(_pick("close_pos"), 100.0), "{:.0f}%")
     p5 = _fmt_num_or_dash(_pick("persist_amt_5d"), "{:.0f}天")
-    ret5_raw = _pick("ret_5d", "ret_5d_sig")
-    ret5 = _fmt_num_or_dash(float(ret5_raw) * 100.0 if ret5_raw is not None else np.nan, "{:+.1f}%")
-    ret20_raw = _pick("ret_20d", "ret_20d_sig")
-    ret20 = _fmt_num_or_dash(float(ret20_raw) * 100.0 if ret20_raw is not None else np.nan, "{:+.1f}%")
-    rng_raw = _pick("range_20_prev")
-    rng20 = _fmt_num_or_dash(float(rng_raw) * 100.0 if rng_raw is not None else np.nan, "{:.0f}%")
-    rv_raw = _pick("rv_20_prev")
-    rv20 = _fmt_num_or_dash(float(rv_raw) * 100.0 if rv_raw is not None else np.nan, "{:.1f}%")
-    br_raw = _pick("mkt_breadth_above_ma20")
-    breadth = _fmt_num_or_dash(float(br_raw) * 100.0 if br_raw is not None else np.nan, "{:.0f}%")
+    ret5 = _fmt_num_or_dash(_safe_opt_float(_pick("ret_5d", "ret_5d_sig"), 100.0), "{:+.1f}%")
+    ret20 = _fmt_num_or_dash(_safe_opt_float(_pick("ret_20d", "ret_20d_sig"), 100.0), "{:+.1f}%")
+    rng20 = _fmt_num_or_dash(_safe_opt_float(_pick("range_20_prev"), 100.0), "{:.0f}%")
+    rv20 = _fmt_num_or_dash(_safe_opt_float(_pick("rv_20_prev"), 100.0), "{:.1f}%")
+    breadth = _fmt_num_or_dash(_safe_opt_float(_pick("mkt_breadth_above_ma20"), 100.0), "{:.0f}%")
     ig_rk = _fmt_num_or_dash(_pick("ignition_rank"), "#{:.0f}")
     dual_on = "开" if _parse_bool(_pick("regime_on_dual")) else "关"
     clean_txt = "无复牌/公告" if (not _parse_bool(_pick("ca_prev_5s")) and not _parse_bool(_pick("is_post_resume"))) else "含复牌或近5日公告"
@@ -251,12 +255,21 @@ def _sql_quote(value: str) -> str:
 
 
 def _atomic_write_csv(df: pd.DataFrame, path: Path) -> None:
+    import os
+    import tempfile
+
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".csv.tmp")
-    if tmp.exists():
-        tmp.unlink()
-    df.to_csv(tmp, index=False)
-    tmp.replace(path)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        os.close(fd)
+        df.to_csv(tmp_name, index=False)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def _bundle_max_date(bdir: Path) -> date:
@@ -512,7 +525,8 @@ def _load_forward_bars(
     bars = bars.dropna(subset=["session_index"]).copy()
     bars["session_index"] = bars["session_index"].astype("int64")
     by_code = {code: grp.sort_values("session_index").reset_index(drop=True) for code, grp in bars.groupby("stock_code", sort=False)}
-    eff_max_date = max(bars["trade_date"]) if not bars.empty else max_trade_date
+    # Use market-wide max_trade_date so a single tracked stock halting does not freeze other stocks' open clock.
+    eff_max_date = max(max_trade_date, max(bars["trade_date"])) if not bars.empty else max_trade_date
     return by_code, date_to_sidx, sidx_to_date, eff_max_date
 
 
@@ -540,7 +554,7 @@ def _evaluate_ledger_row_forward(
     pt = float(row["profit_take"])
     sl = float(row["stop_loss"])
     horizon = int(row["horizon"])
-    tr_close_sig = float(row["tr_close_sig"]) if pd.notna(row["tr_close_sig"]) else np.nan
+    tr_close_sig_fallback = float(row["tr_close_sig"]) if pd.notna(row["tr_close_sig"]) else np.nan
     max_data_sidx = date_to_sidx.get(max_data_date, -1)
 
     res = {
@@ -581,6 +595,14 @@ def _evaluate_ledger_row_forward(
     if after_pos >= len(sidxs):
         return res
 
+    # Prefer same-bundle signal-day tr_close so qfq rescaling never creates bogus entry_gap_pct.
+    sig_pos = int(np.searchsorted(sidxs, sig_sidx, side="left"))
+    tr_close_sig = tr_close_sig_fallback
+    if sig_pos < len(sidxs) and int(sidxs[sig_pos]) == sig_sidx:
+        sb_c = stock_bars.iloc[sig_pos]["tr_close"]
+        if pd.notna(sb_c) and np.isfinite(float(sb_c)) and float(sb_c) > 0:
+            tr_close_sig = float(sb_c)
+
     entry_sidx = int(sidxs[after_pos])
     entry_gap = entry_sidx - sig_sidx
     if entry_gap > max_entry_session_gap:
@@ -593,11 +615,14 @@ def _evaluate_ledger_row_forward(
     e_raw_o = float(e_bar["raw_open"]) if pd.notna(e_bar["raw_open"]) else np.nan
     e_raw_v = float(e_bar["raw_volume"]) if pd.notna(e_bar["raw_volume"]) else np.nan
     e_tr_o = float(e_bar["tr_open"]) if pd.notna(e_bar["tr_open"]) else np.nan
+    e_tr_h = float(e_bar["tr_high"]) if pd.notna(e_bar["tr_high"]) else np.nan
+    e_tr_l = float(e_bar["tr_low"]) if pd.notna(e_bar["tr_low"]) else np.nan
+    e_tr_c = float(e_bar["tr_close"]) if pd.notna(e_bar["tr_close"]) else np.nan
     res["entry_date"] = e_bar["trade_date"]
     res["entry_raw_open"] = e_raw_o
     res["entry_tr_open"] = e_tr_o
 
-    if not (np.isfinite(e_tr_o) and e_tr_o > 0 and np.isfinite(e_raw_v) and e_raw_v > 0):
+    if not (_bar_is_valid(e_tr_o, e_tr_h, e_tr_l, e_tr_c) and np.isfinite(e_raw_v) and e_raw_v > 0):
         res["entry_status"] = STATUS_BAD_ENTRY
         res["entry_timing"] = "invalid_entry_data"
         res["tb_status"] = STATUS_BAD_ENTRY
@@ -626,17 +651,26 @@ def _evaluate_ledger_row_forward(
     lower = e_tr_o * (1.0 + sl)
 
     res["elapsed_sessions"] = int(min(max_data_sidx, target_end_sidx) - entry_sidx + 1) if max_data_sidx >= entry_sidx else 0
-    res["latest_date"] = w_dates[-1]
-    if np.isfinite(w_c[-1]) and w_c[-1] > 0:
-        res["latest_ret"] = float(w_c[-1] / e_tr_o - 1.0)
 
-    # Exact session-offset checkpoint returns (3/5/10/20/30 XHKG sessions from entry_sidx).
-    sidx_pos_map = {int(s): i for i, s in enumerate(w_sidx)}
-    for k_days, col in ((3, "ret_3d_fwd"), (5, "ret_5d_fwd"), (10, "ret_10d_fwd"), (20, "ret_20d_fwd"), (30, "ret_30d_fwd")):
-        if k_days <= horizon:
-            p = sidx_pos_map.get(entry_sidx + k_days - 1)
-            if p is not None and np.isfinite(w_c[p]) and w_c[p] > 0:
-                res[col] = float(w_c[p] / e_tr_o - 1.0)
+    # Restrict latest_date/latest_ret/ret_*_fwd strictly to the contiguous valid tradable prefix.
+    contig_prefix_len = 0
+    for j in range(len(w_sidx)):
+        prev_sj = entry_sidx if j == 0 else int(w_sidx[j - 1])
+        if (int(w_sidx[j]) - prev_sj) > 1:
+            break
+        if not (_bar_is_valid(w_o[j], w_h[j], w_l[j], w_c[j]) and np.isfinite(w_v[j]) and w_v[j] > 0.0):
+            break
+        contig_prefix_len += 1
+    if contig_prefix_len > 0:
+        last_j = contig_prefix_len - 1
+        res["latest_date"] = w_dates[last_j]
+        res["latest_ret"] = float(w_c[last_j] / e_tr_o - 1.0)
+        sidx_pos_map = {int(s): i for i, s in enumerate(w_sidx[:contig_prefix_len])}
+        for k_days, col in ((3, "ret_3d_fwd"), (5, "ret_5d_fwd"), (10, "ret_10d_fwd"), (20, "ret_20d_fwd"), (30, "ret_30d_fwd")):
+            if k_days <= horizon:
+                p = sidx_pos_map.get(entry_sidx + k_days - 1)
+                if p is not None and np.isfinite(w_c[p]) and w_c[p] > 0:
+                    res[col] = float(w_c[p] / e_tr_o - 1.0)
 
     max_h_until = -np.inf
     min_l_until = np.inf
@@ -953,15 +987,17 @@ def update_paper_track(
         eff_sl = round(float(sl_val), 4) if pd.notna(sl_val) else round(float(stop_loss), 4)
         return (eff_h, eff_pt, eff_sl)
 
-    # Build lookup of existing keys (signal_date, stock_code, horizon, pt, sl) preserving live_recorded rows.
-    existing_keys: set[tuple[date, str, int, float, float]] = set()
+    # Build lookup of existing row indices (signal_date, stock_code, horizon, pt, sl) preserving live_recorded rows.
+    existing_idx_by_key: dict[tuple[date, str, int, float, float], int] = {}
     if not existing.empty:
-        for _, er in existing.iterrows():
+        for e_pos, er in existing.iterrows():
             eh, ept, esl = _row_exit_key(er)
-            existing_keys.add((er["signal_date"], er["stock_code"], eh, ept, esl))
+            existing_idx_by_key[(er["signal_date"], er["stock_code"], eh, ept, esl)] = int(e_pos)
 
-    # Track last fresh signal sidx independently per (rule, stock_code).
-    last_fresh_by_rule: dict[str, dict[str, int]] = {rn: {} for rn in valid_rules}
+    # Track ALL historical fresh signal sidxs per (rule, stock_code) so backfill checks strictly prior sidx < s_i!
+    import bisect
+
+    fresh_sidx_by_rule: dict[str, dict[str, list[int]]] = {rn: {} for rn in valid_rules}
     if not existing.empty:
         has_fr_col = "fresh_rules" in existing.columns
         for _, er in existing.sort_values(["stock_code", "signal_date"]).iterrows():
@@ -979,11 +1015,25 @@ def update_paper_track(
             else:
                 fr_set = set()
             for rn in fr_set:
-                if rn not in last_fresh_by_rule:
-                    last_fresh_by_rule[rn] = {}
-                prev = last_fresh_by_rule[rn].get(sc, -10**9)
-                if s_i > prev:
-                    last_fresh_by_rule[rn][sc] = s_i
+                lst = fresh_sidx_by_rule.setdefault(rn, {}).setdefault(sc, [])
+                if not lst or s_i > lst[-1]:
+                    lst.append(s_i)
+                elif s_i not in lst:
+                    bisect.insort(lst, s_i)
+
+    def _is_fresh_causal(rn: str, sc: str, s_i: int) -> bool:
+        lst = fresh_sidx_by_rule.setdefault(rn, {}).get(sc)
+        if not lst:
+            return True
+        pos = bisect.bisect_left(lst, s_i)
+        return pos == 0 or (s_i - lst[pos - 1]) >= cooldown_sessions
+
+    def _record_fresh(rn: str, sc: str, s_i: int) -> None:
+        lst = fresh_sidx_by_rule.setdefault(rn, {}).setdefault(sc, [])
+        if not lst or s_i > lst[-1]:
+            lst.append(s_i)
+        elif s_i not in lst:
+            bisect.insort(lst, s_i)
 
     default_profile = (int(horizon), round(float(profit_take), 4), round(float(stop_loss), 4))
     rules_by_profile: dict[tuple[int, float, float], list[str]] = {}
@@ -992,7 +1042,9 @@ def update_paper_track(
         prof_key = (int(prof[0]), round(float(prof[1]), 4), round(float(prof[2]), 4))
         rules_by_profile.setdefault(prof_key, []).append(rn)
 
+    existing_mut = existing.copy()
     new_rows: list[dict] = []
+    merged_existing_count = 0
     if not panel.empty:
         if backfill_sessions > 0:
             uniq_dates = sorted(panel["trade_date"].unique().tolist())
@@ -1015,14 +1067,32 @@ def update_paper_track(
                 trig_list = [rn for rn in prof_rules if bool(pr[rn])]
                 if not trig_list:
                     continue
-                if (sd, sc, p_h, p_pt, p_sl) in existing_keys:
+                row_key = (sd, sc, p_h, p_pt, p_sl)
+                if row_key in existing_idx_by_key:
+                    # Merge newly added rules sharing this exit profile instead of dropping them silently.
+                    e_pos = existing_idx_by_key[row_key]
+                    old_trig = [x for x in str(existing_mut.at[e_pos, "rules_triggered"] or "").split("|") if x and x != "nan"]
+                    added_rules = [rn for rn in trig_list if rn not in old_trig]
+                    if added_rules:
+                        merged_trig = old_trig + added_rules
+                        old_fresh = [x for x in str(existing_mut.at[e_pos, "fresh_rules"] or "").split("|") if x and x != "nan"] if "fresh_rules" in existing_mut.columns else []
+                        new_fresh = list(old_fresh)
+                        for rn in added_rules:
+                            if _is_fresh_causal(rn, sc, s_i):
+                                new_fresh.append(rn)
+                                _record_fresh(rn, sc, s_i)
+                        existing_mut.at[e_pos, "rules_triggered"] = "|".join(merged_trig)
+                        if "fresh_rules" in existing_mut.columns:
+                            existing_mut.at[e_pos, "fresh_rules"] = "|".join(new_fresh)
+                        existing_mut.at[e_pos, "in_cooldown_10s"] = len(new_fresh) == 0
+                        existing_mut.at[e_pos, "hit_reason"] = format_hit_reasons(pr, merged_trig)
+                        merged_existing_count += 1
                     continue
                 fresh_list: list[str] = []
                 for rn in trig_list:
-                    prev_f = last_fresh_by_rule[rn].get(sc, -10**9)
-                    if (s_i - prev_f) >= cooldown_sessions:
+                    if _is_fresh_causal(rn, sc, s_i):
                         fresh_list.append(rn)
-                        last_fresh_by_rule[rn][sc] = s_i
+                        _record_fresh(rn, sc, s_i)
                 triggered = "|".join(trig_list)
                 fresh_rules_str = "|".join(fresh_list)
                 in_cd = len(fresh_list) == 0
@@ -1051,6 +1121,7 @@ def update_paper_track(
                     "vr10_med": pr.get("vr10_med"),
                     "ar10_med": pr.get("ar10_med"),
                     "vr20_mean": pr.get("vr20_mean"),
+                    "ar20_med": pr.get("ar20_med"),
                     "vr40_mean": pr.get("vr40_mean"),
                     "ret_5d_sig": pr.get("ret_5d"),
                     "ret_20d_sig": pr.get("ret_20d"),
@@ -1070,7 +1141,7 @@ def update_paper_track(
                     "horizon": int(p_h),
                 })
 
-    combined = pd.concat([existing, pd.DataFrame(new_rows)], ignore_index=True) if new_rows else existing.copy()
+    combined = pd.concat([existing_mut, pd.DataFrame(new_rows)], ignore_index=True) if new_rows else existing_mut.copy()
     if combined.empty:
         combined = pd.DataFrame(columns=list(LEDGER_COLUMNS))
         _atomic_write_csv(combined, lpath)
@@ -1078,6 +1149,7 @@ def update_paper_track(
             "ledger_path": str(lpath),
             "as_of": str(target_date),
             "added_rows": 0,
+            "merged_rows": merged_existing_count,
             "total_rows": 0,
             "open_rows": 0,
             "closed_rows": 0,
@@ -1109,7 +1181,8 @@ def update_paper_track(
             if key in sig_pairs:
                 panel_lookup[key] = er
 
-    # Backfill realized forward outcomes across all ledger rows up to target_date.
+    # Backfill realized forward outcomes across ledger rows up to target_date.
+    # Protect newer rows from being regressed by a historical as_of replay!
     min_sig = min(combined["signal_date"])
     codes_needed = combined["stock_code"].astype(str).unique().tolist()
     bars_by_code, d_to_s, _, eff_max_date = _load_forward_bars(bdir, codes_needed, min_sig, target_date)
@@ -1121,6 +1194,7 @@ def update_paper_track(
         ("ar5_med", "ar5_med"),
         ("vr10_med", "vr10_med"),
         ("ar10_med", "ar10_med"),
+        ("ar20_med", "ar20_med"),
         ("ret_20d_sig", "ret_20d"),
         ("breakout_10", "breakout_10"),
         ("breakout_40", "breakout_40"),
@@ -1135,6 +1209,17 @@ def update_paper_track(
                         rec[dst_c] = pr_hit[src_c]
             t_rules = [x for x in str(rec.get("rules_triggered") or "").split("|") if x]
             rec["hit_reason"] = format_hit_reasons(pr_hit if pr_hit is not None else rec, t_rules)
+
+        prev_eval_as_of = None
+        if rec.get("evaluation_as_of_date") and pd.notna(rec.get("evaluation_as_of_date")):
+            try:
+                prev_eval_as_of = pd.Timestamp(rec["evaluation_as_of_date"]).date()
+            except (TypeError, ValueError):
+                prev_eval_as_of = None
+        if rec["signal_date"] > target_date or (prev_eval_as_of is not None and prev_eval_as_of > eff_max_date):
+            updated_records.append(rec)
+            continue
+
         fwd = _evaluate_ledger_row_forward(
             rec, bars_by_code.get(str(rec["stock_code"]).zfill(5)),
             d_to_s, eff_max_date, max_entry_session_gap=max_entry_session_gap,

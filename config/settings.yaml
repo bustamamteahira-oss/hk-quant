@@ -14,7 +14,7 @@ provider:
   request_interval_seconds: 2.0
   max_retries: 3
   retry_backoff_seconds: 2.0
-  default_start_date: "2000-01-01"
+  default_start_date: "2007-01-02"
   adjustment: ""
 
 features:

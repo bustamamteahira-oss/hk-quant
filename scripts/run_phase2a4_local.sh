@@ -16,6 +16,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_PATH="${SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${REPO_ROOT}"
 
@@ -43,7 +44,7 @@ fi
 if [ "${USE_CAFFEINATE}" = "1" ] && [ "$(uname -s)" = "Darwin" ] && command -v caffeinate >/dev/null 2>&1 && [ -z "${HKQ_CAFFEINATED:-}" ]; then
   echo "检测到 macOS，自动启用 caffeinate -i 防止运行途中休眠..."
   export HKQ_CAFFEINATED=1
-  exec caffeinate -i bash "$0" "$@"
+  exec caffeinate -i bash "${SCRIPT_PATH}" "$@"
 fi
 
 HKROCKET_BIN="${REPO_ROOT}/.venv/bin/hkrocket"

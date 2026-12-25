@@ -83,13 +83,16 @@ def normalize_policy_version(source: str, policy_version: str | None = None) -> 
 class DuckDBStore:
     """Local analytical store. Provider responses are archived separately."""
 
-    def __init__(self, db_path: str | Path, raw_dir: str | Path) -> None:
+    def __init__(self, db_path: str | Path, raw_dir: str | Path, *, read_only: bool = False) -> None:
         self.db_path = Path(db_path)
         self.raw_dir = Path(raw_dir)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.raw_dir.mkdir(parents=True, exist_ok=True)
-        self.conn = duckdb.connect(str(self.db_path))
-        self._init_schema()
+        self.read_only = bool(read_only)
+        if not self.read_only:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self.raw_dir.mkdir(parents=True, exist_ok=True)
+        self.conn = duckdb.connect(str(self.db_path), read_only=self.read_only)
+        if not self.read_only:
+            self._init_schema()
 
     def close(self) -> None:
         self.conn.close()
@@ -874,6 +877,7 @@ class DuckDBStore:
         raw_file_path: str | None = None,
         mirror_provider_table: bool = True,
         policy_version: str | None = None,
+        version_on_raw_sha_change: bool = True,
     ) -> int:
         """Atomically upsert only dates actually returned in this batch.
 
@@ -951,6 +955,7 @@ class DuckDBStore:
                 currency=currency,
                 raw_file_path=raw_file_path,
                 logical_source=source,
+                version_on_raw_sha_change=version_on_raw_sha_change,
             )
         return len(data)
 
@@ -1006,14 +1011,16 @@ class DuckDBStore:
         currency: str | None = None,
         raw_file_path: str | None = None,
         logical_source: str | None = None,
+        *,
+        version_on_raw_sha_change: bool = True,
     ) -> int:
         """Append immutable, versioned provider observations without deleting or overwriting.
 
-        Identical re-fetches matching both the latest observation's ``content_hash``
-        and ``raw_file_sha256`` are no-ops so original ``pulled_at`` timestamps and
-        ``raw_file_path`` stay intact. Any revision to normalized values OR underlying
-        raw file bytes (including reverting to an earlier value) appends a new row
-        with incremented ``version_num``, ``content_hash``, and ``raw_file_sha256``.
+        Identical re-fetches matching the latest observation's ``content_hash`` (and
+        ``raw_file_sha256`` when ``version_on_raw_sha_change=True``) are no-ops so
+        original ``pulled_at`` timestamps and ``raw_file_path`` stay intact.
+        Rolling daily updates pass ``version_on_raw_sha_change=False`` so unchanged
+        overlap bars inside a new daily JSON envelope do not create duplicate versions.
         Returns the number of newly appended observation versions.
         """
         if frame.empty:
@@ -1081,7 +1088,7 @@ class DuckDBStore:
             raw_sha = _sha256_file(raw_path, hash_cache)
             chash = _observation_content_hash(rec)
             prev = latest_map.get((code, tdate))
-            if prev is not None and prev[1] == chash and prev[2] == raw_sha:
+            if prev is not None and prev[1] == chash and (not version_on_raw_sha_change or prev[2] == raw_sha):
                 continue
             next_version = (prev[0] + 1) if prev is not None else 1
             obs_key = f"{provider_name}|{code}|{tdate}|{norm_adj}|{next_version}|{chash}|{raw_sha or ''}"
@@ -1395,6 +1402,34 @@ class DuckDBStore:
         """, [stock_code, source, adjustment_type or "raw"]).fetchall()
         return rows[0][0] if rows else None
 
+    def latest_bar_dates_map(self, source: str, adjustment_type: str = "raw") -> dict[str, date]:
+        """Bulk-fetch MAX(trade_date) per security in one table scan."""
+        rows = self.conn.execute("""
+            SELECT stock_code, MAX(trade_date) FROM daily_bars
+            WHERE source = ? AND adjustment_type = ?
+            GROUP BY stock_code
+        """, [source, adjustment_type or "raw"]).fetchall()
+        result: dict[str, date] = {}
+        for code, dt_val in rows:
+            if dt_val is None or pd.isna(dt_val):
+                continue
+            result[str(code)] = (
+                dt_val.date()
+                if isinstance(dt_val, datetime)
+                else (dt_val if isinstance(dt_val, date) else pd.Timestamp(dt_val).date())
+            )
+        return result
+
+    @staticmethod
+    def _coerce_opt_date(value: Any) -> date | None:
+        if value is None or pd.isna(value):
+            return None
+        if isinstance(value, datetime):
+            return value.date()
+        if isinstance(value, date):
+            return value
+        return pd.Timestamp(value).date()
+
     def set_ingestion_state(
         self, stock_code: str, source: str, status: str, rows: int | None = None,
         first_date=None, last_date=None, last_error: str | None = None,
@@ -1404,16 +1439,10 @@ class DuckDBStore:
         """Update status without erasing successful coverage metadata on a later failure."""
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         adjustment_type = adjustment_type or "raw"
-        new_req_start = (
-            None
-            if requested_start_date is None or pd.isna(requested_start_date)
-            else (requested_start_date if isinstance(requested_start_date, date) and not isinstance(requested_start_date, pd.Timestamp) else pd.Timestamp(requested_start_date).date())
-        )
-        new_req_end = (
-            None
-            if requested_end_date is None or pd.isna(requested_end_date)
-            else (requested_end_date if isinstance(requested_end_date, date) and not isinstance(requested_end_date, pd.Timestamp) else pd.Timestamp(requested_end_date).date())
-        )
+        first_date = self._coerce_opt_date(first_date)
+        last_date = self._coerce_opt_date(last_date)
+        new_req_start = self._coerce_opt_date(requested_start_date)
+        new_req_end = self._coerce_opt_date(requested_end_date)
 
         merged_req_start: date | None = None
         merged_req_end: date | None = None
@@ -1425,11 +1454,8 @@ class DuckDBStore:
         old_start: date | None = None
         old_end: date | None = None
         if existing:
-            raw_s, raw_e = existing[0]
-            if raw_s is not None and not pd.isna(raw_s):
-                old_start = raw_s if isinstance(raw_s, date) and not isinstance(raw_s, pd.Timestamp) else pd.Timestamp(raw_s).date()
-            if raw_e is not None and not pd.isna(raw_e):
-                old_end = raw_e if isinstance(raw_e, date) and not isinstance(raw_e, pd.Timestamp) else pd.Timestamp(raw_e).date()
+            old_start = self._coerce_opt_date(existing[0][0])
+            old_end = self._coerce_opt_date(existing[0][1])
 
         if new_req_start is None or new_req_end is None:
             merged_req_start, merged_req_end = old_start, old_end
@@ -1450,9 +1476,9 @@ class DuckDBStore:
                 merged_req_start = min(old_start, new_req_start)
                 merged_req_end = max(old_end, new_req_end)
             else:
-                from ..calendar import HKEXCalendar
+                from ..calendar import get_hkex_calendar
 
-                if not HKEXCalendar().sessions_in_range(gap_lo, gap_hi, allow_approx=False):
+                if not get_hkex_calendar().sessions_in_range(gap_lo, gap_hi, allow_approx=False):
                     merged_req_start = min(old_start, new_req_start)
                     merged_req_end = max(old_end, new_req_end)
                 else:

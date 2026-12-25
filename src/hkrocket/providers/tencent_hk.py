@@ -19,7 +19,8 @@ _RAW_HK_KLINE_URL = (
 )
 _MAX_BARS_PER_REQUEST = 2000
 _CONSOLIDATION_RE = re.compile(r"每\s*(\d+(?:\.\d+)?)\s*股合并为\s*(\d+(?:\.\d+)?)\s*股")
-_SPLIT_RE = re.compile(r"每\s*(\d+(?:\.\d+)?)\s*股(?:拆细|分拆|拆|送)为?\s*(\d+(?:\.\d+)?)\s*股")
+_SPLIT_RE = re.compile(r"每\s*(\d+(?:\.\d+)?)\s*股(?:拆细|分拆|拆)为?\s*(\d+(?:\.\d+)?)\s*股")
+_BONUS_RE = re.compile(r"每\s*(\d+(?:\.\d+)?)\s*股(?:送|转增)\s*(\d+(?:\.\d+)?)\s*股")
 
 
 def _extract_corporate_action(code: str, row_date: str, meta: object) -> dict | None:
@@ -39,8 +40,11 @@ def _extract_corporate_action(code: str, row_date: str, meta: object) -> dict | 
     action_type = "notice"
     split_ratio = None
     hgcg = str(meta.get("hgcgContent") or "")
+    fh_text = str(meta.get("FHcontent") or "")
+    hg_text = str(meta.get("HGcontent") or "")
     m_cons = _CONSOLIDATION_RE.search(hgcg)
     m_split = _SPLIT_RE.search(hgcg)
+    m_bonus = _BONUS_RE.search(hgcg) or _BONUS_RE.search(fh_text)
     if m_cons:
         old_shares, new_shares = float(m_cons.group(1)), float(m_cons.group(2))
         if old_shares > 0:
@@ -51,10 +55,14 @@ def _extract_corporate_action(code: str, row_date: str, meta: object) -> dict | 
         if old_shares > 0:
             action_type = "split"
             split_ratio = new_shares / old_shares
-    elif meta.get("FHcontent"):
+    elif m_bonus:
+        old_shares, bonus_shares = float(m_bonus.group(1)), float(m_bonus.group(2))
+        if old_shares > 0:
+            action_type = "bonus_or_rights"
+            split_ratio = (old_shares + bonus_shares) / old_shares
+    elif fh_text:
         action_type = "dividend"
-    elif meta.get("HGcontent"):
-        hg_text = str(meta.get("HGcontent") or "")
+    elif hg_text:
         action_type = "buyback" if "回购" in hg_text else "bonus_or_rights"
     return {
         "provider_name": "tencent_finance",
@@ -108,13 +116,14 @@ class TencentHKProvider:
         )
 
     def _request_rows(
-        self, code: str, start_date: date, end_date: date, adjust_suffix: str = ""
+        self, code: str, start_date: date, end_date: date, adjust_suffix: str = "", req_count: int = _MAX_BARS_PER_REQUEST
     ) -> tuple[list[list], dict]:
         symbol = f"hk{code}"
+        eff_count = max(1, min(_MAX_BARS_PER_REQUEST, int(req_count)))
         params = {
             "param": (
                 f"{symbol},day,{start_date.isoformat()},{end_date.isoformat()},"
-                f"{_MAX_BARS_PER_REQUEST},{adjust_suffix}"
+                f"{eff_count},{adjust_suffix}"
             )
         }
 
@@ -193,10 +202,12 @@ class TencentHKProvider:
         corporate_actions: list[dict] = []
         segment_end = end_date
         for _ in range(200):
-            rows, payload = self._request_rows(code, start_date, segment_end, adjust_suffix)
+            req_count = _MAX_BARS_PER_REQUEST
+            rows, payload = self._request_rows(code, start_date, segment_end, adjust_suffix, req_count=req_count)
             raw_payloads.append(payload)
             if not rows:
                 break
+            raw_row_count = len(rows)
 
             parsed: list[dict] = []
             for row in rows:
@@ -247,9 +258,9 @@ class TencentHKProvider:
                 frames.append(requested)
 
             oldest_date = raw["date"].min()
-            # Only stop early when the server returned fewer rows than its hard page cap
-            # or we already reached/passed the requested start_date.
-            if oldest_date <= start_date or len(raw) < _MAX_BARS_PER_REQUEST:
+            # Stop early when we reached/passed start_date or when the server returned
+            # fewer raw rows than requested (before row cleaning/deduplication).
+            if oldest_date <= start_date or raw_row_count < req_count:
                 break
 
             next_end = oldest_date - timedelta(days=1)

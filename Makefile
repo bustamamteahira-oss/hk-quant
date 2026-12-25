@@ -7,7 +7,7 @@ test:
 	pytest
 
 lint:
-	ruff check src tests
+	ruff check src tests scripts
 
 smoke:
 	python -m hkrocket.cli sync-universe --dry-run

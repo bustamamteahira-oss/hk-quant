@@ -78,7 +78,22 @@ def _compute_labels_xhkg_sessions(
         date_valid_mask[i] = True
         sidx_arr[i] = int(date_to_sidx[d])
 
-    max_sidx = int(sidx_arr[date_valid_mask].max()) if date_valid_mask.any() else -10**9
+    valid_idx = np.flatnonzero(date_valid_mask)
+    if valid_idx.size != n_rows:
+        codes = codes[valid_idx]
+        date_values = date_values[valid_idx]
+        opens = opens[valid_idx]
+        highs = highs[valid_idx]
+        lows = lows[valid_idx]
+        volumes = volumes[valid_idx]
+        sidx_arr = sidx_arr[valid_idx]
+        date_valid_mask = date_valid_mask[valid_idx]
+        n_rows = len(codes)
+
+    if n_rows == 0:
+        return pd.DataFrame(columns=LABEL_COLUMNS)
+
+    max_sidx = int(sidx_arr.max())
     outputs: list[pd.DataFrame] = []
 
     for horizon in sorted({int(value) for value in horizons}):
@@ -150,6 +165,7 @@ def _compute_labels_xhkg_sessions(
             win_sidx = sidx_arr[start_p:end_p]
             win_highs = highs[start_p:end_p]
             win_lows = lows[start_p:end_p]
+            win_vols = volumes[start_p:end_p]
 
             if max_entry_session_gap is not None:
                 internal_gap = (
@@ -164,8 +180,10 @@ def _compute_labels_xhkg_sessions(
             prices_valid = (
                 np.isfinite(win_highs).all()
                 and np.isfinite(win_lows).all()
+                and np.isfinite(win_vols).all()
                 and (win_highs > 0).all()
                 and (win_lows > 0).all()
+                and (win_vols > 0).all()
                 and (win_highs >= win_lows).all()
             )
             if not prices_valid:
@@ -237,11 +255,14 @@ def compute_labels_for_security(
         return pd.DataFrame(columns=LABEL_COLUMNS)
 
     price_basis, complete_status = price_basis_label(adjustment_type)
-    df = bars.sort_values("trade_date").reset_index(drop=True)
+    df = bars.copy()
+    df["_parsed_td"] = pd.to_datetime(df["trade_date"], errors="coerce").dt.date
+    df = df.dropna(subset=["_parsed_td"]).sort_values("_parsed_td").reset_index(drop=True)
+    if df.empty:
+        return pd.DataFrame(columns=LABEL_COLUMNS)
     n_rows = len(df)
     codes = df["stock_code"].astype(str).to_numpy()
-    dates = pd.to_datetime(df["trade_date"], errors="coerce")
-    date_values = dates.dt.date.to_numpy()
+    date_values = df["_parsed_td"].to_numpy()
     opens = _numeric_array(df["open"])
     highs = _numeric_array(df["high"])
     lows = _numeric_array(df["low"])

@@ -21,6 +21,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_PATH="${SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${REPO_ROOT}"
 
@@ -250,7 +251,7 @@ if [ "${USE_CAFFEINATE}" = "1" ] && [ "${CAFFEINATED:-0}" != "1" ] && command -v
       SKIP_HKEX="${SKIP_HKEX}" SKIP_FACTORS="${SKIP_FACTORS}" RUN_CHECKS="${RUN_CHECKS}" \
       FORCE_INSTALL="${FORCE_INSTALL}" CODES_FILE="${CODES_FILE}" ALLOW_UNLISTED="${ALLOW_UNLISTED}" \
       ORDINARY_ONLY="${ORDINARY_ONLY}" CONFIG_PATH="${CONFIG_PATH}" \
-      caffeinate -i bash "${BASH_SOURCE[0]}" "${STAGE}"
+      caffeinate -i bash "${SCRIPT_PATH}" "${STAGE}"
   fi
 fi
 

@@ -4,7 +4,9 @@ import hashlib
 import html as html_lib
 import json
 import logging
+import os
 import re
+import tempfile
 import time
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -148,6 +150,9 @@ def _parse_sales_records(sales_text: str) -> dict[str, tuple[float | None, int]]
             continue
         if stripped.startswith("*") and "SHORT" in upper:
             continue
+        if upper.startswith(("END OF", "NOTE:", "NOTES:", "LEGEND:", "TOTAL ")):
+            current_code = None
+            continue
         match = _SALES_START_RE.match(line)
         leading_spaces = len(line) - len(line.lstrip(" "))
         if match and leading_spaces < 10:
@@ -164,6 +169,10 @@ def _parse_sales_records(sales_text: str) -> dict[str, tuple[float | None, int]]
             else:
                 lines_by_code.setdefault(current_code, [])
         elif current_code is not None and line.startswith(" " * 10):
+            # Ignore indented footer stamps such as ISO dates (e.g. 2026-12-24).
+            if re.search(r"\b\d{4}-\d{2}-\d{2}\b", stripped):
+                current_code = None
+                continue
             lines_by_code[current_code].append(stripped)
 
     results: dict[str, tuple[float | None, int]] = {}
@@ -422,7 +431,22 @@ class HKEXDailyQuotationsProvider:
             target_meta_path = archive_dir / f"{versioned_name}.meta.json"
             supersedes = latest_path.name
 
-        target_path.write_bytes(raw_bytes)
+        def _atomic_write_bytes(dest: Path, data: bytes) -> None:
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=dest.parent)
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(data)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp_name, dest)
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+
+        _atomic_write_bytes(target_path, raw_bytes)
         meta: dict[str, object] = {
             "source_url": url,
             "board": "GEM" if board.lower() == "gem" else "Main Board",
@@ -435,7 +459,7 @@ class HKEXDailyQuotationsProvider:
         }
         if supersedes is not None:
             meta["supersedes"] = supersedes
-        target_meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        _atomic_write_bytes(target_meta_path, json.dumps(meta, indent=2).encode("utf-8"))
         return parse_daily_quotation_html(
             raw_html, trade_date, board, raw_file_path=str(target_path)
         )

@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 
@@ -20,7 +21,7 @@ COLUMN_ALIASES = {
     "close": ["收盘", "收盘价", "最新价", "close", "closing", "price", "收"],
     "volume": ["成交量", "成交股数", "volume", "vol"],
     "amount": ["成交额", "成交金额", "amount", "turnover_value", "turn", "成交额(港元)"],
-    "turnover_rate": ["换手率", "turnover_rate", "turnover"],
+    "turnover_rate": ["换手率", "turnover_rate"],
 }
 
 
@@ -37,9 +38,9 @@ def normalize_stock_code(value: Any) -> str:
         raise ValueError("stock code is empty")
     raw = re.sub(r"\.HK$", "", raw)
     raw = re.sub(r"^HK", "", raw)
-    if re.fullmatch(r"\d+\.0+", raw):
+    if re.fullmatch(r"[0-9]+\.0+", raw):
         raw = raw.split(".", 1)[0]
-    if not raw.isdigit() or not (1 <= len(raw) <= 5) or int(raw) <= 0:
+    if not (raw.isascii() and raw.isdigit()) or not (1 <= len(raw) <= 5) or int(raw) <= 0:
         raise ValueError(f"invalid stock code: {value!r}")
     return raw.zfill(5)
 
@@ -229,6 +230,9 @@ def normalize_bars(frame: pd.DataFrame, stock_code: str) -> pd.DataFrame:
         output[field] = pd.to_numeric(frame[mapping[field]], errors="coerce") if field in mapping else pd.NA
     output["stock_code"] = normalize_stock_code(stock_code)
     output = output.dropna(subset=["trade_date", "open", "high", "low", "close", "volume"])
+    for col in ("open", "high", "low", "close", "volume"):
+        output = output[np.isfinite(output[col].to_numpy(dtype="float64"))]
+    output = output[output["volume"] >= 0]
     output["volume"] = output["volume"].round().astype("int64")
     return output.sort_values("trade_date").drop_duplicates("trade_date", keep="last")[columns_out].reset_index(drop=True)
 
@@ -237,7 +241,7 @@ def normalize_bars(frame: pd.DataFrame, stock_code: str) -> pd.DataFrame:
 def invalid_ohlc_mask(
     frame: pd.DataFrame, tolerance: float = OHLC_PRICE_TOLERANCE
 ) -> pd.Series:
-    """Return rows whose OHLC prices are non-positive, missing, or violate range beyond tolerance."""
+    """Return rows whose OHLC prices are non-positive, non-finite, missing, or violate range beyond tolerance."""
     if tolerance < 0:
         raise ValueError("OHLC tolerance must be non-negative")
     if frame.empty:
@@ -250,8 +254,15 @@ def invalid_ohlc_mask(
         column: pd.to_numeric(frame[column], errors="coerce")
         for column in required
     }
+    non_finite = (
+        ~np.isfinite(prices["open"].to_numpy(dtype="float64", na_value=np.nan))
+        | ~np.isfinite(prices["high"].to_numpy(dtype="float64", na_value=np.nan))
+        | ~np.isfinite(prices["low"].to_numpy(dtype="float64", na_value=np.nan))
+        | ~np.isfinite(prices["close"].to_numpy(dtype="float64", na_value=np.nan))
+    )
     invalid = (
-        (prices["open"] <= 0)
+        pd.Series(non_finite, index=frame.index, dtype=bool)
+        | (prices["open"] <= 0)
         | (prices["high"] <= 0)
         | (prices["low"] <= 0)
         | (prices["close"] <= 0)
@@ -285,8 +296,15 @@ def nominal_close_outside_hl_mask(
         column: pd.to_numeric(frame[column], errors="coerce")
         for column in required
     }
+    all_finite = (
+        np.isfinite(prices["open"].to_numpy(dtype="float64", na_value=np.nan))
+        & np.isfinite(prices["high"].to_numpy(dtype="float64", na_value=np.nan))
+        & np.isfinite(prices["low"].to_numpy(dtype="float64", na_value=np.nan))
+        & np.isfinite(prices["close"].to_numpy(dtype="float64", na_value=np.nan))
+    )
     valid_range = (
-        (prices["open"] > 0)
+        pd.Series(all_finite, index=frame.index, dtype=bool)
+        & (prices["open"] > 0)
         & (prices["high"] > 0)
         & (prices["low"] > 0)
         & (prices["close"] > 0)

@@ -19,9 +19,11 @@
         </div>
       </div>
       <div class="top-actions">
+        <button class="job-pill hidden" id="topJobPill" title="点击跳转到 08 查看实时任务日志"><span class="job-pill-dot"></span><span id="topJobPillText">运行中</span></button>
         <div class="load-state" id="loadState"><i class="dot"></i><span>正在连接本地服务…</span></div>
         <select class="top-select hidden" id="studyDirSelect" title="切换 reports/ 下的研究输出目录"></select>
-        <button class="btn btn-quiet" id="chooseFolderBtn" title="离线模式：手动选择本地 CSV 目录">载入本地目录</button>
+        <button class="btn btn-quiet kbd-btn" id="cmdPaletteBtn" title="快捷跳转与股票 K 线搜索 (Ctrl+K / ⌘K)">搜索 <kbd>⌘K</kbd></button>
+        <button class="btn btn-quiet" id="chooseFolderBtn" title="离线模式：手动选择本地 CSV 目录">载入目录</button>
         <button class="btn btn-quiet" id="summaryBtn" disabled>研究摘要</button>
         <button class="icon-btn" id="themeBtn" title="切换亮/暗主题">◐</button>
         <input id="folderInput" type="file" webkitdirectory directory multiple hidden>
@@ -29,7 +31,7 @@
     </header>
 
     <div class="evidence-strip">
-      <span class="evidence-item"><b>GROSS</b> 纯毛收益，不含佣金 / 印花税 / 滑点</span>
+      <span class="evidence-item"><b>GROSS</b> 纯毛收益，不含佣金 / 印花税 / 滑点（聚焦暴涨捕获）</span>
       <span class="evidence-item"><b>BIAS</b> 存在退市幸存者偏差</span>
       <span class="evidence-item"><b>XHKG</b> 严格港股交易日 RANGE 窗口</span>
       <span class="evidence-item"><b>OOS</b> 探索网格 ≠ 样本外验证</span>
@@ -47,6 +49,7 @@
         <button class="nav-item" data-tab="quality"><span class="nav-index">06</span><span>数据质量</span><small>raw vs tr_verified</small></button>
         <button class="nav-item" data-tab="watchlist"><span class="nav-index">07</span><span>每日盯盘台账</span><small>Watchlist &amp; Paper</small></button>
         <button class="nav-item" data-tab="ops"><span class="nav-index">08</span><span>数据与任务</span><small>Sync &amp; Train</small></button>
+        <button class="nav-item" data-tab="ai"><span class="nav-index">09</span><span>AI 模型与回踩</span><small>ML Alpha &amp; Pullback</small></button>
 
         <div class="side-bottom">
           <div class="side-label">DATA CONTRACT</div>
@@ -56,7 +59,7 @@
             <div class="contract-row"><span>策略计算</span><b>Python 上游</b></div>
             <div class="contract-row"><span>运行中任务</span><b id="sideJobLabel">空闲</b></div>
           </div>
-          <div class="side-foot">HK Quant Workbench v2.0<br>Local-first · No broker API</div>
+          <div class="side-foot">HK Quant Workbench v3.0<br>Local-first · No broker API</div>
         </div>
       </aside>
 
@@ -85,7 +88,7 @@
               <div class="chart-legend"><span><i class="legend-dot good"></i>条件比 u/(u+l) ≥ 33.33%</span><span><i class="legend-dot bad"></i>条件比 u/(u+l) &lt; 33.33%</span><span class="legend-line"></span>纯二元参考线 y = 0.5x（总期望请看毛均收益）</div>
             </article>
             <article class="panel">
-              <div class="panel-head"><div><h2>策略定位（A–J）</h2><p>按研究与实盘观察用途分层，不代表单票上涨保障</p></div><span class="tag">11 Rules</span></div>
+              <div class="panel-head"><div><h2>策略定位（A–J / Touch / MC）</h2><p>按研究与实盘观察用途分层，不代表单票上涨保障</p></div><span class="tag" id="ruleCountTag">16 Rules</span></div>
               <div class="strategy-list" id="strategyCards"></div>
             </article>
           </div>
@@ -296,13 +299,13 @@
               <div class="inline-filters">
                 <select id="touchDirSelect" class="top-select hidden" title="切换 reports/touch_study_* 结果"></select>
                 <label>视图 <select id="touchMatrixMode"><option value="best_liq1m">最佳 &ge;100万</option><option value="g_dual_rv6">锚点 G双开+RV6</option><option value="base">随机基准</option></select></label>
-                <label>指标 <select id="touchMatrixMetric"><option value="test_hit">测试命中率</option><option value="test_lift">Lift 倍数</option><option value="test_excess_pp">超额 pp</option><option value="test_mae_med">MAE 中位</option></select></label>
+                <label>指标 <select id="touchMatrixMetric"><option value="test_matched_excess_pp" selected>匹配超额 pp</option><option value="test_matched_lift">匹配 Lift</option><option value="test_hit">测试命中率</option><option value="test_lift">全池 Lift</option><option value="test_excess_pp">全池超额 pp</option><option value="test_mae_med">MAE 中位</option></select></label>
               </div>
             </div>
             <details class="audit-details" style="margin:0 0 12px;padding:10px 12px;background:var(--surface2);border:1px solid var(--line);border-radius:9px">
               <summary>怎么看触达矩阵？（避开高波动与插针陷阱 · 含审计修正说明）</summary>
               <div class="small muted" style="margin-top:8px;line-height:1.65">
-                <p style="margin:0 0 6px;color:#ffb4a2"><strong>审计撤回声明：</strong>旧版 <code>touch_study_20261224</code>（<code>43.4% / 46.9% / 28.1%</code>、<code>349</code> 组）因留出测试集泄漏、<code>deduplicate_causal_mask</code> 参数反序及未分档基准，<strong>旧结论已作废</strong>；请使用修复后的代码重跑 <code>hkrocket touch-study</code>。</p>
+                <p class="audit-warn-text" style="margin:0 0 6px"><strong>审计撤回声明：</strong>旧版 <code>touch_study_20261224</code>（<code>43.4% / 46.9% / 28.1%</code>、<code>349</code> 组）因留出测试集泄漏、<code>deduplicate_causal_mask</code> 参数反序及未分档基准，<strong>旧结论已作废</strong>；请使用修复后的代码重跑 <code>hkrocket touch-study</code>。</p>
                 <p style="margin:0 0 6px"><strong>「曾摸到 +y%」&ne; 保证按 +y% 卖出。</strong>请同时盯：<strong>① <code>匹配超额</code> 与 <code>95%CI(分块)</code></strong>（默认严格 <code>T+1</code> + 同 <code>(z_hkd, active_days_min)</code> 冷却去重匹配基准 + <strong>精确截断配对区块 Bootstrap</strong>）；<strong>② <code>到期毛均</code> &gt; 0</strong>；<strong>③ <code>稳稳触达(clean)</code></strong>；<strong>④ <code>MAE 中位 / P10</code></strong>。</p>
                 <p style="margin:0">新版仅用 Train+Val 选优（第一阶段已去重 + 重叠修正启发式 Bonferroni 门槛，<strong>非形式化 FWER=5% 保证</strong>），留出 Test 段只跑一次；仍不含税费/滑点，存在退市幸存者偏差。</p>
               </div>
@@ -434,17 +437,17 @@
             <div class="rule-guide-grid">
               <div class="rule-guide-item">
                 <strong>🟠 10天冲+15%（短线爆破 · 待重跑复核）</strong>
-                <span style="color:#ffb4a2">旧版 <code>touch_study_20261224</code> 统计因测试集泄漏与去重参数反序已撤回，请重跑 <code>hkrocket touch-study</code> 获取无泄漏结果。</span><br>
+                <span class="audit-warn-text">旧版 <code>touch_study_20261224</code> 统计因测试集泄漏与去重参数反序已撤回，请重跑 <code>hkrocket touch-study</code> 获取无泄漏结果。</span><br>
                 规则：成交额≥200万 · 5日均量≥5倍 · 5日额比≥3倍 · 20日活跃≥15天 · 突破40日高 · 收盘在当日高点前20% · 5日内≥3天放量 · 市场≥40%站上20日线 · 排除复牌/近5日公告。
               </div>
               <div class="rule-guide-item">
                 <strong>🔵 15天冲+15%（大样本候选 · 待重跑复核）</strong>
-                <span style="color:#ffb4a2">旧版统计已撤回，请重跑 <code>hkrocket touch-study</code> 获取无泄漏结果。</span><br>
+                <span class="audit-warn-text">旧版统计已撤回，请重跑 <code>hkrocket touch-study</code> 获取无泄漏结果。</span><br>
                 规则：成交额≥100万 · 5日均量≥4倍 · 20日活跃≥12天 · 收盘在当日高点前30% · 5日内≥4天放量 · 近20日涨幅≥+5%。
               </div>
               <div class="rule-guide-item">
-                <strong>🟣 15天冲+30%（大波段候选 · 待重跑复核）</strong>
-                <span style="color:#ffb4a2">旧版统计已撤回，请重跑 <code>hkrocket touch-study</code> 获取无泄漏结果。</span><br>
+                <strong>🟢 15天冲+30%（大波段候选 · 待重跑复核）</strong>
+                <span class="audit-warn-text">旧版统计已撤回，请重跑 <code>hkrocket touch-study</code> 获取无泄漏结果。</span><br>
                 规则：成交额≥300万 · 20日均量≥5倍 · 20日活跃≥15天 · 突破40日高 · 5日内≥4天放量 · 排除复牌/近5日公告。
               </div>
               <div class="rule-guide-item">
@@ -458,7 +461,7 @@
                 规则：成交额≥200万 · 20日活跃≥12天 · 10日中位量比≥2.5倍 · 10日中位额比≥1.5倍 · 突破10日高 · 5日内≥4天放量 · 5日涨≤25% · 市场双开关开启。
               </div>
               <div class="rule-guide-item">
-                <strong>🟢 主推低波·20天（经典主推）</strong>
+                <strong>💚 主推低波·20天（经典主推）</strong>
                 来源：前期研究阶段锁定并经嵌套滚动验证（退出 20日 +30%/-15%）。<br>
                 规则：成交额≥100万 · 20日均量≥2倍 · 突破40日高 · 收盘前30% · 5日内≥3天放量 · 20日振幅≤40% · 5日涨≤35%。<br>
                 <span class="muted">提示：所有回测均为纯毛收益（未扣印花税/佣金/滑点），存在退市幸存者偏差。</span>
@@ -467,7 +470,7 @@
           </details>
 
           <article class="panel table-panel watch-table-panel">
-            <div class="panel-head"><div><h2>每日候选股票（点击列头排序 · 悬停标签看条件 · 点击名称跳雪球）</h2><p>已覆盖全部策略（含 10天冲+15% / 15天冲+15% / 15天冲+30% 零遗漏全市场扫描）；右侧「触发原因明细」写明了实际值与门槛对照</p></div><span class="tag" id="notesSyncTag">备注保存在本地</span></div>
+            <div class="panel-head"><div><h2>每日候选股票（点击代码打开 K 线抽屉 · 点击列头排序 · 点击名称跳雪球）</h2><p>已覆盖全部策略（含 10天冲+15% / 15天冲+15% / 15天冲+30% 零遗漏全市场扫描）；右侧「触发原因明细」写明了实际值与门槛对照</p></div><span class="tag" id="notesSyncTag">备注保存在本地</span></div>
             <div class="table-scroll" id="watchTable"></div>
           </article>
 
@@ -475,7 +478,7 @@
             <div class="panel-head">
               <div>
                 <h2>历史挖掘全量记录 &amp; 后续走势对照台账（paper_track_ledger.csv）</h2>
-                <p>完整展示历史上每一天挖出的标的、触发原因明细与后续 3/5/10/20/30 日涨跌/最高/最差/结算结果（无 100 条截断；「实盘前向」为真跟踪，「历史回放」供对照复核）</p>
+                <p>完整展示历史上每一天挖出的标的、触发原因明细与后续 3/5/10/20/30 日涨跌/最高/最差/结算结果（默认分页 100 条保持流畅；「实盘前向」为真跟踪，「历史回放」供对照复核）</p>
               </div>
               <div class="paper-actions">
                 <select id="backfillDaysSelect" class="top-select hidden" title="选择回填最近多少个交易日的历史挖掘记录（同时补全旧行的触发原因明细）">
@@ -489,6 +492,11 @@
               </div>
             </div>
             <div class="table-scroll" id="autoPaperSummary"></div>
+            <div class="paper-chart-wrap">
+              <canvas id="paperEquityChart" aria-label="纸面台账累计毛收益曲线"></canvas>
+              <div class="chart-empty" id="paperEquityEmpty">暂无已结算交易累计收益曲线</div>
+            </div>
+            <div class="chart-legend" id="paperEquityLegend"></div>
             <div class="ledger-filter-bar">
               <label>筛选策略
                 <select id="ledRuleFilter">
@@ -543,10 +551,10 @@
               <span id="autoPaperFilterStats">等待加载台账...</span>
               <span class="toolbar-spacer"></span>
               <label class="small muted">每页显示
-                <select id="ledPageSize" style="background:var(--surface2);border:1px solid var(--line);color:var(--text);border-radius:5px;padding:2px 6px;font:inherit;font-size:10px">
-                  <option value="100">100 条</option>
+                <select id="ledPageSize" style="background:var(--surface2);border:1px solid var(--line);color:var(--text);border-radius:5px;padding:3px 6px;font:inherit;font-size:10.5px">
+                  <option value="100" selected>100 条</option>
                   <option value="500">500 条</option>
-                  <option value="0" selected>全部不分页</option>
+                  <option value="0">全部不分页</option>
                 </select>
               </label>
               <button class="btn btn-quiet" id="ledResetBtn">重置</button>
@@ -586,6 +594,13 @@
 
           <div class="kpi-grid four" id="opsStatusKpis"></div>
 
+          <div class="target-bundle-bar">
+            <label>目标数据包（读取类任务共用）
+              <select id="opTargetBundle" title="用于扫描、台账回填、自定义重算、研究、回踩、AI模型和 K 线抽屉读取的 Parquet 数据包"></select>
+            </label>
+            <span class="muted small">下方「新建同步/导出版本名」仅用于创建新包，不再覆盖读取目标。</span>
+          </div>
+
           <div class="grid-2">
             <article class="panel">
               <div class="panel-head"><div><h2>常用一键流水线</h2><p>日常收盘后与研究重跑无需打开终端</p></div><span class="tag">安全白名单</span></div>
@@ -594,12 +609,12 @@
                   <div><h3>一键每日同步 + 扫描 + 更新台账</h3><p>Tencent/Sina 增量日线 → HKEX 报价单 → 复权因子 → 对账主线 → tr_verified → 新建日期数据包（不默认覆盖旧包）→ 扫描与台账</p></div>
                   <div class="ops-form">
                     <label>回看天数 <input id="opSyncLookback" type="number" min="1" max="60" value="10"></label>
-                    <label>数据包版本 <input id="opSyncDataset" type="text" placeholder="留空自动新建日期版本"></label>
+                    <label>新建同步/导出版本名 <input id="opSyncDataset" type="text" placeholder="留空自动按日期新建"></label>
                     <button class="btn btn-primary" data-job="daily_sync_and_scan">立即执行</button>
                   </div>
                 </div>
                 <div class="ops-card">
-                  <div><h3>秒级收盘扫描 + 更新纸面台账</h3><p>不拉网，直接基于已有 Parquet 包重算今日候选与回填台账（通常 1–3 秒）</p></div>
+                  <div><h3>秒级收盘扫描 + 更新纸面台账</h3><p>不拉网，直接基于目标 Parquet 包重算今日候选与回填台账（通常 1–3 秒）</p></div>
                   <div class="ops-form">
                     <label>回放日期(可选) <input id="opScanDate" type="date"></label>
                     <button class="btn btn-secondary" data-job="daily_scan_only">秒级扫描</button>
@@ -612,12 +627,46 @@
                     <button class="btn btn-quiet" data-job="paper_track_backfill">执行回填</button>
                   </div>
                 </div>
+                <div class="ops-card">
+                  <div><h3>单项数据维护 / 导出</h3><p>按需单独执行证券清单、报价单、复权因子、历史 K 线回补或数据包导出</p></div>
+                  <div class="ops-form flex-wrap">
+                    <button class="btn btn-quiet" data-job="sync_universe">刷新证券清单</button>
+                    <button class="btn btn-quiet" data-job="sync_factors">同步复权因子</button>
+                    <button class="btn btn-quiet" data-job="sync_hkex_quotations">同步 HKEX 报价单</button>
+                    <button class="btn btn-quiet" data-job="export_bundle">重建复权并导出包</button>
+                  </div>
+                  <div class="ops-form grid" style="margin-top:8px">
+                    <label>回补源 <select id="opBfSource"><option value="tencent">tencent</option><option value="sina">sina</option><option value="auto">auto</option></select></label>
+                    <label>起始日 <input id="opBfStart" type="date" value="2020-01-01"></label>
+                    <label>限股数(空=全量) <input id="opBfLimit" type="number" min="1" max="5000" placeholder="可选"></label>
+                    <button class="btn btn-quiet" data-job="backfill_bars">回补历史 K 线</button>
+                  </div>
+                </div>
               </div>
             </article>
 
             <article class="panel">
-              <div class="panel-head"><div><h2>全量研究 / 训练评估 &amp; 数据维护</h2><p>自定义周期、止盈止损或执行单项数据维护</p></div><span class="tag">DuckDB 单写锁</span></div>
+              <div class="panel-head"><div><h2>全量研究 / AI 训练与参数挖掘</h2><p>纯毛收益最大化目标（零交易成本口径），完成后自动刷新对应看板</p></div><span class="tag">Parquet 只读并发安全</span></div>
               <div class="ops-cards">
+                <div class="ops-card">
+                  <div><h3>AI 多头暴涨预测 + 无封顶移动止盈研究</h3><p>48 个严格因果特征 + 棘轮保本/吊灯移动止盈（零盘中前视）+ 净化滚动验证，完成后在 Tab 09 查看</p></div>
+                  <div class="ops-form grid">
+                    <label>模型后端 <select id="opMlBackend"><option value="auto">auto (自动优选)</option><option value="lightgbm">lightgbm</option><option value="sklearn">sklearn</option><option value="numpy_linear">numpy_linear</option></select></label>
+                    <label>最大持有期(日) <input id="opMlHorizon" type="number" min="5" max="90" value="30"></label>
+                    <label>吊灯回撤(小数) <input id="opMlTrailPct" type="number" min="0.03" max="0.40" step="0.01" value="0.12"></label>
+                    <label>每日 Top-K <input id="opMlTopK" type="number" min="1" max="30" value="5"></label>
+                    <label>输出目录名 <input id="opMlOut" type="text" placeholder="留空自动按日期新建"></label>
+                    <button class="btn btn-primary" data-job="run_ml_alpha">运行 AI 多头研究</button>
+                  </div>
+                </div>
+                <div class="ops-card">
+                  <div><h3>回踩确认 vs T+1 追高对比研究 (v2.4)</h3><p>共同母队列对比追高 T+1、盘中触价挂单（无收盘前视）、回踩缩量确认与紧凑止损，完成后在 Tab 09 查看</p></div>
+                  <div class="ops-form grid">
+                    <label>去重冷却期(日) <input id="opPbCooldown" type="number" min="1" max="60" value="10"></label>
+                    <label>输出目录名 <input id="opPbOut" type="text" placeholder="留空自动按日期新建"></label>
+                    <button class="btn btn-secondary" data-job="run_pullback_study">运行回踩对比研究</button>
+                  </div>
+                </div>
                 <div class="ops-card">
                   <div><h3>运行 Phase 2A-5 研究与真嵌套训练验证</h3><p>重跑 A–J、池内排序器、Regime 开关、自适应止损与 Nested Walk-Forward（全市场约 5 分钟）</p></div>
                   <div class="ops-form grid">
@@ -652,21 +701,6 @@
                     <button class="btn btn-primary" data-job="run_touch_study">开始触达概率挖掘</button>
                   </div>
                 </div>
-                <div class="ops-card">
-                  <div><h3>单项数据维护 / 导出</h3><p>按需单独执行证券清单、报价单、复权因子、历史 K 线回补或数据包导出</p></div>
-                  <div class="ops-form flex-wrap">
-                    <button class="btn btn-quiet" data-job="sync_universe">刷新证券清单</button>
-                    <button class="btn btn-quiet" data-job="sync_factors">同步复权因子</button>
-                    <button class="btn btn-quiet" data-job="sync_hkex_quotations">同步 HKEX 报价单</button>
-                    <button class="btn btn-quiet" data-job="export_bundle">重建复权并导出包</button>
-                  </div>
-                  <div class="ops-form grid" style="margin-top:8px">
-                    <label>回补源 <select id="opBfSource"><option value="tencent">tencent</option><option value="sina">sina</option><option value="auto">auto</option></select></label>
-                    <label>起始日 <input id="opBfStart" type="date" value="2020-01-01"></label>
-                    <label>限股数(空=全量) <input id="opBfLimit" type="number" min="1" max="5000" placeholder="可选"></label>
-                    <button class="btn btn-quiet" data-job="backfill_bars">回补历史 K 线</button>
-                  </div>
-                </div>
               </div>
             </article>
           </div>
@@ -688,13 +722,138 @@
           </div>
         </section>
 
+        <!-- 09 AI ALPHA & PULLBACK -->
+        <section class="tab-panel" id="tab-ai">
+          <div class="page-heading">
+            <div>
+              <div class="eyebrow">ML ALPHA &amp; EXECUTION ROUTER / 09</div>
+              <h1>AI 多头暴涨预测与回踩买入对比</h1>
+              <p>纯粹聚焦毛收益与大暴涨捕获（忽略交易成本）；采用棘轮保本 + 无封顶吊灯移动止盈（严格前一日高点，零盘中前视）与净化滚动样本外验证。</p>
+            </div>
+            <div class="heading-right">
+              <select id="mlDirSelect" class="top-select hidden" title="切换 reports/ml_alpha_* 目录"></select>
+              <select id="pullbackDirSelect" class="top-select hidden" title="切换 reports/pullback_study_* 目录"></select>
+              <button class="btn btn-primary" id="runMlQuickBtn">运行 AI 多头研究</button>
+              <button class="btn btn-secondary" id="runPbQuickBtn">运行回踩对比研究</button>
+            </div>
+          </div>
+
+          <div class="kpi-grid four" id="aiKpis"></div>
+
+          <div class="grid-2">
+            <article class="panel chart-panel">
+              <div class="panel-head">
+                <div><h2>样本外滚动组合净值曲线（10 槽位等权）</h2><p>对比 AI Top-K + 移动止盈 vs 固定障碍 vs 规则 G vs 全流动池基准（平仓日入账）</p></div>
+                <span class="tag">ml_equity_curve.csv</span>
+              </div>
+              <div class="chart-wrap tall"><canvas id="mlEquityChart" aria-label="AI 样本外净值曲线"></canvas><div class="chart-empty" id="mlEquityEmpty">尚未加载 AI 研究结果，点击右上角「运行 AI 多头研究」</div></div>
+              <div class="chart-legend" id="mlEquityLegend"></div>
+            </article>
+            <article class="panel chart-panel">
+              <div class="panel-head">
+                <div><h2>前 15 核心因果特征权重</h2><p>仅允许信号日及之前严格因果特征，绝不含 posthoc / 前向列</p></div>
+                <span class="tag">ml_feature_importance.csv</span>
+              </div>
+              <div class="chart-wrap tall"><canvas id="mlImpChart" aria-label="特征重要性图"></canvas><div class="chart-empty" id="mlImpEmpty">等待 ml_feature_importance.csv</div></div>
+            </article>
+          </div>
+
+          <div class="grid-2">
+            <article class="panel table-panel">
+              <div class="panel-head"><div><h2>模型与退出机制样本外对比</h2><p>移动止盈不设上限，避免截断港股肥尾暴涨</p></div><span class="tag">ml_model_comparison.csv</span></div>
+              <div class="table-scroll" id="mlCompTable"></div>
+            </article>
+            <article class="panel table-panel">
+              <div class="panel-head"><div><h2>逐折 Expanding Purged WF 指标</h2><p>每折严格剔除 window_end_date &gt;= test_start 的训练行；截面标准化按日独立计算</p></div><span class="tag">ml_fold_metrics.csv</span></div>
+              <div class="table-scroll" id="mlFoldTable"></div>
+            </article>
+          </div>
+
+          <article class="panel table-panel">
+            <div class="panel-head">
+              <div><h2>AI 最新收盘预测候选池（点击代码打开 K 线抽屉）</h2><p>依据预测暴涨收益率 + 冲+20%概率 − 急跌-15%概率分日排序；高急跌风险自动路由为「等待缩量回踩确认」</p></div>
+              <span class="tag" id="mlSignalsDateTag">—</span>
+            </div>
+            <div class="table-scroll" id="mlSignalsTable"></div>
+          </article>
+
+          <article class="panel table-panel">
+            <div class="panel-head">
+              <div><h2>回踩确认 vs T+1 追高对比（Pullback v2.4）</h2><p>同一母队列对比：A 追高 T+1 开盘 vs B 盘中触价挂单（无收盘前视） vs C 回踩缩量确认 vs D 开盘突破 vs E 确认+紧凑止损</p></div>
+              <span class="tag">pullback_comparison.csv</span>
+            </div>
+            <div class="kpi-grid four" id="pbSummaryKpis"></div>
+            <div class="table-scroll" id="pbCompTable"></div>
+          </article>
+        </section>
+
         <footer class="app-footer">
-          <span>HK QUANT · INTEGRATED LOCAL RESEARCH WORKBENCH</span>
-          <span>Schema 2.1.0 · Frontend never recalculates strategy returns / labels / scores</span>
+          <span>HK QUANT · INTEGRATED LOCAL RESEARCH WORKBENCH v3.0</span>
+          <span>Obsidian Slate Terminal · Frontend never recalculates strategy returns / labels / scores</span>
         </footer>
       </main>
     </div>
   </div>
+
+  <!-- Slide-over K-Line Candlestick Drawer -->
+  <div class="drawer-backdrop" id="klineBackdrop"></div>
+  <aside class="kline-drawer" id="klineDrawer" aria-label="个股 K 线与信号明细抽屉" aria-hidden="true">
+    <div class="drawer-head">
+      <div>
+        <div class="eyebrow">K-LINE &amp; SIGNALS</div>
+        <h2 id="klineTitle">个股 K 线</h2>
+        <div class="small muted" id="klineSub">—</div>
+      </div>
+      <div class="paper-actions">
+        <a class="btn btn-quiet" id="klineXueqiuLink" href="#" target="_blank" rel="noopener noreferrer">雪球主页 ↗</a>
+        <button class="icon-btn" id="klineCloseBtn" title="关闭 (Esc)">×</button>
+      </div>
+    </div>
+    <div class="drawer-body">
+      <div class="kline-tf-row">
+        <div class="kline-tf-btns" id="klineTfBtns">
+          <button class="btn btn-quiet" data-days="60">60 日</button>
+          <button class="btn btn-quiet active" data-days="120">120 日</button>
+          <button class="btn btn-quiet" data-days="250">250 日</button>
+        </div>
+        <span class="tag" id="klineBasisTag">—</span>
+      </div>
+      <div class="kline-hud" id="klineHud">悬停 K 线查看当日 OHLCV 与均线</div>
+      <div class="kline-canvas-wrap">
+        <canvas id="klineCanvas" aria-label="个股日 K 线蜡烛图"></canvas>
+        <div class="chart-empty" id="klineEmpty">正在加载日 K 数据…</div>
+      </div>
+      <div class="chart-legend">
+        <span class="legend-item"><i class="legend-dot" style="background:var(--green)"></i>阳线</span>
+        <span class="legend-item"><i class="legend-dot" style="background:var(--red)"></i>阴线</span>
+        <span class="legend-item"><i class="legend-dot" style="background:var(--amber)"></i>MA5</span>
+        <span class="legend-item"><i class="legend-dot" style="background:var(--cyan)"></i>MA20</span>
+        <span class="legend-item"><i class="legend-dot" style="background:var(--blue)"></i>MA60</span>
+        <span class="legend-item"><i class="legend-dot" style="background:var(--sky)"></i>信号 / 退出标记</span>
+      </div>
+      <div class="drawer-metrics" id="klineMetrics"></div>
+      <div class="drawer-note-bar">
+        <input id="klineNoteInput" type="text" placeholder="添加本地观察备注（自动同步至 web_notes.json）">
+        <button class="btn btn-primary" id="klineNoteSaveBtn">保存备注</button>
+      </div>
+    </div>
+  </aside>
+
+  <!-- Command Palette (Cmd+K / Ctrl+K) -->
+  <dialog id="cmdPalette" class="modal cmd-modal">
+    <div class="cmd-input-wrap">
+      <span class="muted">⌘</span>
+      <input id="cmdInput" class="cmd-input" type="text" placeholder="输入页面名称、命令，或股票代码/名称（如 00517 / 中远）…" autocomplete="off">
+      <button class="mini-btn" data-close="cmdPalette">ESC</button>
+    </div>
+    <div class="cmd-list" id="cmdList"></div>
+    <div class="cmd-foot">
+      <span>↑↓ 选择</span>
+      <span>Enter 确认</span>
+      <span>1–9 切换页面</span>
+      <span>/ 搜股票</span>
+    </div>
+  </dialog>
 
   <dialog id="summaryDialog" class="modal">
     <div class="modal-head"><div><div class="eyebrow">RESEARCH REPORT</div><h2>研究摘要</h2></div><button class="icon-btn" data-close="summaryDialog">×</button></div>

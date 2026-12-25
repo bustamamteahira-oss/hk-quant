@@ -1,9 +1,9 @@
 # HK Quant（港股小盘股启动研究平台）项目综合交接报告
 
-> **更新日期**：2026-12-25（基线：`main`，完成 `767ae1b` 深度审计全链路修复 + `pullback-study` 对照引擎）  
+> **更新日期**：2026-12-25（基线：`main`，完成全仓库逐行深度自审 + `ml-alpha` 多头暴涨预测与棘轮/吊灯止盈止损引擎 + Quant Terminal **v3.0** 前端升级）  
 > **仓库**：`bustamamteahira-oss/hk-quant`  
-> **定位**：面向港股普通股的离线数据工程、复权研究、爆发规则与触达概率挖掘、样本外验证、每日候选扫描与自动纸面跟踪台账系统。**不连接券商、不自动下单、不承诺收益。**  
-> **配套阅读**：看板缩写与指标逐项解释见 [DASHBOARD_METRICS_GUIDE.md](DASHBOARD_METRICS_GUIDE.md)。
+> **定位**：面向港股普通股的离线数据工程、复权研究、爆发规则与触达概率挖掘、AI 多头排序与移动止盈止损研究、样本外验证、每日候选扫描与自动纸面跟踪台账系统。**目标明确为忽略交易成本、最大化捕获暴涨与纯毛收益；不连接券商、不自动下单、不承诺收益。**  
+> **配套阅读**：指标缩写白话解释见 [DASHBOARD_METRICS_GUIDE.md](DASHBOARD_METRICS_GUIDE.md)；本轮逐行深度审计报告见 [SELF_DEEP_AUDIT_20261225.md](SELF_DEEP_AUDIT_20261225.md)。
 
 ---
 
@@ -11,12 +11,12 @@
 
 | 维度 | 当前状态 |
 | --- | --- |
-| **核心能力** | 多源日 K 采集 → 跨源对账主线（`policy_v2`）→ 纯乘法 `tr_verified` 复权 → 独立只读 Parquet 数据包（`v1.0.0`）→ Phase 2A-5 研究套件（`A–J` + 真嵌套 WF + 市场开关 + 自适应障碍）→ Triple-Barrier 蒙特卡洛 → `x<30天内曾涨+y%` 触达概率矩阵 → **回调 vs 追高对照（`pullback-study`）** → 秒级 `daily-scan`（含平行对照与 `TOUCH_*`）与自动纸面台账 → 零依赖本地网页工作台（`hkrocket serve`） |
-| **代码规模** | Python 3.10+（推荐 3.11），`src/hkrocket/` 单包架构，**25 个 CLI 子命令**、**25 个 pytest 测试文件**，前端为纯原生 HTML/CSS/JS（无 Node 构建链、无外部 CDN） |
-| **测试 & CI** | `pytest` + `ruff check src tests scripts` + `bash -n`（Ubuntu CI 全绿；`shell-macos` 仅手动 `workflow_dispatch` 触发） |
+| **核心能力** | 多源日 K 采集 → 跨源对账主线（`policy_v2`）→ 纯乘法 `tr_verified` 复权 → 独立只读 Parquet 数据包（`v1.0.0`）→ Phase 2A-5 研究套件（`A–J` + 真嵌套 WF + 市场开关 + 20+ 因果特征）→ Triple-Barrier 蒙特卡洛 → `x<30天内曾涨+y%` 触达概率矩阵 → **回调 vs 追高对照（`pullback-study v2.4`）** → **AI 多头暴涨预测与棘轮/吊灯退出引擎（`ml-alpha`）** → 秒级 `daily-scan` 与自动纸面台账 → **Quant Terminal v3.0（9-Tab + K 线抽屉 + `⌘K` 命令面板）** |
+| **代码规模** | Python 3.10+（推荐 3.11），`src/hkrocket/` 单包架构，**26 个 CLI 子命令**、**26 个 pytest 测试文件**，前端为纯原生 HTML/CSS/JS（无 Node 构建链、无外部 CDN） |
+| **测试 & CI** | `pytest` + `ruff check src tests scripts` + `bash -n` + Bash 3.2 静态守卫 + `node --check` + 路径扫描（Ubuntu CI 全绿；`shell-macos` 仅手动 `workflow_dispatch` 触发） |
 | **已交付数据范围** | 本地实跑约 `2,727–2,748` 只在市普通股、`2020–2026` 约 `399.8 万` 行日线（注：本地 `data/`、`dist/`、`reports/` 均被 `.gitignore` 忽略，不在 Git 仓库中） |
-| **关键研究结论** | ① `G_HYBRID_FRESH_IGNITION` + `rv20 < 6%` + `dual_b45_ma60` 是已验证最稳健低回撤锚点（`h20 +30/-15` 测毛均 `+1.75%`，`MAE中位 -4.9% ~ -8.4%`）；② 蒙特卡洛提示 **宽退出（`h30_pt50_sl20`/`h40_pt60_sl25`）+ `p5≥3..4` + 市场开关** 方向一致（建议用修复后代码复跑）；③ **`touch_study_20261224` 旧结论已因测试集泄漏与去重参数反序撤回**，请重跑新版 `touch-study` 与 `pullback-study` |
-| **最核心已知边界** | ① **纯毛收益**（无佣金/印花税/滑点）；② **幸存者偏差**（仅含当前在市普通股，缺退市历史）；③ 公开免费源无交易所级 SLA；④ 腾讯快照 `PE/PB/股息率/市值` 仅作实时人工参考，**严禁**作为历史回测特征 |
+| **关键研究结论** | ① `G_HYBRID_FRESH_IGNITION` + `rv20 < 6%` + `dual_b45_ma60` 是已验证最稳健低回撤锚点（`h20 +30/-15` 测毛均 `+1.75%`，`MAE中位 -4.9% ~ -8.4%`）；② 蒙特卡洛提示 **宽退出（`h30_pt50_sl20`/`h40_pt60_sl25`）+ `p5≥3..4` + 市场开关** 方向一致（建议用修复后代码复跑）；③ **`touch_study_20261224` 旧结论已因测试集泄漏与去重参数反序撤回**，请重跑新版 `touch-study`、`pullback-study` 与 `ml-alpha` |
+| **最核心已知边界** | ① **纯毛收益**（按用户指令忽略佣金/印花税/滑点，聚焦暴涨捕获与毛利最大化）；② **幸存者偏差**（仅含当前在市普通股，缺退市历史）；③ 公开免费源无交易所级 SLA；④ 腾讯快照 `PE/PB/股息率/市值` 仅作实时人工参考，**严禁**作为历史回测特征 |
 
 ---
 
@@ -106,9 +106,9 @@ hk-quant/
 │   ├── run_touch_study_local.sh      # x<30天内曾涨+y% 触达概率矩阵脚本（兼容 Bash 3.2）
 │   └── deep_audit_offline.py         # 离线深度数据审计脚本
 ├── src/hkrocket/
-│   ├── cli.py                        # 24 个 CLI 子命令统一入口
+│   ├── cli.py                        # 26 个 CLI 子命令统一入口
 │   ├── config.py                     # YAML/环境变量加载、hong_kong_today()、completed_hk_date()
-│   ├── calendar.py                   # XHKG 官方交易日历封装（session_index 稳定全局索引）
+│   ├── calendar.py                   # XHKG 官方交易日历封装（session_index 稳定全局索引 + singleton 缓存）
 │   ├── normalization.py              # 5 位证券代码补零、币种/字段标准化
 │   ├── adjustment.py                 # 纯乘法 tr_verified 前复权与异常除权隔离
 │   ├── data_product.py               # 独立 Parquet 数据包导出（ZSTD + staging/backup 切换 + SHA-256）
@@ -126,7 +126,7 @@ hk-quant/
 │   │   ├── stooq_archive.py          # 本地 Stooq 离线导入
 │   │   ├── provider_369.py           # 369 API 备用
 │   │   ├── fallback.py               # AutoFallbackProvider 熔断回退链
-│   │   └── base.py                   # RateLimitError / ProviderChainError 定义
+│   │   └── base.py                   # RateLimitError / ProviderChainError / normalize_provider_adjustment
 │   ├── ingestion/                    # 采集编排与对账
 │   │   ├── common.py                 # 源名归一化、重试、universe 同步、单股抓取落库
 │   │   ├── backfill.py               # 断点续跑历史回补 backfill_bars & 增量 update_daily
@@ -144,12 +144,14 @@ hk-quant/
 │   │   ├── surge_study.py            # Phase 2A-5 全量研究引擎（A–J、状态开关、自适应障碍、真嵌套 WF）
 │   │   ├── daily_monitor.py          # 秒级 daily-scan（含 G宽30/MC200万）与按障碍档位独立建账的 paper-track
 │   │   ├── monte_carlo.py            # 2 阶段向量化蒙特卡洛（信号 × 退出）3 段净化挖掘
-│   │   └── touch_study.py            # 向量化 MFE_x >= y 触达概率矩阵挖掘引擎（48万组/6分钟）
+│   │   ├── touch_study.py            # 向量化 MFE_x >= y 触达概率矩阵挖掘引擎
+│   │   ├── pullback_study.py         # 突破回调 vs 追高对照引擎（v2.4 无收盘前视挂单）
+│   │   └── ml_alpha.py               # 多头 AI 暴涨预测与日线 OHLC 诚实棘轮/吊灯移动止盈止损引擎
 │   └── web/
-│       ├── server.py                 # 零依赖 HTTP 服务（127.0.0.1、严格 Host/Origin、静态资源、API）
-│       ├── jobs.py                   # 白名单子进程编排器、参数正则校验、fcntl.flock 锁
-│       └── static/{index.html,app.js,app.css}  # 8-Tab 纯原生前端（Schema 2.1.0）
-└── tests/                            # 24 个 pytest 测试文件（mock 无外网依赖）
+│       ├── server.py                 # 零依赖 HTTP 服务（HKQuantWorkbench/3.0、/api/bars、分批 POST 基本面）
+│       ├── jobs.py                   # 白名单子进程编排器、进程组清理、参数正则校验、fcntl.flock 锁
+│       └── static/{index.html,app.js,app.css}  # 9-Tab 纯原生 Quant Terminal v3.0（K 线抽屉 + ⌘K 命令面板）
+└── tests/                            # 26 个 pytest 测试文件（mock 无外网依赖）
 ```
 
 ---
@@ -174,16 +176,16 @@ hk-quant/
 
 ## 6. CLI 命令与 Web API 速查
 
-### 6.1 CLI 子命令（`hkrocket <cmd>` 或 `python -m hkrocket.cli <cmd>`，共 25 个）
+### 6.1 CLI 子命令（`hkrocket <cmd>` 或 `python -m hkrocket.cli <cmd>`，共 26 个）
 - **采集与维护**：`sync-universe`、`sync-hkex-quotations`（线上传 `--start` 未传 `--end` 时默认 `hong_kong_today()`）、`sync-factors`、`prepare-validation-batch`、`backfill-bars`、`update-daily`、`import-webbsite-registry`、`import-webbsite-quotes`、`status`
 - **对账与导出**：`reconcile-bars`、`audit-bars`、`build-adjusted-bars`、`export-data-product`
 - **基础特征与标签**：`build-features`、`build-labels`、`build-triple-barrier`、`event-study`、`scan`
-- **研究、挖掘与工作台**：`surge-study`、`monte-carlo`、`touch-study`、`pullback-study`、`daily-scan`、`paper-track`、`serve`
+- **研究、挖掘、AI 与工作台**：`surge-study`、`monte-carlo`、`touch-study`、`pullback-study`、`ml-alpha`、`daily-scan`、`paper-track`、`serve`
 
-### 6.2 Web 工作台接口（`src/hkrocket/web/server.py`）
-- **GET**：`/api/health`、`/api/workspace`（返回 `bundles` / `study_dirs` / `mc_dirs` / `touch_dirs` / `paper_ledger`）、`/api/jobs`（及 `/api/jobs/<id>`）、`/api/files`、`/api/study-bundle`、`/api/fundamentals`（腾讯快照 6h TTL 缓存）、`/api/paper-ledger`
-- **POST**（均受严格同源 `Host`/`Origin` 端口级校验保护）：`/api/jobs/run`、`/api/jobs/<id>/cancel`、`/api/notes`、`/api/manual-paper`
-- **任务白名单（`ACTION_LABELS`）**：`daily_sync_and_scan`、`daily_scan_only`、`paper_track_backfill`、`run_surge_study`、`run_monte_carlo`、`run_touch_study`、`export_bundle`、`backfill_bars`、`sync_universe`、`sync_factors`、`sync_hkex_quotations`（全参数正则/边界校验，`subprocess` 参数列表执行，禁用 `shell=True`）。
+### 6.2 Web 工作台接口（`src/hkrocket/web/server.py`，`HKQuantWorkbench/3.0`）
+- **GET**（全部受严格 loopback `Host` 校验 + 安全响应头保护）：`/api/health`、`/api/workspace`（含 `bundles` / `study_dirs` / `mc_dirs` / `touch_dirs` / `pullback_dirs` / `ml_dirs` / `daily_monitor`）、`/api/jobs`（及 `/api/jobs/<id>`）、`/api/files`、`/api/study-bundle`、`/api/bars`（DuckDB `read_parquet` 返回 OHLCV + `MA5/20/60` + 纸面台账标记 + 缓存中文名）、`/api/fundamentals`（腾讯快照，支持 `mode=intraday` 30s TTL）、`/api/paper-ledger`（含 `daily_scan`）
+- **POST**（均受严格同源 `Host`/`Origin` 端口级校验保护）：`/api/jobs/run`、`/api/jobs/<id>/cancel`、`/api/fundamentals`（最高 1,000 只按 200 分批）、`/api/custom-eval`、`/api/notes`、`/api/manual-paper`、`/api/manual-paper/clear`
+- **任务白名单（`ACTION_LABELS`）**：`daily_sync_and_scan`、`daily_scan_only`、`paper_track_backfill`、`run_surge_study`、`run_monte_carlo`、`run_touch_study`、`run_pullback_study`、`run_ml_alpha`、`export_bundle`、`backfill_bars`、`sync_universe`、`sync_factors`、`sync_hkex_quotations`（全参数正则/边界校验，`subprocess` 参数列表执行，禁用 `shell=True`）。
 
 ### 6.3 环境变量
 `HKROCKET_DATA_DIR`、`HKROCKET_DB_PATH`、`HKROCKET_RAW_DIR`、`HKROCKET_REPORTS_DIR`、`HKROCKET_REQUEST_INTERVAL`（覆盖 `settings.yaml` 中的默认 `2.0s`）。
@@ -288,7 +290,8 @@ UPDATE_DATA=1 SKIP_BARS=1 ./scripts/run_daily_monitor_local.sh  # 跳过 Tencent
 
 ## 11. 关联文档索引
 
-- [DASHBOARD_METRICS_GUIDE.md](DASHBOARD_METRICS_GUIDE.md) — 看板全部 8 个 Tab 的指标、缩写、公式与避坑指南
+- [SELF_DEEP_AUDIT_20261225.md](SELF_DEEP_AUDIT_20261225.md) — 全仓库逐行深度自审、`ml-alpha` 棘轮/吊灯引擎与 Quant Terminal v3.0 升级报告
+- [DASHBOARD_METRICS_GUIDE.md](DASHBOARD_METRICS_GUIDE.md) — 看板全部 9 个 Tab 的指标、缩写、公式与避坑指南
 - [DATA_PRODUCT_SPEC.md](DATA_PRODUCT_SPEC.md) — `v1.0.0` Parquet 数据包 Schema 与消费约束
 - [WEB_WORKBENCH.md](WEB_WORKBENCH.md) — 本地网页工作台架构、安全模型与 API 说明
 - [ML_MODEL_ROADMAP.md](ML_MODEL_ROADMAP.md) — 后续机器学习模型选型与防过拟合清单

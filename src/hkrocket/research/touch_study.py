@@ -81,10 +81,12 @@ def _select_stage1_baseline_and_se(
     n_c = float(nb_v - n_h_v)
     scale = 1.0 - (float(n_h_v) / float(nb_v))
     sum_c = b_row * float(nb_v) - hits
-    p_c = np.clip(sum_c / n_c, 0.0, 1.0)
-    var_s = np.clip(rates * (1.0 - rates), 0.0, 0.25)
-    var_c = np.clip(p_c * (1.0 - p_c), 0.0, 0.25)
-    se_row = scale * np.sqrt(var_s / float(n_h_v) + var_c / n_c)
+    # Regularized Agresti-Coull variance prevents Wald SE collapse to 0 at p=0 or p=1.
+    p_s_reg = (hits + 0.5) / (float(n_h_v) + 1.0)
+    p_c_reg = (np.clip(sum_c, 0.0, n_c) + 0.5) / (n_c + 1.0)
+    var_s = np.clip(p_s_reg * (1.0 - p_s_reg), 0.0, 0.25)
+    var_c = np.clip(p_c_reg * (1.0 - p_c_reg), 0.0, 0.25)
+    se_row = scale * np.sqrt(var_s / (float(n_h_v) + 1.0) + var_c / (n_c + 1.0))
     z_row = np.divide(exc, se_row, out=np.full_like(exc, np.nan), where=np.isfinite(se_row) & (se_row > 1e-12))
     return b_row, nb_v, exc, z_row, scope
 
@@ -232,7 +234,7 @@ def _eval_path_quality(
     hit_days: list[int] = []
     clean_hits = 0
     for idx in sel_full_idx.tolist():
-        eo = opens[idx + 1]
+        eo = float(opens[idx + 1])
         if not (np.isfinite(eo) and eo > 0):
             continue
         upper = eo * (1.0 + target_y)
@@ -240,11 +242,19 @@ def _eval_path_quality(
         stopped_before = False
         for k in range(1, horizon + 1):
             pk = idx + k
-            # Open gap down counts as stopped before intraday high.
-            if k > 1 and opens[pk] <= lower:
+            o_k = float(opens[pk])
+            h_k = float(highs[pk])
+            l_k = float(lows[pk])
+            # Chronological opening-gap check first (strictly before intraday high/low).
+            if k > 1 and o_k >= upper:
+                hit_days.append(k)
+                if not stopped_before:
+                    clean_hits += 1
+                break
+            if k > 1 and o_k <= lower:
                 stopped_before = True
-            hit_up = highs[pk] >= upper
-            hit_dn = lows[pk] <= lower
+            hit_up = h_k >= upper
+            hit_dn = l_k <= lower
             if hit_up:
                 hit_days.append(k)
                 if not stopped_before and not hit_dn:
@@ -440,17 +450,32 @@ def run_touch_study(
     elig_te_raw = raw_te[elig_idx]
     years_elig = years_full[elig_idx]
 
-    # Track delayed-resume rows (1 < gap <= max_entry_session_gap) even when strict_t1_only=True.
-    fwd_wide_gap = _compute_forward_mfe_matrices(
-        panel, sidx_to_date, horizons, elig_idx, max_entry_session_gap=max_entry_session_gap,
+    # Track delayed-resume rows (1 < gap <= max_entry_session_gap) in O(n_elig) without rebuilding matrices.
+    n_panel = len(panel)
+    e_pos_chk = elig_idx + 1
+    in_b_chk = e_pos_chk < n_panel
+    safe_e_chk = np.where(in_b_chk, e_pos_chk, 0)
+    same_c_chk = in_b_chk & (code_id[safe_e_chk] == code_id[elig_idx])
+    gap_chk = np.where(same_c_chk, sidx[safe_e_chk] - sidx[elig_idx], -1)
+    vols_full = pd.to_numeric(panel["volume"], errors="coerce").to_numpy(dtype="float64")
+    e_open_chk = np.where(same_c_chk, opens_full[safe_e_chk], np.nan)
+    e_vol_chk = np.where(same_c_chk, vols_full[safe_e_chk], np.nan)
+    delayed_resume_cnt = int(
+        (
+            same_c_chk
+            & (gap_chk > 1)
+            & (gap_chk <= max_entry_session_gap)
+            & np.isfinite(e_open_chk) & (e_open_chk > 0)
+            & np.isfinite(e_vol_chk) & (e_vol_chk > 0)
+        ).sum()
     )
-    delayed_resume_cnt = int(fwd_wide_gap["delayed_resume_mask"].sum())
-    if strict_t1_only:
-        fwd = _compute_forward_mfe_matrices(
-            panel, sidx_to_date, horizons, elig_idx, max_entry_session_gap=1,
-        )
-    else:
-        fwd = fwd_wide_gap
+    fwd = _compute_forward_mfe_matrices(
+        panel,
+        sidx_to_date,
+        horizons,
+        elig_idx,
+        max_entry_session_gap=1 if strict_t1_only else max_entry_session_gap,
+    )
     mfe_h = fwd["mfe_high"]
     mfe_c = fwd["mfe_close"]
     mae_l = fwd["mae_low"]
@@ -828,6 +853,7 @@ def run_touch_study(
             "train_base_rate": tr_s["base_rate"],
             "train_matched_base_rate": mb_tr,
             "train_matched_base_n": nb_tr if scope_tr == "matched" else 0,
+            "train_matched_base_n_raw": int(nb_tr),
             "train_excess_pp": tr_s["excess_pp"],
             "train_matched_excess_pp": tr_mexc,
             "train_lift": tr_s["lift"],
@@ -839,6 +865,7 @@ def run_touch_study(
             "val_base_rate": va_s["base_rate"],
             "val_matched_base_rate": mb_va,
             "val_matched_base_n": nb_va if scope_va == "matched" else 0,
+            "val_matched_base_n_raw": int(nb_va),
             "val_excess_pp": va_s["excess_pp"],
             "val_matched_excess_pp": va_mexc,
             "val_lift": va_s["lift"],
@@ -852,6 +879,7 @@ def run_touch_study(
             "test_base_rate": te_s["base_rate"],
             "test_matched_base_rate": mb_te,
             "test_matched_base_n": nb_te if scope_te == "matched" else 0,
+            "test_matched_base_n_raw": int(nb_te),
             "test_excess_pp": te_s["excess_pp"],
             "test_matched_excess_pp": te_mexc,
             "test_lift": te_s["lift"],
@@ -1109,9 +1137,9 @@ def run_touch_study(
         for y_i, y in enumerate(targets):
             b_cells.append(_fp(base_te[h_i, y_i]))
             gr = g_dual_by_xy[(h_i, y_i)]
-            g_cells.append(f"{_fp(gr['test_hit_rate'])} ({_fl(gr['test_lift'])})")
+            g_cells.append(f"{_fp(gr['test_hit_rate'])} ({_fl(gr['test_matched_lift'])})")
             bl = best_liq_map.get((h, y))
-            bl_cells.append(f"{_fp(bl['test_hit_rate'])} ({_fl(bl['test_lift'])})" if bl else "—")
+            bl_cells.append(f"{_fp(bl['test_hit_rate'])} ({_fl(bl['test_matched_lift'])})" if bl else "—")
         base_mat_lines.append(f"| **{h}日** | " + " | ".join(b_cells) + " |")
         g_mat_lines.append(f"| **{h}日** | " + " | ".join(g_cells) + " |")
         bl_mat_lines.append(f"| **{h}日** | " + " | ".join(bl_cells) + " |")
@@ -1132,11 +1160,11 @@ def run_touch_study(
         "",
         *base_mat_lines,
         "",
-        "## 2. 锚点策略 `ANCHOR_G_DUAL_REGIME_RV6` 测试段命中率（Lift）",
+        "## 2. 锚点策略 `ANCHOR_G_DUAL_REGIME_RV6` 测试段命中率（匹配Lift）",
         "",
         *g_mat_lines,
         "",
-        "## 3. Train/Val 选出的每格 `(x, y)` 最佳可交易策略（`成交额 ≥ 100万 HKD`）留出测试段表现",
+        "## 3. Train/Val 选出的每格 `(x, y)` 最佳可交易策略（`成交额 ≥ 100万 HKD`）留出测试段表现（匹配Lift）",
         "",
         *bl_mat_lines,
         "",

@@ -138,6 +138,31 @@ def test_build_action_steps_allowlist_and_guards(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="Invalid horizons"):
         build_action_steps("run_touch_study", {"dataset_version": "v20261223_p2", "horizons": "3;rm -rf /"}, repo_root=repo)
 
+    pb_steps = build_action_steps(
+        "run_pullback_study",
+        {"dataset_version": "v20261223_p2", "cooldown": 10},
+        repo_root=repo,
+    )
+    assert len(pb_steps) == 1
+    assert "pullback-study" in pb_steps[0][1]
+    assert "pullback_study_" in pb_steps[0][0]
+    with pytest.raises(ValueError, match="Invalid output_dir"):
+        build_action_steps("run_pullback_study", {"dataset_version": "v20261223_p2", "output_dir": "../bad"}, repo_root=repo)
+
+    ml_steps = build_action_steps(
+        "run_ml_alpha",
+        {"dataset_version": "v20261223_p2", "backend": "numpy_linear", "horizon": 20, "n_folds": 3},
+        repo_root=repo,
+    )
+    assert len(ml_steps) == 1
+    assert "ml-alpha" in ml_steps[0][1]
+    assert "--backend" in ml_steps[0][1] and "numpy_linear" in ml_steps[0][1]
+    assert "ml_alpha_" in ml_steps[0][0]
+    with pytest.raises(ValueError, match="Invalid backend"):
+        build_action_steps("run_ml_alpha", {"dataset_version": "v20261223_p2", "backend": "evil_shell"}, repo_root=repo)
+    with pytest.raises(ValueError, match="must be in"):
+        build_action_steps("run_ml_alpha", {"dataset_version": "v20261223_p2", "horizon": 999}, repo_root=repo)
+
 
 def test_job_manager_single_active_lock_and_logs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     jm = JobManager(tmp_path)
@@ -435,3 +460,159 @@ def test_custom_eval_api_validation_and_response(tmp_path: Path, monkeypatch: py
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_job_manager_cancel_before_step_no_deadlock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    jm = JobManager(tmp_path)
+    monkeypatch.setattr(
+        "hkrocket.web.jobs.build_action_steps",
+        lambda action, params, **_: [
+            ("step1", [sys.executable, "-c", "import time; time.sleep(0.25)"]),
+            ("step2", [sys.executable, "-c", "import time; time.sleep(10)"]),
+        ],
+    )
+    rec = jm.submit("sync_universe", {})
+    jm.cancel(rec["job_id"])
+    deadline = time.time() + 5.0
+    final = rec
+    while time.time() < deadline:
+        final = jm.get_job(rec["job_id"]) or {}
+        if final.get("status") in ("succeeded", "failed", "canceled"):
+            break
+        time.sleep(0.05)
+    assert final["status"] == "canceled"
+    assert jm.active_job() is None
+
+
+def test_http_v3_bars_clear_host_and_post_fundamentals(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import date, datetime, timedelta, timezone
+
+    import pandas as pd
+
+    repo = _seed_workspace(tmp_path)
+    bdir = repo / "dist" / "hk_market_data" / "v20261223_p2"
+    start_d = date(2026, 9, 1)
+    dates = [start_d + timedelta(days=i) for i in range(70)]
+    bars_df = pd.DataFrame([
+        {
+            "stock_code": "00517",
+            "trade_date": d.isoformat(),
+            "open": 10.0 + i * 0.05,
+            "high": 10.3 + i * 0.05,
+            "low": 9.8 + i * 0.05,
+            "close": 10.1 + i * 0.05,
+            "volume": 100000.0 + i * 1000.0,
+            "amount": 1010000.0 + i * 15000.0,
+        }
+        for i, d in enumerate(dates)
+    ])
+    bars_df.to_parquet(bdir / "daily_bars_tr_verified.parquet", index=False)
+
+    daily_dir = repo / "reports" / "daily_monitor"
+    sig_d = dates[-10].isoformat()
+    ent_d = dates[-9].isoformat()
+    ext_d = dates[-4].isoformat()
+    (daily_dir / "paper_track_ledger.csv").write_text(
+        "signal_date,entry_date,tb_exit_date,stock_code,rules_triggered,tb_status,gross_return_so_far\n"
+        f"{sig_d},{ent_d},{ext_d},00517,G_HYBRID_FRESH_IGNITION,complete_upper_hit,0.15\n",
+        encoding="utf-8",
+    )
+    (daily_dir / "fundamentals_cache.json").write_text(
+        json.dumps({"00517": {"name_zh": "中远海运国际", "fetched_at": datetime.now(timezone.utc).isoformat()}}),
+        encoding="utf-8",
+    )
+    pb_dir = repo / "reports" / "pullback_study_demo"
+    pb_dir.mkdir(parents=True)
+    (pb_dir / "pullback_comparison.csv").write_text("rule,entry_mode\nG_HYBRID_FRESH_IGNITION,C_dryup_reclaim\n", encoding="utf-8")
+    (pb_dir / "pullback_summary.json").write_text(json.dumps({"schema_version": "pullback_study_v2_4_causal_limit_audited", "rules_evaluated": ["G"]}), encoding="utf-8")
+    ml_dir = repo / "reports" / "ml_alpha_demo"
+    ml_dir.mkdir(parents=True)
+    (ml_dir / "ml_alpha_summary.json").write_text(json.dumps({"backend": "numpy_linear", "mean_rank_ic": 0.08, "top1pct_surge_capture_rate": 0.35}), encoding="utf-8")
+
+    chunk_sizes: list[int] = []
+
+    def _fake_fetch(codes: list[str]) -> dict:
+        chunk_sizes.append(len(codes))
+        now_iso = datetime.now(timezone.utc).isoformat()
+        return {c: {"stock_code": c, "name_zh": f"股{c}", "fetched_at": now_iso, "xueqiu_url": f"https://xueqiu.com/S/{c}"} for c in codes}
+
+    monkeypatch.setattr("hkrocket.web.server.fetch_tencent_hk_fundamentals", _fake_fetch)
+
+    httpd, _ = create_server(repo, host="127.0.0.1", port=0)
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        # Security headers on static HTML
+        with urllib.request.urlopen(f"{base}/", timeout=5) as resp:
+            assert resp.status == 200
+            assert resp.headers.get("X-Content-Type-Options") == "nosniff"
+            assert resp.headers.get("Referrer-Policy") == "no-referrer"
+            assert resp.headers.get("X-Frame-Options") == "SAMEORIGIN"
+
+        # Non-loopback Host rejected on GET too
+        code, _ = _http_req(f"{base}/api/health", headers={"Host": "evil.example"})
+        assert code == 403
+
+        # Workspace discovers pullback_dirs and ml_dirs
+        code, raw = _http_req(f"{base}/api/workspace")
+        ws = json.loads(raw)
+        assert code == 200
+        assert ws["pullback_dirs"][0]["name"] == "pullback_study_demo"
+        assert ws["ml_dirs"][0]["name"] == "ml_alpha_demo"
+
+        # /api/paper-ledger includes daily_scan
+        code, raw = _http_req(f"{base}/api/paper-ledger")
+        pl = json.loads(raw)
+        assert code == 200
+        assert pl["daily_scan"][0]["stock_code"] == "00517"
+
+        # /api/bars returns OHLCV + MA5/MA20/MA60 + paper-track markers + cached name_zh
+        code, raw = _http_req(f"{base}/api/bars?code=517&days=60")
+        bdata = json.loads(raw)
+        assert code == 200
+        assert bdata["code"] == "00517"
+        assert bdata["name_zh"] == "中远海运国际"
+        assert bdata["price_basis"] == "tr_verified"
+        assert len(bdata["bars"]) == 60
+        assert bdata["bars"][-1]["ma5"] is not None
+        assert bdata["bars"][-1]["ma20"] is not None
+        assert bdata["bars"][-1]["ma60"] is not None
+        assert len(bdata["markers"]) == 1
+        assert bdata["markers"][0]["exit_date"] == ext_d
+
+        # POST /api/manual-paper/clear persists {}
+        code, _ = _http_req(
+            f"{base}/api/manual-paper",
+            method="POST",
+            body={"key": "k1", "spread_pct": "0.2"},
+            headers={"Origin": f"http://127.0.0.1:{port}"},
+        )
+        assert code == 200
+        code, _ = _http_req(
+            f"{base}/api/manual-paper/clear",
+            method="POST",
+            body={},
+            headers={"Origin": f"http://127.0.0.1:{port}"},
+        )
+        assert code == 200
+        assert json.loads((daily_dir / "manual_observations.json").read_text(encoding="utf-8")) == {}
+
+        # POST /api/fundamentals chunks >200 codes into batches of 200
+        codes_205 = [f"{i:05d}" for i in range(1, 206)]
+        code, raw = _http_req(
+            f"{base}/api/fundamentals",
+            method="POST",
+            body={"codes": codes_205, "refresh": True},
+            headers={"Origin": f"http://127.0.0.1:{port}"},
+        )
+        fdata = json.loads(raw)
+        assert code == 200
+        assert fdata["requested"] == 205
+        assert fdata["fetched"] == 205
+        assert chunk_sizes == [200, 5]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+

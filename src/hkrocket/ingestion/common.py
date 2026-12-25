@@ -113,7 +113,7 @@ def call_with_retries(
         try:
             return function()
         except Exception as exc:
-            if isinstance(exc, (RateLimitError, ProviderChainError)):
+            if isinstance(exc, (RateLimitError, ProviderChainError, ValueError, KeyError, TypeError)):
                 raise
             if _is_rate_limited(exc):
                 LOG.error("%s hit a provider rate limit; stopping retries immediately: %s", label, exc)
@@ -192,6 +192,8 @@ def fetch_and_store_one(
     adjustment: str = "",
     provider=None,
     store: DuckDBStore | None = None,
+    *,
+    version_on_raw_sha_change: bool = True,
 ) -> int:
     """Fetch one security. Callers may inject shared provider/store for batch efficiency."""
     owns_provider = provider is None
@@ -242,10 +244,11 @@ def fetch_and_store_one(
             req_start_val, req_end_val = None, None
 
         if raw.empty:
-            store.set_ingestion_state(
-                code, provider.name, "no_data", rows=0, adjustment_type=adjustment_type,
-                requested_start_date=req_start_val, requested_end_date=req_end_val,
-            )
+            if req_start_val is not None:
+                store.set_ingestion_state(
+                    code, provider.name, "no_data", rows=0, adjustment_type=adjustment_type,
+                    requested_start_date=req_start_val, requested_end_date=req_end_val,
+                )
             return 0
 
         parquet_path = store.save_raw_frame(
@@ -258,10 +261,11 @@ def fetch_and_store_one(
         if not bars.empty:
             bars = bars[bars["trade_date"] <= req_end].copy()
         if bars.empty:
-            store.set_ingestion_state(
-                code, provider.name, "no_data", rows=0, adjustment_type=adjustment_type,
-                requested_start_date=req_start_val, requested_end_date=req_end_val,
-            )
+            if req_start_val is not None:
+                store.set_ingestion_state(
+                    code, provider.name, "no_data", rows=0, adjustment_type=adjustment_type,
+                    requested_start_date=req_start_val, requested_end_date=req_end_val,
+                )
             return 0
         if "adj_close" in raw.columns:
             adj_map = pd.DataFrame({
@@ -278,6 +282,7 @@ def fetch_and_store_one(
             provider_used=provider_used,
             currency=currency,
             raw_file_path=raw_file_path,
+            version_on_raw_sha_change=version_on_raw_sha_change,
         )
         store.set_ingestion_state(
             code, provider.name, "success", rows=inserted,

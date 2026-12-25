@@ -11,7 +11,7 @@ from .provider_369 import Provider369
 from .stooq_archive import StooqArchiveProvider
 from .tencent_hk import TencentHKProvider
 from .tickflow_hk import TickFlowHKProvider
-from ..normalization import invalid_ohlc_mask, normalize_bars
+from ..normalization import invalid_ohlc_mask, nominal_close_outside_hl_mask, normalize_bars
 
 LOG = logging.getLogger(__name__)
 
@@ -99,7 +99,7 @@ class AutoFallbackProvider:
                         stock_code,
                     )
                     continue
-                invalid_mask = invalid_ohlc_mask(normalized)
+                invalid_mask = invalid_ohlc_mask(normalized) & ~nominal_close_outside_hl_mask(normalized)
                 invalid_count = int(invalid_mask.sum())
                 if invalid_count:
                     saw_nonempty_error = True

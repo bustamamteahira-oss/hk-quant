@@ -191,6 +191,11 @@ def build_unified_surge_features(
                 CAST(r.low AS DOUBLE) AS raw_low,
                 CAST(r.close AS DOUBLE) AS raw_close,
                 CAST(r.volume AS DOUBLE) AS volume,
+                CASE
+                    WHEN CAST(a.close AS DOUBLE) > 0 AND CAST(r.close AS DOUBLE) > 0
+                    THEN CAST(r.volume AS DOUBLE) * (CAST(r.close AS DOUBLE) / CAST(a.close AS DOUBLE))
+                    ELSE CAST(r.volume AS DOUBLE)
+                END AS adj_vol,
                 CAST(r.amount AS DOUBLE) AS amount,
                 CAST(a.open AS DOUBLE) AS tr_open,
                 CAST(a.high AS DOUBLE) AS tr_high,
@@ -219,7 +224,12 @@ def build_unified_surge_features(
         with_ret1 AS (
             SELECT
                 *,
-                CASE WHEN tr_close_l1 > 0 THEN tr_close / tr_close_l1 - 1.0 ELSE NULL END AS ret_1d
+                CASE WHEN tr_close_l1 > 0 THEN tr_close / tr_close_l1 - 1.0 ELSE NULL END AS ret_1d,
+                CASE
+                    WHEN tr_high > tr_low AND amount > 0
+                    THEN ((2.0 * tr_close - tr_high - tr_low) / (tr_high - tr_low)) * amount
+                    ELSE NULL
+                END AS clv_amt
             FROM with_lags
         ),
         base_win AS (
@@ -229,12 +239,14 @@ def build_unified_surge_features(
                 COUNT(volume) OVER (w RANGE BETWEEN 5 PRECEDING AND 1 PRECEDING) AS cnt_v5,
                 AVG(volume) OVER (w RANGE BETWEEN 5 PRECEDING AND 1 PRECEDING) AS vol_mean_5,
                 MEDIAN(volume) OVER (w RANGE BETWEEN 5 PRECEDING AND 1 PRECEDING) AS vol_med_5,
+                AVG(adj_vol) OVER (w RANGE BETWEEN 5 PRECEDING AND 1 PRECEDING) AS adj_vol_mean_5,
                 COUNT(volume) OVER (w RANGE BETWEEN 10 PRECEDING AND 1 PRECEDING) AS cnt_v10,
                 AVG(volume) OVER (w RANGE BETWEEN 10 PRECEDING AND 1 PRECEDING) AS vol_mean_10,
                 MEDIAN(volume) OVER (w RANGE BETWEEN 10 PRECEDING AND 1 PRECEDING) AS vol_med_10,
                 COUNT(volume) OVER (w RANGE BETWEEN 20 PRECEDING AND 1 PRECEDING) AS cnt_v20,
                 AVG(volume) OVER (w RANGE BETWEEN 20 PRECEDING AND 1 PRECEDING) AS vol_mean_20,
                 MEDIAN(volume) OVER (w RANGE BETWEEN 20 PRECEDING AND 1 PRECEDING) AS vol_med_20,
+                AVG(adj_vol) OVER (w RANGE BETWEEN 20 PRECEDING AND 1 PRECEDING) AS adj_vol_mean_20,
                 COUNT(volume) OVER (w RANGE BETWEEN 40 PRECEDING AND 1 PRECEDING) AS cnt_v40,
                 AVG(volume) OVER (w RANGE BETWEEN 40 PRECEDING AND 1 PRECEDING) AS vol_mean_40,
                 MEDIAN(volume) OVER (w RANGE BETWEEN 40 PRECEDING AND 1 PRECEDING) AS vol_med_40,
@@ -242,11 +254,19 @@ def build_unified_surge_features(
                 MEDIAN(amount) OVER (w RANGE BETWEEN 5 PRECEDING AND 1 PRECEDING) AS amt_med_5,
                 COUNT(amount) OVER (w RANGE BETWEEN 10 PRECEDING AND 1 PRECEDING) AS cnt_a10,
                 MEDIAN(amount) OVER (w RANGE BETWEEN 10 PRECEDING AND 1 PRECEDING) AS amt_med_10,
+                COUNT(amount) OVER (w RANGE BETWEEN 9 PRECEDING AND CURRENT ROW) AS cnt_a10_cur,
+                SUM(amount) OVER (w RANGE BETWEEN 9 PRECEDING AND CURRENT ROW) AS tot_amt_10d,
+                SUM(CASE WHEN ret_1d > 0 THEN amount ELSE 0.0 END) OVER (w RANGE BETWEEN 9 PRECEDING AND CURRENT ROW) AS up_amt_10d,
+                SUM(clv_amt) OVER (w RANGE BETWEEN 9 PRECEDING AND CURRENT ROW) AS sum_clv_amt_10d,
                 COUNT(amount) OVER (w RANGE BETWEEN 20 PRECEDING AND 1 PRECEDING) AS cnt_a20,
                 MEDIAN(amount) OVER (w RANGE BETWEEN 20 PRECEDING AND 1 PRECEDING) AS amt_med_20,
                 COUNT(amount) OVER (w RANGE BETWEEN 40 PRECEDING AND 1 PRECEDING) AS cnt_a40,
                 MEDIAN(amount) OVER (w RANGE BETWEEN 40 PRECEDING AND 1 PRECEDING) AS amt_med_40,
                 SUM(CASE WHEN volume > 0 THEN 1 ELSE 0 END) OVER (w RANGE BETWEEN 20 PRECEDING AND 1 PRECEDING) AS active_days_20_raw,
+                COUNT(tr_high) OVER (w RANGE BETWEEN 5 PRECEDING AND 1 PRECEDING) AS cnt_h5,
+                MAX(tr_high) OVER (w RANGE BETWEEN 5 PRECEDING AND 1 PRECEDING) AS high_max_5_prev,
+                MIN(tr_low) OVER (w RANGE BETWEEN 5 PRECEDING AND 1 PRECEDING) AS low_min_5_prev,
+                MEDIAN(tr_close) OVER (w RANGE BETWEEN 5 PRECEDING AND 1 PRECEDING) AS close_med_5_prev,
                 COUNT(tr_high) OVER (w RANGE BETWEEN 10 PRECEDING AND 1 PRECEDING) AS cnt_h10,
                 MAX(tr_high) OVER (w RANGE BETWEEN 10 PRECEDING AND 1 PRECEDING) AS high_max_10_prev,
                 COUNT(tr_high) OVER (w RANGE BETWEEN 20 PRECEDING AND 1 PRECEDING) AS cnt_h20,
@@ -255,8 +275,14 @@ def build_unified_surge_features(
                 MEDIAN(tr_close) OVER (w RANGE BETWEEN 20 PRECEDING AND 1 PRECEDING) AS close_med_20_prev,
                 COUNT(tr_high) OVER (w RANGE BETWEEN 40 PRECEDING AND 1 PRECEDING) AS cnt_h40,
                 MAX(tr_high) OVER (w RANGE BETWEEN 40 PRECEDING AND 1 PRECEDING) AS high_max_40_prev,
+                COUNT(tr_high) OVER (w RANGE BETWEEN 120 PRECEDING AND 1 PRECEDING) AS cnt_h120,
+                MAX(tr_high) OVER (w RANGE BETWEEN 120 PRECEDING AND 1 PRECEDING) AS high_max_120_prev,
                 COUNT(tr_close) OVER (w RANGE BETWEEN 19 PRECEDING AND CURRENT ROW) AS cnt_c20,
                 AVG(tr_close) OVER (w RANGE BETWEEN 19 PRECEDING AND CURRENT ROW) AS tr_close_ma20_cur,
+                COUNT(tr_close) OVER (w RANGE BETWEEN 59 PRECEDING AND CURRENT ROW) AS cnt_c60,
+                AVG(tr_close) OVER (w RANGE BETWEEN 59 PRECEDING AND CURRENT ROW) AS ma60_cur,
+                COUNT(ret_1d) OVER (w RANGE BETWEEN 5 PRECEDING AND 1 PRECEDING) AS cnt_ret5,
+                STDDEV_SAMP(ret_1d) OVER (w RANGE BETWEEN 5 PRECEDING AND 1 PRECEDING) AS rv_5_raw,
                 COUNT(ret_1d) OVER (w RANGE BETWEEN 20 PRECEDING AND 1 PRECEDING) AS cnt_ret20,
                 STDDEV_SAMP(ret_1d) OVER (w RANGE BETWEEN 20 PRECEDING AND 1 PRECEDING) AS rv_20_raw
             FROM with_ret1
@@ -268,7 +294,11 @@ def build_unified_surge_features(
                 CASE
                     WHEN b.cnt_a20 = 20 AND b.amt_med_20 > 0 AND b.amount >= {p_mult} * b.amt_med_20 THEN 1
                     ELSE 0
-                END AS is_high_amt_day
+                END AS is_high_amt_day,
+                CASE
+                    WHEN b.cnt_a20 = 20 AND b.amt_med_20 > 0 AND b.amount >= {p_mult} * b.amt_med_20 AND b.tr_close > b.tr_open THEN 1
+                    ELSE 0
+                END AS is_up_high_amt_day
             FROM base_win b
         ),
         persisted AS (
@@ -277,20 +307,24 @@ def build_unified_surge_features(
                 SUM(is_high_amt_day) OVER (
                     PARTITION BY stock_code ORDER BY session_index
                     RANGE BETWEEN 4 PRECEDING AND CURRENT ROW
-                ) AS persist_amt_5d
+                ) AS persist_amt_5d,
+                SUM(is_up_high_amt_day) OVER (
+                    PARTITION BY stock_code ORDER BY session_index
+                    RANGE BETWEEN 4 PRECEDING AND CURRENT ROW
+                ) AS persist_up_amt_5d
             FROM with_flags f
         ),
         ca_flagged AS (
             SELECT
                 p.stock_code,
                 p.trade_date,
-                COALESCE(BOOL_OR(c.ca_sidx BETWEEN p.session_index - {ca_prox} AND p.session_index), FALSE) AS ca_prev_5s,
-                COALESCE(BOOL_OR(c.ca_sidx BETWEEN p.session_index - {ca_prox} AND p.session_index + {ca_prox}), FALSE) AS near_ca_5s_posthoc,
-                COALESCE(BOOL_OR(c.ca_sidx BETWEEN p.session_index - {ca_prox} AND p.session_index + {ca_fwd}), FALSE) AS ca_fwd_20s_posthoc
+                BOOL_OR(c.ca_sidx BETWEEN p.session_index - {ca_prox} AND p.session_index) AS ca_prev_5s,
+                BOOL_OR(c.ca_sidx BETWEEN p.session_index - {ca_prox} AND p.session_index + {ca_prox}) AS near_ca_5s_posthoc,
+                BOOL_OR(c.ca_sidx BETWEEN p.session_index - {ca_prox} AND p.session_index + {ca_fwd}) AS ca_fwd_20s_posthoc
             FROM persisted p
-            LEFT JOIN ca_events c
+            INNER JOIN ca_events c
               ON p.stock_code = c.stock_code
-             AND c.ca_sidx BETWEEN p.session_index - {ca_prox} AND p.session_index + {ca_fwd}
+             AND c.ca_sidx BETWEEN p.session_index - {ca_prox} AND p.session_index + {max(ca_prox, ca_fwd)}
             GROUP BY p.stock_code, p.trade_date
         )
         SELECT
@@ -305,6 +339,7 @@ def build_unified_surge_features(
             p.raw_close,
             p.raw_close * CAST(p.board_lot AS DOUBLE) AS board_lot_notional,
             p.volume,
+            p.adj_vol,
             p.amount,
             p.tr_open,
             p.tr_high,
@@ -329,48 +364,86 @@ def build_unified_surge_features(
             CASE WHEN p.cnt_a20 = 20 THEN p.amt_med_20 ELSE NULL END AS amount_median_20,
             CASE WHEN p.cnt_v5 = 5 THEN p.volume / NULLIF(p.vol_mean_5, 0) ELSE NULL END AS vr5_mean,
             CASE WHEN p.cnt_v5 = 5 THEN p.volume / NULLIF(p.vol_med_5, 0) ELSE NULL END AS vr5_med,
+            CASE WHEN p.cnt_v5 = 5 THEN p.adj_vol / NULLIF(p.adj_vol_mean_5, 0) ELSE NULL END AS adj_vr5_mean,
             CASE WHEN p.cnt_v10 = 10 THEN p.volume / NULLIF(p.vol_mean_10, 0) ELSE NULL END AS vr10_mean,
             CASE WHEN p.cnt_v10 = 10 THEN p.volume / NULLIF(p.vol_med_10, 0) ELSE NULL END AS vr10_med,
             CASE WHEN p.cnt_v20 = 20 THEN p.volume / NULLIF(p.vol_mean_20, 0) ELSE NULL END AS vr20_mean,
             CASE WHEN p.cnt_v20 = 20 THEN p.volume / NULLIF(p.vol_med_20, 0) ELSE NULL END AS vr20_med,
+            CASE WHEN p.cnt_v20 = 20 THEN p.adj_vol / NULLIF(p.adj_vol_mean_20, 0) ELSE NULL END AS adj_vr20_mean,
             CASE WHEN p.cnt_v40 = 40 THEN p.volume / NULLIF(p.vol_mean_40, 0) ELSE NULL END AS vr40_mean,
             CASE WHEN p.cnt_v40 = 40 THEN p.volume / NULLIF(p.vol_med_40, 0) ELSE NULL END AS vr40_med,
             CASE WHEN p.cnt_a5 = 5 THEN p.amount / NULLIF(p.amt_med_5, 0) ELSE NULL END AS ar5_med,
             CASE WHEN p.cnt_a10 = 10 THEN p.amount / NULLIF(p.amt_med_10, 0) ELSE NULL END AS ar10_med,
             CASE WHEN p.cnt_a20 = 20 THEN p.amount / NULLIF(p.amt_med_20, 0) ELSE NULL END AS ar20_med,
             CASE WHEN p.cnt_a40 = 40 THEN p.amount / NULLIF(p.amt_med_40, 0) ELSE NULL END AS ar40_med,
+            CASE WHEN p.cnt_a10_cur = 10 AND p.tot_amt_10d > 0 THEN p.up_amt_10d / p.tot_amt_10d ELSE NULL END AS up_amt_ratio_10d,
+            CASE WHEN p.cnt_a10_cur = 10 AND p.tot_amt_10d > 0 THEN p.sum_clv_amt_10d / p.tot_amt_10d ELSE NULL END AS cmf_10,
             p.ret_1d,
+            CASE WHEN p.tr_close_l1 > 0 THEN p.tr_open / p.tr_close_l1 - 1.0 ELSE NULL END AS open_gap_1d,
             CASE WHEN p.tr_close_l5 > 0 THEN p.tr_close / p.tr_close_l5 - 1.0 ELSE NULL END AS ret_5d,
             CASE WHEN p.tr_close_l10 > 0 THEN p.tr_close / p.tr_close_l10 - 1.0 ELSE NULL END AS ret_10d,
             CASE WHEN p.tr_close_l20 > 0 THEN p.tr_close / p.tr_close_l20 - 1.0 ELSE NULL END AS ret_20d,
+            CASE WHEN p.cnt_ret5 = 5 THEN p.rv_5_raw ELSE NULL END AS rv_5_prev,
             CASE WHEN p.cnt_ret20 = 20 THEN p.rv_20_raw ELSE NULL END AS rv_20_prev,
+            CASE WHEN p.cnt_ret5 = 5 AND p.cnt_ret20 = 20 AND p.rv_20_raw > 0 THEN p.rv_5_raw / p.rv_20_raw ELSE NULL END AS rv_5_to_20,
             CASE WHEN p.tr_high > p.tr_low THEN (p.tr_close - p.tr_low) / (p.tr_high - p.tr_low) ELSE NULL END AS close_pos,
+            CASE WHEN p.tr_high > p.tr_low THEN (p.tr_close - p.tr_open) / (p.tr_high - p.tr_low) ELSE NULL END AS body_to_range,
+            CASE WHEN p.tr_high > p.tr_low THEN (p.tr_high - GREATEST(p.tr_open, p.tr_close)) / (p.tr_high - p.tr_low) ELSE NULL END AS upper_shadow_ratio,
             CASE WHEN p.cnt_h10 = 10 THEN p.high_max_10_prev ELSE NULL END AS high_max_10_prev,
             CASE WHEN p.cnt_h20 = 20 THEN p.high_max_20_prev ELSE NULL END AS high_max_20_prev,
             CASE WHEN p.cnt_h40 = 40 THEN p.high_max_40_prev ELSE NULL END AS high_max_40_prev,
+            CASE WHEN p.cnt_h120 = 120 THEN p.high_max_120_prev ELSE NULL END AS high_max_120_prev,
             CASE WHEN p.cnt_h10 = 10 AND p.high_max_10_prev > 0 THEN p.tr_close > p.high_max_10_prev ELSE FALSE END AS breakout_10,
             CASE WHEN p.cnt_h20 = 20 AND p.high_max_20_prev > 0 THEN p.tr_close > p.high_max_20_prev ELSE FALSE END AS breakout_20,
             CASE WHEN p.cnt_h40 = 40 AND p.high_max_40_prev > 0 THEN p.tr_close > p.high_max_40_prev ELSE FALSE END AS breakout_40,
+            CASE WHEN p.cnt_h120 = 120 AND p.high_max_120_prev > 0 THEN p.tr_close > p.high_max_120_prev ELSE FALSE END AS breakout_120,
+            CASE WHEN p.cnt_h20 = 20 AND p.high_max_20_prev > 0 THEN p.tr_close / p.high_max_20_prev - 1.0 ELSE NULL END AS brk_20_margin,
+            CASE WHEN p.cnt_h40 = 40 AND p.high_max_40_prev > 0 THEN p.tr_close / p.high_max_40_prev - 1.0 ELSE NULL END AS brk_40_margin,
+            CASE WHEN p.cnt_h120 = 120 AND p.high_max_120_prev > 0 THEN p.tr_close / p.high_max_120_prev - 1.0 ELSE NULL END AS dist_to_120d_high,
+            CASE
+                WHEN p.cnt_h5 = 5 AND p.close_med_5_prev > 0
+                THEN (p.high_max_5_prev - p.low_min_5_prev) / p.close_med_5_prev
+                ELSE NULL
+            END AS range_5_prev,
             CASE
                 WHEN p.cnt_h20 = 20 AND p.close_med_20_prev > 0
                 THEN (p.high_max_20_prev - p.low_min_20_prev) / p.close_med_20_prev
                 ELSE NULL
             END AS range_20_prev,
+            CASE
+                WHEN p.cnt_h5 = 5 AND p.close_med_5_prev > 0 AND p.cnt_h20 = 20 AND p.close_med_20_prev > 0
+                 AND (p.high_max_20_prev - p.low_min_20_prev) > 0
+                THEN ((p.high_max_5_prev - p.low_min_5_prev) / p.close_med_5_prev)
+                   / ((p.high_max_20_prev - p.low_min_20_prev) / p.close_med_20_prev)
+                ELSE NULL
+            END AS range_5_to_20,
             CAST(p.cnt_c20 AS INTEGER) AS cnt_c20,
             CASE WHEN p.cnt_c20 = 20 THEN p.tr_close_ma20_cur ELSE NULL END AS tr_close_ma20_cur,
             CASE WHEN p.cnt_c20 = 20 AND p.tr_close_ma20_cur > 0 THEN p.tr_close > p.tr_close_ma20_cur ELSE NULL END AS above_ma20,
-            CAST(p.persist_amt_5d AS INTEGER) AS persist_amt_5d
+            CASE WHEN p.cnt_c60 = 60 THEN p.ma60_cur ELSE NULL END AS ma60_prev,
+            CASE WHEN p.cnt_c60 = 60 AND p.ma60_cur > 0 THEN p.tr_close / p.ma60_cur - 1.0 ELSE NULL END AS close_vs_ma60,
+            CAST(p.persist_amt_5d AS INTEGER) AS persist_amt_5d,
+            CAST(p.persist_up_amt_5d AS INTEGER) AS persist_up_amt_5d
         FROM persisted p
         LEFT JOIN ca_flagged cf ON p.stock_code = cf.stock_code AND p.trade_date = cf.trade_date
         ORDER BY p.stock_code, p.session_index
         """
         if save_features_path is not None:
+            import os
+            import tempfile
+
             save_features_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = save_features_path.with_suffix(".parquet.tmp")
-            if tmp.exists():
-                tmp.unlink()
-            con.execute(f"COPY ({query}) TO {_sql_quote(str(tmp))} (FORMAT PARQUET, COMPRESSION ZSTD)")
-            tmp.replace(save_features_path)
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{save_features_path.name}.", suffix=".parquet.tmp", dir=save_features_path.parent)
+            os.close(fd)
+            try:
+                con.execute(f"COPY ({query}) TO {_sql_quote(tmp_name)} (FORMAT PARQUET, COMPRESSION ZSTD)")
+                os.replace(tmp_name, save_features_path)
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
             df = con.execute(f"SELECT * FROM read_parquet({_sql_quote(str(save_features_path))})").df()
         else:
             df = con.execute(query).df()
@@ -864,14 +937,23 @@ def compute_ignition_ranker(
     out["ignition_valid_components"] = valid_cnt
     out["ignition_score_is_complete"] = is_complete
     out["ignition_rank_score"] = score.to_numpy(dtype="float64")
-    # Tie-break deterministically by raw ret_5d ascending via stable score then vr40 descending.
-    rank_vals = (
-        out["ignition_rank_score"]
-        .where(is_complete, np.nan)
-        .groupby(dates)
-        .rank(ascending=False, method="first")
-        .to_numpy(dtype="float64")
+    # Tie-break deterministically by raw ret_5d ascending then vr40 descending (never by stock_code).
+    tie_df = pd.DataFrame({
+        "d": dates,
+        "s": out["ignition_rank_score"].where(is_complete, np.nan),
+        "r5": r_ret.where(is_complete, np.nan),
+        "v40": r_vr40.where(is_complete, np.nan),
+        "orig_idx": np.arange(len(panel)),
+    })
+    tie_sorted = tie_df[is_complete].sort_values(
+        ["d", "s", "r5", "v40", "orig_idx"],
+        ascending=[True, False, True, False, True],
+        na_position="last",
     )
+    rank_vals = np.full(len(panel), np.nan, dtype="float64")
+    if not tie_sorted.empty:
+        ranks_seq = tie_sorted.groupby("d").cumcount().to_numpy(dtype="float64") + 1.0
+        rank_vals[tie_sorted["orig_idx"].to_numpy()] = ranks_seq
     out["ignition_rank"] = rank_vals
     return out
 
@@ -892,7 +974,8 @@ def compute_causal_market_regime(
     """
     cols = [
         "trade_date", "session_index", "mkt_eligible_count",
-        "mkt_breadth_pos20", "mkt_breadth_above_ma20", "mkt_ew_ret_1d",
+        "mkt_breadth_pos20", "mkt_breadth_above_ma20", "mkt_breadth_delta_5d",
+        "mkt_ew_ret_1d", "mkt_xs_ret_1d_std", "mkt_ew_ret_5d", "mkt_ew_ret_20d",
         "mkt_ew_idx", "mkt_ew_idx_ma20", "mkt_ew_idx_ma60",
         "regime_breadth_40", "regime_breadth_50", "regime_ew_ma60", "regime_on_dual",
     ]
@@ -927,6 +1010,7 @@ def compute_causal_market_regime(
         mkt_breadth_pos20=("pos20", "mean"),
         mkt_breadth_above_ma20=("above_ma20", "mean"),
         mkt_ew_ret_1d=("ew_ret_1d", "mean"),
+        mkt_xs_ret_1d_std=("ew_ret_1d", "std"),
     ).sort_values("session_index").reset_index(drop=True)
 
     # Strictly causal cumulative index & session-gap-verified MAs.
@@ -934,6 +1018,13 @@ def compute_causal_market_regime(
     idx_vals = np.cumprod(1.0 + ret_filled)
     daily["mkt_ew_idx"] = np.where(daily["mkt_ew_ret_1d"].notna(), idx_vals, np.nan)
     s_idx = daily["session_index"]
+    idx_l5 = daily["mkt_ew_idx"].shift(5).where((s_idx - s_idx.shift(5)) == 5, np.nan)
+    idx_l20 = daily["mkt_ew_idx"].shift(20).where((s_idx - s_idx.shift(20)) == 20, np.nan)
+    b20_l5 = daily["mkt_breadth_above_ma20"].shift(5).where((s_idx - s_idx.shift(5)) == 5, np.nan)
+    daily["mkt_ew_ret_5d"] = (daily["mkt_ew_idx"] / idx_l5 - 1.0).where(idx_l5 > 0, np.nan)
+    daily["mkt_ew_ret_20d"] = (daily["mkt_ew_idx"] / idx_l20 - 1.0).where(idx_l20 > 0, np.nan)
+    daily["mkt_breadth_delta_5d"] = daily["mkt_breadth_above_ma20"] - b20_l5
+
     ma20 = daily["mkt_ew_idx"].rolling(20, min_periods=20).mean()
     ma60 = daily["mkt_ew_idx"].rolling(60, min_periods=60).mean()
     daily["mkt_ew_idx_ma20"] = ma20.where((s_idx - s_idx.shift(19)) == 19, np.nan)
@@ -1274,16 +1365,17 @@ def _summarize_mask(
         gret = lbl_dict["gross_return"][valid_mask]
         u_rate = float(np.mean(lbl))
         l_rate = float(np.mean(outc == OUTCOME_LOWER_HIT))
+        amb_rate = float(np.mean(outc == OUTCOME_AMBIGUOUS))
         t_mask = outc == OUTCOME_TIMEOUT
         ul_sum = u_rate + l_rate
         row.update({
             "upper_hit_rate": u_rate,
             "upper_hit_any_rate": float(np.mean(lbl_dict["upper_hit_any"][valid_mask])),
             "lower_hit_rate": l_rate,
-            "ambiguous_rate": float(np.mean(outc == OUTCOME_AMBIGUOUS)),
+            "ambiguous_rate": amb_rate,
             "timeout_rate": float(np.mean(t_mask)),
             "u_over_ul": (u_rate / ul_sum) if ul_sum > 0 else np.nan,
-            "barrier_ev_proxy": profit_take * u_rate + stop_loss * l_rate,
+            "barrier_ev_proxy": profit_take * u_rate + stop_loss * (l_rate + amb_rate),
             "gross_return_mean": float(np.nanmean(gret)),
             "gross_return_median": float(np.nanmedian(gret)),
             "timeout_return_mean": float(np.nanmean(gret[t_mask])) if t_mask.any() else np.nan,
@@ -1790,8 +1882,9 @@ def run_surge_study(
                     o_sl = p_ld["outcome_code"][te_idx][vm]
                     u_r = float(np.mean(p_ld["barrier_label"][te_idx][vm]))
                     l_r = float(np.mean(o_sl == OUTCOME_LOWER_HIT))
+                    a_r = float(np.mean(o_sl == OUTCOME_AMBIGUOUS))
                     ul_vals.append(u_r / (u_r + l_r) if (u_r + l_r) > 0 else np.nan)
-                    ev_vals.append(profit_take * u_r + stop_loss * l_r)
+                    ev_vals.append(profit_take * u_r + stop_loss * (l_r + a_r))
                     gm_vals.append(float(np.nanmean(g_sl)))
                     gmed_vals.append(float(np.nanmedian(g_sl)))
                     t_sl = o_sl == OUTCOME_TIMEOUT

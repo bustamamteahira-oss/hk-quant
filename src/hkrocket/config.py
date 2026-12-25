@@ -19,7 +19,7 @@ class Settings:
     request_interval_seconds: float = 2.0
     max_retries: int = 3
     retry_backoff_seconds: float = 2.0
-    default_start_date: str = "2000-01-01"
+    default_start_date: str = "2007-01-02"
     default_source: str = "auto"
     adjustment: str = ""
     universe_mode: str = "current_survivors_backfill"
@@ -50,9 +50,9 @@ def completed_hk_date(
     if ts.tzinfo is not None:
         ts = ts.astimezone(ZoneInfo("Asia/Hong_Kong"))
     cap = ts.date() - timedelta(days=1) if (ts.hour, ts.minute) < (cutoff_hour, cutoff_minute) else ts.date()
-    from .calendar import HKEXCalendar
+    from .calendar import get_hkex_calendar
 
-    cal = HKEXCalendar()
+    cal = get_hkex_calendar()
     sessions = cal.sessions_in_range(cap - timedelta(days=30), cap, allow_approx=False)
     if not sessions:
         raise RuntimeError(f"No authoritative XHKG trading sessions found in range [{cap - timedelta(days=30)}, {cap}]")
@@ -64,6 +64,8 @@ def load_settings(path: str | Path | None = None) -> Settings:
     load_dotenv()
     payload: dict = {}
     config_path = Path(path) if path else Path("config/settings.yaml")
+    if path is not None and not config_path.exists():
+        raise FileNotFoundError(f"Config file not found: {config_path}")
     if config_path.exists():
         with config_path.open("r", encoding="utf-8") as handle:
             payload = yaml.safe_load(handle) or {}
@@ -73,13 +75,13 @@ def load_settings(path: str | Path | None = None) -> Settings:
     project = payload.get("project", {})
     features = payload.get("features", {})
 
-    env_data_dir = os.getenv("HKROCKET_DATA_DIR")
+    env_data_dir = os.getenv("HKROCKET_DATA_DIR") or None
     data_dir = Path(env_data_dir or data.get("directory", "./data"))
     # An explicit data-root override relocates all default data files together.
     db_default = data_dir / "research.duckdb" if env_data_dir else data.get("database", data_dir / "research.duckdb")
     raw_default = data_dir / "raw" if env_data_dir else data.get("raw_directory", data_dir / "raw")
-    db_path = Path(os.getenv("HKROCKET_DB_PATH", db_default))
-    raw_dir = Path(os.getenv("HKROCKET_RAW_DIR", raw_default))
+    db_path = Path(os.getenv("HKROCKET_DB_PATH") or db_default)
+    raw_dir = Path(os.getenv("HKROCKET_RAW_DIR") or raw_default)
     reports_default = data_dir / "reports" if env_data_dir else data.get("reports_directory", "./reports")
 
     rolling_windows = tuple(sorted({int(value) for value in features.get("rolling_windows", [20, 60])}))
@@ -105,11 +107,11 @@ def load_settings(path: str | Path | None = None) -> Settings:
         data_dir=data_dir,
         db_path=db_path,
         raw_dir=raw_dir,
-        reports_dir=Path(os.getenv("HKROCKET_REPORTS_DIR", reports_default)),
-        request_interval_seconds=float(os.getenv("HKROCKET_REQUEST_INTERVAL", provider.get("request_interval_seconds", 2.0))),
+        reports_dir=Path(os.getenv("HKROCKET_REPORTS_DIR") or reports_default),
+        request_interval_seconds=float(os.getenv("HKROCKET_REQUEST_INTERVAL") or provider.get("request_interval_seconds", 2.0)),
         max_retries=int(provider.get("max_retries", 3)),
         retry_backoff_seconds=float(provider.get("retry_backoff_seconds", 2.0)),
-        default_start_date=str(provider.get("default_start_date", "2000-01-01")),
+        default_start_date=str(provider.get("default_start_date", "2007-01-02")),
         default_source=str(project.get("default_source", "auto")),
         adjustment=str(provider.get("adjustment", "")),
         universe_mode=str(project.get("universe_mode", "current_survivors_backfill")),

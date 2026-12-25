@@ -8,6 +8,9 @@ import pandas as pd
 import requests
 
 
+from .base import normalize_provider_adjustment
+
+
 class Provider369:
     """Optional 369 API adapter. Response parsing is deliberately defensive."""
 
@@ -68,7 +71,8 @@ class Provider369:
     def get_daily_bars(
         self, stock_code: str, start_date: date, end_date: date, adjustment: str = ""
     ) -> pd.DataFrame:
-        if adjustment:
+        _, wire_adj = normalize_provider_adjustment(adjustment)
+        if wire_adj:
             raise ValueError("369 adapter supports raw prices only")
         payload = self._get("day_kline", {
             "code": stock_code,

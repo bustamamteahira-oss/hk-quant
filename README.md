@@ -2,8 +2,8 @@
 
 港股普通股事件驱动量化研究与日常监控工作台。覆盖多源日 K 入库、跨源对账（`policy_v2`）、纯乘法前复权（`tr_verified`）、独立只读 Parquet 数据包（`v1.0.0`）、爆发规则挖掘（Phase 2A-5 研究套件、Triple-Barrier 蒙特卡洛、`x<30天内曾涨+y%` 触达概率矩阵）、秒级每日扫描、自动纸面跟踪台账与零依赖本地网页工作台（`hkrocket serve`）。**不连接券商、不自动下单、不承诺收益。**
 
-> **新研发 / 第三方接手必读**：[项目综合交接报告](docs/PROJECT_HANDOFF.md) · [看板指标与缩写白话说明书](docs/DASHBOARD_METRICS_GUIDE.md) · [数据产品规格](docs/DATA_PRODUCT_SPEC.md) · [网页工作台说明](docs/WEB_WORKBENCH.md)  
-> **数据口径声明**：默认股票池来自当前在市 HKEX 证券清单再向前回补（`current_survivors_backfill`），存在**幸存者偏差**；所有回测与台账指标均为**纯毛收益**（不含佣金、印花税、滑点），不可直接等同实盘收益。`data/`、`dist/`、`reports/` 均为本地数据目录（已 `.gitignore`），Clone 后不含原始行情数据。
+> **新研发 / 第三方接手必读**：[深度自审与 v3.0 升级报告](docs/SELF_DEEP_AUDIT_20261225.md) · [项目综合交接报告](docs/PROJECT_HANDOFF.md) · [看板指标与缩写白话说明书](docs/DASHBOARD_METRICS_GUIDE.md) · [数据产品规格](docs/DATA_PRODUCT_SPEC.md) · [网页工作台说明](docs/WEB_WORKBENCH.md)  
+> **数据口径声明**：默认股票池来自当前在市 HKEX 证券清单再向前回补（`current_survivors_backfill`），存在**幸存者偏差**；所有回测与台账指标均为**纯毛收益**（不含佣金、印花税、滑点，按研究目标忽略交易成本），不可直接等同实盘净收益。`data/`、`dist/`、`reports/` 均为本地数据目录（已 `.gitignore`），Clone 后不含原始行情数据。
 
 ## 功能
 
@@ -11,9 +11,9 @@
 - 多源不可变历史日 K：Tencent Finance + AKShare/Sina + Yahoo Finance v8（4/5 位 `.HK` 规则）+ 备用 Eastmoney/TickFlow/Stooq；配合 Sina `hfq.js`/`qfq.js` 与 Tencent `row[6]` 公司行动因子层。
 - 跨源对账引擎（`cross_source_audit`）、版本化主线选择策略（`canonical_daily_bars`, `policy_v2`）与纯乘法前复权 `tr_verified`。
 - 独立只读 ZSTD Parquet 数据包（`export-data-product`）：下游研究、ML 或外部项目无需接触 DuckDB 写锁。
-- 研究与挖掘：`surge-study`（`A–J`、池内排序器 `I5/J10`、双重市场开关、自适应止损、真嵌套 WF）、`monte-carlo`（Triple-Barrier 3 段净化挖掘）、`touch-study`（`x<30天内曾涨+y%` 向量化触达矩阵与 `clean_hit`/回撤诊断）。
+- 研究、AI 与挖掘：`surge-study`（`A–J`、池内排序器 `I5/J10`、双重市场开关、自适应止损、真嵌套 WF）、`monte-carlo`（Triple-Barrier 3 段净化挖掘）、`touch-study`（`x<30天内曾涨+y%` 向量化触达矩阵）、`pullback-study`（v2.4 无收盘前视回调确认对照）、`ml-alpha`（多头暴涨预测 + 日线 OHLC 诚实棘轮/吊灯移动止盈止损，三档后端自动回退至零依赖 `numpy_linear`）。
 - 每日监控与台账：`daily-scan`（秒级扫描，内置 `G` / `I5` / `F` 与两条 30 日宽退出平行对照 `G宽30` / `MC200万`）与 `paper-track`（按规则独立 10 日冷却 + 按障碍分档并行记账）。
-- 集成化本地网页工作台（`hkrocket serve`）：8 个 Tab、零构建链/无外部 CDN、腾讯快照中文名/雪球链接/PE/PB/股息率/市值参考、一键把蒙特卡洛或触达概率参数载入 Tab 07 盯盘。
+- 集成化本地网页工作台（`hkrocket serve`，Quant Terminal **v3.0**）：**9 个 Tab**、Obsidian Slate / Light 双主题、滑出式 K 线抽屉、`⌘K` 命令面板、零构建链/无外部 CDN、腾讯快照中文名/雪球链接/PE/PB/股息率/市值参考、一键把蒙特卡洛或触达概率参数载入 Tab 07 盯盘。
 - 严格五位证券代码校验、简繁体证券类型提示、非 HKD 柜台保护、限流熔断与断点续跑。
 - 可选 Stooq 本地历史归档、TickFlow SDK、369 API 与 Webb-site 离线导入 adapter。
 
@@ -28,8 +28,9 @@ python3 -m venv .venv
 source .venv/bin/activate  # Windows: .venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 pip install -e ".[dev]"
-# 可选：启用 TickFlow 无 Key 历史日 K 备用源
+# 可选：启用 TickFlow 无 Key 历史日 K 备用源或 LightGBM/sklearn ML 后端
 pip install -e ".[dev,tickflow]"
+pip install -e ".[dev,ml]"
 
 # 无需外网即可验证环境与全部单元测试
 ruff check src tests scripts
@@ -60,8 +61,11 @@ hkrocket export-data-product --output-dir dist/hk_market_data --version v2026122
 # 短中线暴涨触达概率矩阵（x<30天内曾涨+y%，默认 24万组，可调 N_SIGNALS=10000）
 ./scripts/run_touch_study_local.sh
 
-# 回调挂单 vs 次日开盘追高对照（无未来函数，含机会调整均益）
+# 回调挂单 vs 次日开盘追高对照（v2.4 无收盘前视，含机会调整均益）
 hkrocket pullback-study --bundle dist/hk_market_data/v20261224_p2 --output-dir reports/pullback_study_latest
+
+# AI 多头暴涨预测与棘轮/吊灯移动止盈止损（自动选择 lightgbm -> sklearn -> numpy_linear）
+hkrocket ml-alpha --bundle dist/hk_market_data/v20261224_p2 --output-dir reports/ml_alpha_latest
 
 # 每日秒级扫描并更新纸面台账
 ./scripts/run_daily_monitor_local.sh
@@ -74,7 +78,7 @@ hkrocket serve --host 127.0.0.1 --port 8080 --open
 
 可以使用 `python -m hkrocket.cli` 代替 `hkrocket`。
 
-## CLI（共 25 个子命令）
+## CLI（共 26 个子命令）
 
 | 命令 | 用途 |
 |---|---|
@@ -95,10 +99,11 @@ hkrocket serve --host 127.0.0.1 --port 8080 --open
 | `surge-study` | 运行 Phase 2A-5 全量研究套件（`A–J`、池内排序器、状态开关、自适应止损、真嵌套 WF） |
 | `monte-carlo` | 运行 2 阶段向量化蒙特卡洛（默认严格 `T+1`、Stage 2 同 `(z_hkd, active_days_min)` 冷却匹配基准、重叠校正补集 SE + 启发式 Bonferroni 初筛 + 精确截断配对区块 Bootstrap CI） |
 | `touch-study` | 运行高速向量化 `MFE_x >= y` 触达概率蒙特卡洛（默认严格 `T+1`、同 `(z_hkd, active_days_min)` 冷却匹配基准 + 精确截断配对区块 Bootstrap CI + 无泄漏 Train/Val 选优） |
-| `pullback-study` | 对比追高、假设成交敏感性区间与真「突破→缩量回踩→守住支撑→收回确认→次日开盘」v2.1 策略（fail-closed、有效观察分母、`until_exit` 无退出日极值污染） |
+| `pullback-study` | 对比追高、无收盘前视限价回踩敏感性区间与真「突破→缩量回踩→守住支撑→收回确认→次日开盘」v2.4 策略（fail-closed、有效观察分母、`until_exit` 无退出日极值污染） |
+| `ml-alpha` | 运行多头 ML Alpha 暴涨预测与日线 OHLC 诚实棘轮/吊灯移动止盈止损研究（Expanding Purged WF、48 因果特征白名单、三档自动后端） |
 | `daily-scan` | 秒级收盘后候选扫描（内置 `G`/`I5`/`F`/`G宽30`/`MC200万` 及 `TOUCH_*`），可选同步更新纸面台账 |
 | `paper-track` | 自动追加/回填纸面跟踪台账（记录信号与重算双版本溯源，按规则独立冷却，按障碍分档并行记账） |
-| `serve` | 启动仅绑定 `127.0.0.1` 的集成化本地网页工作台（Tab 01–08） |
+| `serve` | 启动仅绑定 `127.0.0.1` 的 Quant Terminal v3.0 网页工作台（Tab 01–09 + K 线抽屉 + `⌘K` 命令面板） |
 | `scan` | 导出指定数据源最新交易日的规则型候选 CSV（基础 v0.1 扫描） |
 | `status` | 查看本地 DuckDB 各层表覆盖状态 |
 | `import-webbsite-registry --file PATH` | 导入用户提供的 Webb-site stockListings CSV（先用 `--dry-run`） |
@@ -117,7 +122,7 @@ data/research.duckdb    DuckDB 分析库（本地保存，不提交 Git）
 dist/hk_market_data/    独立只读 Parquet 数据包（本地保存，不提交 Git）
 reports/                研究报告、触达矩阵、蒙特卡洛、扫描与纸面台账（本地保存，不提交 Git）
 docs/                   完整交接、指标说明书、架构与方法论文档
-tests/                  25 个单元与集成测试文件（mock 无外网依赖）
+tests/                  26 个单元与集成测试文件（mock 无外网依赖）
 ```
 
 ## 当前限制
@@ -130,6 +135,7 @@ tests/                  25 个单元与集成测试文件（mock 无外网依赖
 
 ## 文档索引
 
+- [全仓库逐行深度自审与 v3.0 升级报告](docs/SELF_DEEP_AUDIT_20261225.md)
 - [项目综合交接报告](docs/PROJECT_HANDOFF.md)
 - [看板指标与缩写白话说明书](docs/DASHBOARD_METRICS_GUIDE.md)
 - [数据产品规格 v1.0.0](docs/DATA_PRODUCT_SPEC.md)
