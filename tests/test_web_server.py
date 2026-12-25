@@ -546,6 +546,7 @@ def test_http_v3_bars_clear_host_and_post_fundamentals(tmp_path: Path, monkeypat
         encoding="utf-8",
     )
     (ml_dir / "ml_oos_trades.csv").write_text("stock_code,gross_return\n00517,0.25\n", encoding="utf-8")
+    (ml_dir / "ml_daily_attribution.csv").write_text("trade_date,daily_ret,top_contrib_code\n2026-01-02,0.05,00517\n", encoding="utf-8")
     (ml_dir / "ml_liquidity_tiers.csv").write_text("liquidity_tier,model\nliq_1m,ensemble\n", encoding="utf-8")
 
     chunk_sizes: list[int] = []
@@ -587,6 +588,7 @@ def test_http_v3_bars_clear_host_and_post_fundamentals(tmp_path: Path, monkeypat
         assert code == 200
         ml_bundle = json.loads(raw)
         assert "ml_oos_trades.csv" in ml_bundle["files"]
+        assert "ml_daily_attribution.csv" in ml_bundle["files"]
         assert "ml_liquidity_tiers.csv" in ml_bundle["files"]
 
         # /api/paper-ledger includes daily_scan

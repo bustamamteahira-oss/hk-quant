@@ -13,6 +13,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from ..progress import ProgressBar
 from .surge_study import (
     OUTCOME_AMBIGUOUS,
     OUTCOME_LOWER_HIT,
@@ -692,7 +693,11 @@ def run_monte_carlo_search(
     n_trials_evaluated = 0
     ones_elig = np.ones(n_elig, dtype=bool)
 
+    pbar_mc = ProgressBar(max(1, n_s), "蒙特卡洛 Stage 1 筛选信号 × 退出", min_interval=1.5)
+    pbar_mc.start()
     for s_i, scfg in enumerate(sig_configs):
+        if s_i == n_s - 1 or (s_i + 1) % 50 == 0:
+            pbar_mc.set(s_i + 1, f"蒙特卡洛 Stage 1 筛选 ({n_trials_evaluated:,} 有效组合)")
         m_tr = _eval_signal_mask(fc_elig, scfg, base_elig_tr)
         idx_raw = np.flatnonzero(m_tr)
         if len(idx_raw) < min_train_signals:
@@ -1171,6 +1176,7 @@ def run_monte_carlo_search(
             )
     report_md = out_dir / "mc_report.md"
     report_md.write_text("\n".join(md) + "\n", encoding="utf-8")
+    pbar_mc.finish(f"蒙特卡洛挖掘完成！耗时 {round(time.perf_counter() - t0, 2)}s · 有效评估 {n_trials_evaluated:,} 组")
 
     return {
         **summary,

@@ -64,12 +64,13 @@ hkrocket export-data-product --output-dir dist/hk_market_data --version v2026122
 # 回调挂单 vs 次日开盘追高对照（v2.4 无收盘前视，含机会调整均益）
 hkrocket pullback-study --bundle dist/hk_market_data/v20261224_p2 --output-dir reports/pullback_study_latest
 
-# AI 多头暴涨预测 v2（自动运行全部可用模型 lightgbm + sklearn + numpy_linear 并等权融合 + MTM 审计）
+# AI 多头暴涨预测 v3（严格 T+1、保留提前退出、公平随机 MTM 基准、日均横截面 IC、统一 OOS 置换重要性、实时进度条）
 ./scripts/run_ml_alpha_all_local.sh
+# 加 RECORD_PAPER=1 可将最新 Top-5 以 live_recorded 写入 paper_track_ledger.csv 累计真实前向跟踪
+# RECORD_PAPER=1 ./scripts/run_ml_alpha_all_local.sh
 # 若 macOS 上提示跳过 LightGBM（常见原因缺 libomp）：brew install libomp && pip install -e ".[dev,ml]"
-# 也可直接调 CLI：hkrocket ml-alpha --bundle dist/hk_market_data/v20261224_p2 --backend all --output-dir reports/ml_alpha_latest
 
-# 每日秒级扫描并更新纸面台账
+# 每日秒级扫描并更新纸面台账（所有研究/本地脚本均已内置进度条与心跳提示）
 ./scripts/run_daily_monitor_local.sh
 UPDATE_DATA=1 ./scripts/run_daily_monitor_local.sh              # 含日线增量同步 + 新日期包导出
 UPDATE_DATA=1 SKIP_BARS=1 ./scripts/run_daily_monitor_local.sh  # 跳过 Tencent/Sina 从 HKEX 续跑
@@ -98,11 +99,11 @@ hkrocket serve --host 127.0.0.1 --port 8080 --open
 | `build-labels` | 按 `(source, adjustment_type, policy_version)` 隔离生成严格 `XHKG` 固定窗口前瞻 MFE/MAE 标签 |
 | `build-triple-barrier` | 生成三重障碍毛收益标签（开盘跳空穿障按实际开盘价结算，同日双触保守判负） |
 | `event-study --horizon N` | 统计指定 N 日标签与数据源的放量异动条件 |
-| `surge-study` | 运行 Phase 2A-5 全量研究套件（`A–J`、池内排序器、状态开关、自适应止损、真嵌套 WF） |
-| `monte-carlo` | 运行 2 阶段向量化蒙特卡洛（默认严格 `T+1`、Stage 2 同 `(z_hkd, active_days_min)` 冷却匹配基准、重叠校正补集 SE + 启发式 Bonferroni 初筛 + 精确截断配对区块 Bootstrap CI） |
-| `touch-study` | 运行高速向量化 `MFE_x >= y` 触达概率蒙特卡洛（默认严格 `T+1`、同 `(z_hkd, active_days_min)` 冷却匹配基准 + 精确截断配对区块 Bootstrap CI + 无泄漏 Train/Val 选优） |
-| `pullback-study` | 对比追高、无收盘前视限价回踩敏感性区间与真「突破→缩量回踩→守住支撑→收回确认→次日开盘」v2.4 策略（fail-closed、有效观察分母、`until_exit` 无退出日极值污染） |
-| `ml-alpha` | 运行多头 ML Alpha **v2**（默认 `--backend all`：跑齐全部可用后端 + 等权融合、日线 OHLC 诚实棘轮/吊灯止盈、逐日盯市 MTM、流动性分层与完整交易审计明细） |
+| `surge-study` | 运行 Phase 2A-5 全量研究套件（`A–J`、池内排序器、状态开关、自适应止损、真嵌套 WF，含进度条） |
+| `monte-carlo` | 运行 2 阶段向量化蒙特卡洛（默认严格 `T+1`、Stage 2 同 `(z_hkd, active_days_min)` 冷却匹配基准、重叠校正补集 SE + 启发式 Bonferroni 初筛 + 精确截断配对区块 Bootstrap CI，含进度条） |
+| `touch-study` | 运行高速向量化 `MFE_x >= y` 触达概率蒙特卡洛（默认严格 `T+1`、同 `(z_hkd, active_days_min)` 冷却匹配基准 + 精确截断配对区块 Bootstrap CI + 无泄漏 Train/Val 选优，含进度条） |
+| `pullback-study` | 对比追高、无收盘前视限价回踩敏感性区间与真「突破→缩量回踩→守住支撑→收回确认→次日开盘」v2.4 策略（fail-closed、有效观察分母、`until_exit` 无退出日极值污染，含进度条） |
+| `ml-alpha` | 运行多头 ML Alpha **v3**（严格 `T+1`、保留提前退出交易、5 种子公平随机 MTM 基准、日均横截面 Rank IC、统一 OOS 置换重要性、`ml_daily_attribution.csv` 归因、Brier 校准诊断、可选 `--record-paper` 入账） |
 | `daily-scan` | 秒级收盘后候选扫描（内置 `G`/`I5`/`F`/`G宽30`/`MC200万` 及 `TOUCH_*`），可选同步更新纸面台账 |
 | `paper-track` | 自动追加/回填纸面跟踪台账（记录信号与重算双版本溯源，按规则独立冷却，按障碍分档并行记账） |
 | `serve` | 启动仅绑定 `127.0.0.1` 的 Quant Terminal v3.0 网页工作台（Tab 01–09 + K 线抽屉 + `⌘K` 命令面板） |

@@ -101,13 +101,37 @@ def test_chandelier_ratchet_and_strict_prior_peak_zero_intraday_lookahead() -> N
     assert res_c["holding_sessions"][0] == 2.0
     assert res_c["gross_return"][0] == pytest.approx(0.15)
 
-    # Case D: Zero-volume future bar invalidates trade window cleanly.
-    bars_zv = list(bars_ratchet)
-    bars_zv[3] = (10.6, 10.8, 10.5, 10.7, 0.0)
-    df_d, s2d_d = _make_bar_df(bars_zv)
+    # Case D (v3 P0 fix): Zero-volume bar AFTER Day 2 ratchet exit MUST preserve the completed trade
+    # while marking full_window_status = "bad_bar_after_exit" and keeping full-horizon MFE/MAE as NaN!
+    bars_zv_post = list(bars_ratchet)
+    bars_zv_post[3] = (10.6, 10.8, 10.5, 10.7, 0.0)
+    df_d, s2d_d = _make_bar_df(bars_zv_post)
     res_d = compute_ratchet_chandelier_exits(df_d, s2d_d, horizon=4)
-    assert res_d["label_status"][0] != "complete_tr_verified"
-    assert np.isnan(res_d["gross_return"][0])
+    assert res_d["label_status"][0] == "complete_tr_verified"
+    assert res_d["exit_reason"][0] == "ratchet_stop"
+    assert res_d["gross_return"][0] == pytest.approx(0.05)
+    assert bool(res_d["full_window_complete"][0]) is False
+    assert res_d["full_window_status"][0] == "bad_bar_after_exit"
+    assert np.isnan(res_d["mfe_full_horizon"][0])
+    # Until-exit MFE uses completed Day 1 (12.2) + Day 2 exit price (10.5), NOT Day 2's intraday high (11.1) or Day 3.
+    assert res_d["mfe_until_exit"][0] == pytest.approx(12.2 / 10.0 - 1.0)
+    assert res_d["mae_until_exit"][0] == pytest.approx(9.9 / 10.0 - 1.0)
+
+    # Case E: Zero-volume bar BEFORE exit (on Day 2 before stop check) invalidates trade as bad_future_bar.
+    bars_zv_pre = list(bars_ratchet)
+    bars_zv_pre[2] = (11.0, 11.1, 10.4, 10.6, 0.0)
+    df_e, s2d_e = _make_bar_df(bars_zv_pre)
+    res_e = compute_ratchet_chandelier_exits(df_e, s2d_e, horizon=4)
+    assert res_e["label_status"][0] == "bad_future_bar"
+    assert np.isnan(res_e["gross_return"][0])
+
+    # Case F: Strict T+1 excludes delayed resumption (session_index gap = 2).
+    df_f = df_a.copy()
+    df_f.loc[df_f.index >= 1, "session_index"] = df_f.loc[df_f.index >= 1, "session_index"] + 1
+    res_f = compute_ratchet_chandelier_exits(df_f, s2d_a, horizon=4, max_entry_session_gap=1)
+    assert res_f["label_status"][0] == "delayed_resume_excluded"
+    assert bool(res_f["delayed_resume_excluded"][0]) is True
+    assert np.isnan(res_f["gross_return"][0])
 
 
 def test_feature_allowlist_rejects_posthoc_and_unknown() -> None:
@@ -353,7 +377,7 @@ def test_run_ml_alpha_study_backend_all_produces_v2_audit_files(tmp_path: Path) 
             px = c
 
     panel = pd.DataFrame(rows)
-    out_dir = tmp_path / "ml_v2_all"
+    out_dir = tmp_path / "ml_v3_all"
     res = run_ml_alpha_study(
         tmp_path,
         output_dir=out_dir,
@@ -362,14 +386,19 @@ def test_run_ml_alpha_study_backend_all_produces_v2_audit_files(tmp_path: Path) 
         n_folds=2,
         top_k_daily=3,
         max_slots=6,
+        show_progress=False,
         _panel_override=panel,
         _sidx_to_date_override=sidx_to_date,
     )
     summary = res["summary"]
-    assert summary["schema_version"] == "ml_alpha_v2_ensemble_mtm_audited"
+    assert summary["schema_version"] == "ml_alpha_v3_causal_honest_audited"
     assert summary["mtm_mode"] == "daily_close_tr_verified"
+    assert summary["importance_method"] == "oos_permutation_spearman"
+    assert summary["max_entry_session_gap"] == 1
     assert "numpy_linear" in summary["models_run"]
-    assert len(summary["models_run"]) >= 1
+    assert "random_baseline_5seed" in summary and summary["random_baseline_5seed"]["seeds"] == 5
+    assert "calibration" in summary
+    assert "daily_ic_summary" in summary
     assert summary["oos_audit_trade_count"] > 0
     if len(summary["models_run"]) >= 2:
         assert summary["ensemble_included"] is True
@@ -379,14 +408,19 @@ def test_run_ml_alpha_study_backend_all_produces_v2_audit_files(tmp_path: Path) 
     assert "event_gross_trim1_mean" in comp.columns
     assert "event_gross_trim5_mean" in comp.columns
     assert "mtm_applied" in comp.columns
-    assert bool(comp.loc[comp["strategy"] == "ML_TopK_Chandelier", "mtm_applied"].iloc[0]) is True
+    port_rows = comp[comp["portfolio_trades"] > 0]
+    assert not port_rows.empty and bool(port_rows["mtm_applied"].all()) is True
+    assert "Pool_Random_TopK_Chandelier" in set(comp["strategy"])
+    assert "Pool_All_Event_Stats" in set(comp["strategy"])
+
+    folds = pd.read_csv(out_dir / "ml_fold_metrics.csv")
+    assert {"rank_ic_daily_mean", "rank_ic_daily_median", "rank_ic_pos_rate", "rank_ic_pooled_spearman"}.issubset(folds.columns)
 
     imp = pd.read_csv(out_dir / "ml_feature_importance.csv")
     assert "feature_scope" in imp.columns
     assert "xs_importance" in imp.columns
+    assert "importance_method" in imp.columns
     assert {"cross_sectional", "market_regime"}.issubset(set(imp["feature_scope"].unique()))
-    xs_sum = float(imp.loc[imp["feature_scope"] == "cross_sectional", "xs_importance"].sum())
-    assert xs_sum == pytest.approx(1.0, abs=1e-6)
 
     sigs = pd.read_csv(out_dir / "ml_latest_signals.csv")
     assert "models_top20_hits" in sigs.columns
@@ -395,12 +429,117 @@ def test_run_ml_alpha_study_backend_all_produces_v2_audit_files(tmp_path: Path) 
 
     trades = pd.read_csv(out_dir / "ml_oos_trades.csv")
     assert len(trades) == summary["oos_audit_trade_count"]
-    assert {"stock_code", "signal_date", "exit_date", "exit_reason", "gross_return", "portfolio_pnl_contrib"}.issubset(trades.columns)
+    assert {
+        "fold", "stock_code", "signal_date", "exit_date", "exit_reason",
+        "full_window_status", "gross_return", "mfe_until_exit", "mae_until_exit",
+        "mfe_full_horizon", "mae_full_horizon", "portfolio_pnl_contrib",
+    }.issubset(trades.columns)
+
+    attr = pd.read_csv(out_dir / "ml_daily_attribution.csv")
+    assert not attr.empty
+    assert {"trade_date", "daily_ret", "top_contrib_code", "top_contrib_pnl", "strategy"}.issubset(attr.columns)
 
     liq = pd.read_csv(out_dir / "ml_liquidity_tiers.csv")
     assert {"liq_1m", "liq_3m", "liq_10m"}.issubset(set(liq["liquidity_tier"].unique()))
 
     report_txt = (out_dir / "ml_alpha_report.md").read_text(encoding="utf-8")
     assert "流动性分层稳健性" in report_txt
-    assert "暴涨审计交易" in report_txt
-    assert "横截面选股特征" in report_txt
+    assert "单日净值跳升归因" in report_txt
+    assert "概率校准诊断" in report_txt
+    assert "统一 OOS 置换横截面选股特征" in report_txt
+
+
+def test_daily_rank_ic_and_progress_bar(tmp_path: Path) -> None:
+    import io
+    from hkrocket.progress import ProgressBar
+    from hkrocket.research.ml_alpha import _compute_daily_rank_ic_stats
+
+    d1, d2 = date(2026, 1, 2), date(2026, 1, 5)
+    dates = np.array([d1] * 12 + [d2] * 12, dtype=object)
+    # Perfect +1 ranking on day 1, perfect -1 ranking on day 2 -> daily mean IC == 0.0!
+    preds = np.concatenate([np.arange(12, dtype=float), np.arange(12, dtype=float)])
+    truths = np.concatenate([np.arange(12, dtype=float), np.arange(12, dtype=float)[::-1]])
+    stats = _compute_daily_rank_ic_stats(preds, truths, dates, min_stocks_per_day=10)
+    assert stats["daily_ic_days_n"] == 2.0
+    assert stats["daily_ic_mean"] == pytest.approx(0.0, abs=1e-9)
+    assert stats["daily_ic_pos_rate"] == pytest.approx(0.5)
+
+    buf = io.StringIO()
+    pb = ProgressBar(3, "测试进度", stream=buf, min_interval=0.0)
+    pb.start()
+    pb.advance(1, "第一步")
+    pb.finish("完成")
+    out = buf.getvalue()
+    assert "0%" in out and "33%" in out and "100%" in out and "完成" in out
+
+
+def test_record_ml_signals_to_ledger_idempotent(tmp_path: Path) -> None:
+    import json
+    from hkrocket.research.daily_monitor import record_ml_signals_to_ledger
+
+    bdir = tmp_path / "v20261226_p2"
+    bdir.mkdir()
+    (bdir / "manifest.json").write_text(json.dumps({"policy_version": "policy_v2"}), encoding="utf-8")
+    cal_df = pd.DataFrame([
+        {"exchange": "XHKG", "session_index": 0, "trade_date": date(2026, 12, 23)},
+        {"exchange": "XHKG", "session_index": 1, "trade_date": date(2026, 12, 24)},
+    ])
+    cal_df.to_parquet(bdir / "trading_calendar.parquet", index=False)
+    bars_df = pd.DataFrame([{"stock_code": "00807", "trade_date": date(2026, 12, 24), "raw_close": 1.50}])
+    bars_df.to_parquet(bdir / "daily_bars_tr_verified.parquet", index=False)
+    bars_df.to_parquet(bdir / "daily_bars_raw.parquet", index=False)
+    pd.DataFrame([{"stock_code": "00807", "board": "Main Board"}]).to_parquet(bdir / "securities.parquet", index=False)
+    pd.DataFrame(columns=["stock_code", "ex_date"]).to_parquet(bdir / "corporate_actions.parquet", index=False)
+
+    latest = pd.DataFrame([
+        {
+            "signal_date": date(2026, 12, 23),
+            "stock_code": "00807",
+            "board": "Main Board",
+            "ml_rank": 1,
+            "ml_backend": "ensemble",
+            "ml_alpha_score": 2.5,
+            "raw_close": 1.50,
+            "amount": 28_000_000.0,
+            "vr20_mean": 3.2,
+            "ret_5d": 0.08,
+            "range_20_prev": 0.18,
+            "persist_amt_5d": 4,
+            "entry_route": "T+1开盘+移动止盈",
+            "rank_lightgbm": 1,
+            "rank_sklearn": 2,
+            "rank_numpy_linear": 3,
+        },
+        {
+            "signal_date": date(2026, 12, 23),
+            "stock_code": "02039",
+            "board": "Main Board",
+            "ml_rank": 2,
+            "ml_backend": "ensemble",
+            "ml_alpha_score": 2.1,
+            "raw_close": 8.95,
+            "amount": 32_000_000.0,
+            "vr20_mean": 1.9,
+            "ret_5d": 0.03,
+            "range_20_prev": 0.12,
+            "persist_amt_5d": 3,
+            "entry_route": "T+1开盘+移动止盈",
+            "rank_lightgbm": 2,
+            "rank_sklearn": 1,
+            "rank_numpy_linear": 9,
+        },
+    ])
+    pdir = tmp_path / "daily_monitor"
+    n1 = record_ml_signals_to_ledger(latest, bundle_dir=bdir, output_dir=pdir, top_k=1)
+    assert n1 == 2  # 00807 (ensemble + all 3 ranks<=1? lgbm=1), 02039 (sklearn=1)
+    led = pd.read_csv(pdir / "paper_track_ledger.csv", dtype={"stock_code": str})
+    assert set(led["record_mode"]) == {"live_recorded"}
+    r807 = led[led["stock_code"] == "00807"].iloc[0]
+    assert "ML_ENSEMBLE_TOP5" in str(r807["rules_triggered"])
+    assert "ML_LGBM_TOP5" in str(r807["rules_triggered"])
+    r2039 = led[led["stock_code"] == "02039"].iloc[0]
+    assert "ML_SKLEARN_TOP5" in str(r2039["rules_triggered"])
+    # Second identical call is completely idempotent (0 new rows/merges).
+    n2 = record_ml_signals_to_ledger(latest, bundle_dir=bdir, output_dir=pdir, top_k=1)
+    assert n2 == 0
+

@@ -360,8 +360,11 @@ def build_parser() -> argparse.ArgumentParser:
     mla.add_argument("--fixed-sl", type=float, default=-0.15, help="Fixed TB stop-loss benchmark decimal (e.g. -0.15 for -15%%)")
     mla.add_argument("--top-k", type=int, default=5, help="Daily Top-K ML picks evaluated in OOS portfolio")
     mla.add_argument("--max-slots", type=int, default=10, help="Equal-weight rolling portfolio slots")
+    mla.add_argument("--max-entry-gap", type=int, default=1, help="Max XHKG sessions gap for entry (default: 1 = strict T+1)")
     mla.add_argument("--n-folds", type=int, default=4, help="Expanding Purged Walk-Forward folds")
     mla.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed")
+    mla.add_argument("--record-paper", action="store_true", help="Append latest ML Top-K picks to paper_track_ledger.csv as live_recorded")
+    mla.add_argument("--paper-dir", default="reports/daily_monitor", help="Directory holding paper_track_ledger.csv")
 
     scan = sub.add_parser("scan", help="Export latest rule-based volume/price candidates")
     scan.add_argument("--source", choices=SOURCE_CHOICES, default=None)
@@ -1194,25 +1197,32 @@ def _run(args: argparse.Namespace) -> int:
             trail_pct=args.trail_pct,
             fixed_pt=args.fixed_pt,
             fixed_sl=args.fixed_sl,
+            max_entry_session_gap=args.max_entry_gap,
             top_k_daily=args.top_k,
             max_slots=args.max_slots,
             n_folds=args.n_folds,
             seed=args.seed,
+            record_paper=args.record_paper,
+            paper_dir=args.paper_dir,
         )
         s = res["summary"]
         ic_s = f"{s['mean_rank_ic']:.4f}" if s.get("mean_rank_ic") is not None else "n/a"
         models_run = s.get("models_run") or [s["backend"]]
         unavail = s.get("unavailable_backends") or {}
         print(
-            f"ML Alpha v2 finished in {s['elapsed_seconds']}s: primary={s['backend']}, "
+            f"ML Alpha v3 finished in {s['elapsed_seconds']}s: primary={s['backend']}, "
             f"models_run={','.join(models_run)}, ensemble={bool(s.get('ensemble_included'))}, "
-            f"mtm={s.get('mtm_mode', 'legacy')}, folds={s['n_folds_evaluated']}, "
-            f"mean_rank_ic={ic_s}, audit_trades={s.get('oos_audit_trade_count', 0)}"
+            f"mtm={s.get('mtm_mode', 'legacy')}, entry=T+{s.get('max_entry_session_gap', 1)}, "
+            f"delayed_excl={s.get('delayed_resume_excluded_count', 0)}, "
+            f"early_exit_retained={s.get('early_exit_post_bad_retained_count', 0)}, "
+            f"daily_rank_ic={ic_s}, audit_trades={s.get('oos_audit_trade_count', 0)}, "
+            f"paper_live={s.get('paper_live_recorded_count', 0)}"
         )
         for bn, err_txt in unavail.items():
             print(f"[WARN] Optional backend '{bn}' skipped: {err_txt}")
         print(f"Report: {res['report_md']}")
         print(f"Trades: {res.get('oos_trades_csv', '')}")
+        print(f"Attribution: {res.get('daily_attribution_csv', '')}")
         print(f"Liquidity: {res.get('liquidity_tiers_csv', '')}")
         return 0
 

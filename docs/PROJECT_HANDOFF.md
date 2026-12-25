@@ -146,7 +146,7 @@ hk-quant/
 │   │   ├── monte_carlo.py            # 2 阶段向量化蒙特卡洛（信号 × 退出）3 段净化挖掘
 │   │   ├── touch_study.py            # 向量化 MFE_x >= y 触达概率矩阵挖掘引擎
 │   │   ├── pullback_study.py         # 突破回调 vs 追高对照引擎（v2.4 无收盘前视挂单）
-│   │   └── ml_alpha.py               # ml_alpha v2：全模型+等权融合、日线OHLC诚实棘轮/吊灯止盈、MTM净值与交易审计
+│   │   └── ml_alpha.py               # ml_alpha v3：严格T+1、保留提前退出、公平随机MTM基准、日均IC、统一置换重要性与归因
 │   └── web/
 │       ├── server.py                 # 零依赖 HTTP 服务（HKQuantWorkbench/3.0、/api/bars、分批 POST 基本面）
 │       ├── jobs.py                   # 白名单子进程编排器、进程组清理、参数正则校验、fcntl.flock 锁

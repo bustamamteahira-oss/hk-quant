@@ -11,6 +11,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from ..progress import ProgressBar
 from .monte_carlo import _current_git_commit, _make_chronological_splits
 from .surge_study import (
     OUTCOME_AMBIGUOUS,
@@ -613,6 +614,8 @@ def run_pullback_study(
     t0 = time.perf_counter()
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    pbar = ProgressBar(3 + len(PULLBACK_RULE_SPECS) * 3, "初始化回踩确认对比研究 (v2.4)")
+    pbar.start()
 
     if _panel_override is not None and _sidx_to_date_override is not None:
         panel = _panel_override
@@ -627,10 +630,12 @@ def run_pullback_study(
         cal_df = cal_df[cal_df["exchange"] == "XHKG"].sort_values("session_index")
         cal_df["trade_date"] = pd.to_datetime(cal_df["trade_date"]).dt.date
         sidx_to_date = dict(zip(cal_df["session_index"].astype(int), cal_df["trade_date"]))
+        pbar.set(0, f"加载数据包并构建特征 ({bname})...", force=True)
         panel = build_unified_surge_features(bdir, ca_proximity_sessions=ca_proximity_sessions)
 
     if panel.empty:
         raise ValueError("Feature panel is empty")
+    pbar.advance(1, f"计算市场状态与规则掩码 ({len(panel):,} 行)...", force=True)
 
     panel = panel.sort_values(["stock_code", "session_index"]).reset_index(drop=True)
     regime_daily = compute_causal_market_regime(panel)
@@ -651,6 +656,7 @@ def run_pullback_study(
         np.nan,
     )
 
+    pbar.advance(1, "计算因果 ATR14 与 20 日均量支撑数组...", force=True)
     atr14_arr, vol_ma20_prev_arr = _compute_causal_structural_arrays(code_id, sidx, highs, lows, closes, vols, opens=opens)
 
     train_end, val_start, val_end, test_start, raw_tr, raw_va, raw_te = _make_chronological_splits(
@@ -679,6 +685,7 @@ def run_pullback_study(
 
         needed_span = max_wait_all + 1 + horizon
         for split_name, split_mask, cutoff in split_defs:
+            pbar.advance(1, f"评估 {rname} · {split_name}...", force=True)
             cand_idx = sig_idx_all[split_mask[sig_idx_all]]
             cohort_idx: list[int] = []
             excluded_boundary_n = 0
@@ -898,6 +905,7 @@ def run_pullback_study(
 
     report_md = out_dir / "pullback_report.md"
     report_md.write_text("\n".join(md) + "\n", encoding="utf-8")
+    pbar.finish(f"回踩确认研究完成！耗时 {round(time.perf_counter() - t0, 2)}s")
     return {
         "output_dir": str(out_dir),
         "summary": summary,

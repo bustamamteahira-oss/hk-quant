@@ -45,7 +45,18 @@ RULE_EXIT_PROFILES: dict[str, tuple[int, float, float]] = {
     "TOUCH_15D_P30_VR5_P4": (15, 0.30, -0.15),
     "G_DUAL_RV6_H30_P50_S20": (30, 0.50, -0.20),
     "MC_2M_BRK10_P4_H30_P50_S20": (30, 0.50, -0.20),
+    "ML_ENSEMBLE_TOP5": (30, 0.30, -0.15),
+    "ML_LGBM_TOP5": (30, 0.30, -0.15),
+    "ML_SKLEARN_TOP5": (30, 0.30, -0.15),
+    "ML_LINEAR_TOP5": (30, 0.30, -0.15),
 }
+
+ML_TRACKED_RULES: tuple[str, ...] = (
+    "ML_ENSEMBLE_TOP5",
+    "ML_LGBM_TOP5",
+    "ML_SKLEARN_TOP5",
+    "ML_LINEAR_TOP5",
+)
 
 ALL_RULE_COLS: tuple[str, ...] = (
     "TOUCH_10D_P15_VR5_P3",
@@ -1640,3 +1651,141 @@ def evaluate_ledger_custom_params(
         "evaluated_count": len(overrides),
         "rows": overrides,
     }
+
+
+def record_ml_signals_to_ledger(
+    latest_signals_df: pd.DataFrame,
+    *,
+    bundle_dir: str | Path,
+    output_dir: str | Path = "reports/daily_monitor",
+    top_k: int = 5,
+    horizon: int = 30,
+    profit_take: float = 0.30,
+    stop_loss: float = -0.15,
+) -> int:
+    """Append latest day's ML Top-K picks into ``paper_track_ledger.csv`` as ``live_recorded``.
+
+    Idempotent on ``(signal_date, stock_code, horizon, profit_take, stop_loss)`` — merges ML rule
+    tags into ``rules_triggered`` if an entry already exists so existing rule-track rows are preserved.
+    """
+    if latest_signals_df.empty:
+        return 0
+    bdir, manifest = validate_bundle_dir(bundle_dir)
+    dataset_version = bdir.name
+    policy_version = str(manifest.get("policy_version") or "unknown")
+    code_commit = _current_git_commit()
+    eff_max_date = _bundle_max_date(bdir)
+    now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    lpath = out_dir / "paper_track_ledger.csv"
+
+    if lpath.exists() and lpath.stat().st_size > 0:
+        existing = pd.read_csv(lpath, dtype={"stock_code": str})
+        existing["signal_date"] = pd.to_datetime(existing["signal_date"]).dt.date
+        existing["stock_code"] = existing["stock_code"].astype(str).str.zfill(5)
+    else:
+        existing = pd.DataFrame(columns=list(LEDGER_COLUMNS))
+
+    for col in LEDGER_COLUMNS:
+        if col not in existing.columns:
+            existing[col] = np.nan
+
+    existing_idx: dict[tuple[date, str, int, float, float], int] = {}
+    for idx_i, rec in existing.iterrows():
+        h_v = int(float(rec["horizon"])) if pd.notna(rec.get("horizon")) else int(horizon)
+        pt_v = round(float(rec["profit_take"]), 4) if pd.notna(rec.get("profit_take")) else round(float(profit_take), 4)
+        sl_v = round(float(rec["stop_loss"]), 4) if pd.notna(rec.get("stop_loss")) else round(float(stop_loss), 4)
+        existing_idx[(rec["signal_date"], str(rec["stock_code"]).zfill(5), h_v, pt_v, sl_v)] = int(idx_i)
+
+    # Collect (rule_name -> set of stock_codes) for ensemble + each individual backend that ran.
+    rule_picks: dict[str, set[str]] = {}
+    work = latest_signals_df.copy()
+    work["stock_code"] = work["stock_code"].astype(str).str.zfill(5)
+    sig_d_val = pd.to_datetime(work["signal_date"].iloc[0]).date()
+    top_pri = work.head(max(1, int(top_k)))
+    rule_picks["ML_ENSEMBLE_TOP5"] = set(top_pri["stock_code"].tolist())
+    col_to_rule = (
+        ("rank_lightgbm", "ML_LGBM_TOP5"),
+        ("rank_sklearn", "ML_SKLEARN_TOP5"),
+        ("rank_numpy_linear", "ML_LINEAR_TOP5"),
+    )
+    for rcol, rname in col_to_rule:
+        if rcol in work.columns:
+            sub_r = work[pd.to_numeric(work[rcol], errors="coerce") <= max(1, int(top_k))]
+            if not sub_r.empty:
+                rule_picks[rname] = set(sub_r["stock_code"].tolist())
+
+    code_to_rules: dict[str, list[str]] = {}
+    for rname, codes_set in rule_picks.items():
+        for sc in sorted(codes_set):
+            code_to_rules.setdefault(sc, []).append(rname)
+
+    row_by_code = {str(r["stock_code"]).zfill(5): r for r in work.to_dict("records")}
+    p_h, p_pt, p_sl = int(horizon), round(float(profit_take), 4), round(float(stop_loss), 4)
+    added_or_merged = 0
+    new_rows: list[dict] = []
+
+    for sc, rlist in sorted(code_to_rules.items()):
+        key = (sig_d_val, sc, p_h, p_pt, p_sl)
+        src = row_by_code.get(sc, {})
+        if key in existing_idx:
+            ei = existing_idx[key]
+            old_t = [x for x in str(existing.at[ei, "rules_triggered"] or "").split("|") if x and x != "nan"]
+            new_t = [rn for rn in rlist if rn not in old_t]
+            if new_t:
+                merged = old_t + new_t
+                existing.at[ei, "rules_triggered"] = "|".join(merged)
+                old_f = [x for x in str(existing.at[ei, "fresh_rules"] or "").split("|") if x and x != "nan"]
+                existing.at[ei, "fresh_rules"] = "|".join(old_f + [rn for rn in new_t if rn not in old_f])
+                existing.at[ei, "in_cooldown_10s"] = False
+                added_or_merged += 1
+            continue
+
+        row = {col: np.nan for col in LEDGER_COLUMNS}
+        row.update({
+            "signal_date": sig_d_val,
+            "stock_code": sc,
+            "board": src.get("board"),
+            "record_mode": "live_recorded",
+            "rules_triggered": "|".join(rlist),
+            "fresh_rules": "|".join(rlist),
+            "in_cooldown_10s": False,
+            "dataset_version": dataset_version,
+            "policy_version": policy_version,
+            "code_commit": code_commit,
+            "data_as_of_date": str(eff_max_date),
+            "calculated_at": now_iso,
+            "evaluation_dataset_version": dataset_version,
+            "evaluation_policy_version": policy_version,
+            "evaluation_code_commit": code_commit,
+            "evaluation_as_of_date": str(eff_max_date),
+            "ignition_rank": src.get("ml_rank"),
+            "ignition_rank_score": src.get("ml_alpha_score"),
+            "raw_close_sig": src.get("raw_close"),
+            "amount_sig": src.get("amount"),
+            "vr20_mean": src.get("vr20_mean"),
+            "ret_5d_sig": src.get("ret_5d"),
+            "range_20_prev": src.get("range_20_prev"),
+            "persist_amt_5d": src.get("persist_amt_5d"),
+            "hit_reason": f"ML前瞻记录({src.get('ml_backend', 'ensemble')} #{src.get('ml_rank', '?')}, 路由:{src.get('entry_route', '')})",
+            "profit_take": p_pt,
+            "stop_loss": p_sl,
+            "horizon": p_h,
+            "entry_status": "pending_future_entry",
+            "tb_status": "insufficient_future_window",
+        })
+        new_rows.append(row)
+        added_or_merged += 1
+
+    if new_rows:
+        combined = pd.concat([existing, pd.DataFrame(new_rows)], ignore_index=True)
+    else:
+        combined = existing
+    combined = combined[list(LEDGER_COLUMNS)]
+    tmp_path = lpath.with_suffix(".csv.tmp")
+    combined.to_csv(tmp_path, index=False)
+    tmp_path.replace(lpath)
+    return added_or_merged
+

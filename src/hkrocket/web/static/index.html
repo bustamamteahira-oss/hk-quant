@@ -726,9 +726,9 @@
         <section class="tab-panel" id="tab-ai">
           <div class="page-heading">
             <div>
-              <div class="eyebrow">ML ALPHA v2 &amp; EXECUTION ROUTER / 09</div>
+              <div class="eyebrow">ML ALPHA v3 &amp; EXECUTION ROUTER / 09</div>
               <h1>AI 多头全模型融合与回踩买入对比</h1>
-              <p>纯粹聚焦毛收益与大暴涨捕获（忽略交易成本）；自动运行全部可用模型并等权融合，采用棘轮保本 + 无封顶吊灯移动止盈（零盘中前视）及逐日盯市（MTM）净值核算。</p>
+              <p>纯粹聚焦毛收益与大暴涨捕获（忽略交易成本）；严格 T+1 入场、保留提前退出交易、全部组合含 5 种子随机基准统一逐日盯市（MTM）、日均横截面 Rank IC 与统一 OOS 置换重要性。</p>
             </div>
             <div class="heading-right">
               <select id="mlDirSelect" class="top-select hidden" title="切换 reports/ml_alpha_* 目录"></select>
@@ -743,7 +743,7 @@
           <div class="grid-2">
             <article class="panel chart-panel">
               <div class="panel-head">
-                <div><h2>样本外滚动组合净值曲线（10 槽位等权）</h2><p>对比融合模型 + 各子模型 + 规则 G + 全流动池（Top-K / 规则 G 为逐日盯市 MTM，消除末日集中平仓尖峰）</p></div>
+                <div><h2>样本外滚动组合净值曲线（10 槽位等权）</h2><p>对比融合模型 + 各子模型 + 规则 G + 公平随机 Top-K 基准（全部统一逐日盯市 MTM）</p></div>
                 <span class="tag">ml_equity_curve.csv</span>
               </div>
               <div class="chart-wrap tall"><canvas id="mlEquityChart" aria-label="AI 样本外净值曲线"></canvas><div class="chart-empty" id="mlEquityEmpty">尚未加载 AI 研究结果，点击右上角「运行全模型融合」</div></div>
@@ -751,7 +751,7 @@
             </article>
             <article class="panel chart-panel">
               <div class="panel-head">
-                <div><h2>前 15 横截面选股特征权重</h2><p>v2 优先展示已剥离全市场择时因子后的横截面选股归一化权重（严格因果，无未来列）</p></div>
+                <div><h2>前 15 统一 OOS 置换横截面特征权重</h2><p>v3 对三大后端统一使用 OOS Spearman 置换重要性（剥离全市场择时因子，跨模型严格可比）</p></div>
                 <span class="tag">ml_feature_importance.csv</span>
               </div>
               <div class="chart-wrap tall"><canvas id="mlImpChart" aria-label="特征重要性图"></canvas><div class="chart-empty" id="mlImpEmpty">等待 ml_feature_importance.csv</div></div>
@@ -760,18 +760,18 @@
 
           <div class="grid-2">
             <article class="panel table-panel">
-              <div class="panel-head"><div><h2>模型与退出机制样本外对比</h2><p>含剔除前后 1% 极值稳健毛均（trim1）与 MTM 标记，核验是否依赖个别妖股</p></div><span class="tag">ml_model_comparison.csv</span></div>
+              <div class="panel-head"><div><h2>模型与公平随机基准对比</h2><p>含剔除前后 1% 极值稳健毛均（trim1）与 MTM 标记；全流动池事件统计独立标注为非组合</p></div><span class="tag">ml_model_comparison.csv</span></div>
               <div class="table-scroll" id="mlCompTable"></div>
             </article>
             <article class="panel table-panel">
-              <div class="panel-head"><div><h2>逐折 Expanding Purged WF 指标</h2><p>每折严格剔除 window_end_date &gt;= test_start 的训练行；截面标准化按日独立计算</p></div><span class="tag">ml_fold_metrics.csv</span></div>
+              <div class="panel-head"><div><h2>逐折 Expanding Purged WF（日均横截面 IC）</h2><p>v3 报告每日横截面 Spearman Rank IC 均值、正 IC 日占比与 95% 区块 CI（并保留 pooled IC 参考）</p></div><span class="tag">ml_fold_metrics.csv</span></div>
               <div class="table-scroll" id="mlFoldTable"></div>
             </article>
           </div>
 
           <article class="panel table-panel">
             <div class="panel-head">
-              <div><h2>AI 最新收盘预测候选池（点击代码打开 K 线抽屉）</h2><p>展示各模型 Top-20 共识命中数；高急跌风险自动路由为「等待缩量回踩确认」</p></div>
+              <div><h2>AI 最新收盘预测候选池（点击代码打开 K 线抽屉）</h2><p>展示各模型 Top-20 共识命中数；「启发式回踩提示」尚未自动执行 Pullback C，仅作风险提醒</p></div>
               <span class="tag" id="mlSignalsDateTag">—</span>
             </div>
             <div class="table-scroll" id="mlSignalsTable"></div>
@@ -783,10 +783,18 @@
               <div class="table-scroll" id="mlLiqTable"></div>
             </article>
             <article class="panel table-panel">
-              <div class="panel-head"><div><h2>样本外暴涨/亏损审计交易（前 15 赢 / 前 10 亏）</h2><p>点击股票代码直接弹出 K 线抽屉，肉眼核验单日跳涨是真妖股还是复权异常</p></div><span class="tag">ml_oos_trades.csv</span></div>
+              <div class="panel-head"><div><h2>样本外暴涨/亏损审计交易（前 15 赢 / 前 10 亏）</h2><p>点击股票代码弹出 K 线抽屉；含退出前 MAE 与全窗口完整性状态</p></div><span class="tag">ml_oos_trades.csv</span></div>
               <div class="table-scroll" id="mlAuditTradesTable"></div>
             </article>
           </div>
+
+          <article class="panel table-panel">
+            <div class="panel-head">
+              <div><h2>单日净值跳升归因 Top 20（核验共同跳升日真相）</h2><p>精确记录主模型每日净值变化与头号贡献股票（含未实现 MTM 波动与当日平仓结算）</p></div>
+              <span class="tag">ml_daily_attribution.csv</span>
+            </div>
+            <div class="table-scroll" id="mlAttrTable"></div>
+          </article>
 
           <article class="panel table-panel">
             <div class="panel-head">

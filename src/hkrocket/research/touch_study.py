@@ -11,6 +11,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from ..progress import ProgressBar
 from .monte_carlo import (
     ANCHOR_CONFIGS,
     SIGNAL_PARAM_SPACE,
@@ -594,7 +595,11 @@ def run_touch_study(
     param_stats: dict[tuple[str, str], list[float]] = {}  # [trials, sum_excess, pos_excess_cnt]
 
     keep_pool = max(per_xy_top * 3, 12)
+    pbar_t = ProgressBar(max(1, len(sig_configs)), "触达矩阵 Stage 1 筛选信号", min_interval=1.5)
+    pbar_t.start()
     for s_i, scfg in enumerate(sig_configs):
+        if s_i == len(sig_configs) - 1 or (s_i + 1) % 50 == 0:
+            pbar_t.set(s_i + 1, f"触达矩阵 Stage 1 筛选信号 ({n_trials_eval:,} 有效组合)")
         m_tr = _eval_signal_mask(fc_elig, scfg, elig_tr_raw)
         idx_raw = np.flatnonzero(m_tr)
         if len(idx_raw) < min_train_signals:
@@ -1196,6 +1201,7 @@ def run_touch_study(
                 )
 
     (out_dir / "touch_report.md").write_text("\n".join(md) + "\n", encoding="utf-8")
+    pbar_t.finish(f"触达概率矩阵完成！耗时 {round(time.perf_counter() - t0, 2)}s · 有效评估 {n_trials_eval:,} 组")
     return {
         "output_dir": str(out_dir),
         "summary": summary,

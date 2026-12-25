@@ -9,6 +9,7 @@ import duckdb
 import numpy as np
 import pandas as pd
 
+from ..progress import ProgressBar
 from .validation import evaluate_surge_folds, generate_purged_walk_forward_splits
 
 LOG = logging.getLogger(__name__)
@@ -1426,6 +1427,9 @@ def run_surge_study(
         horizons = tuple(sorted(set(horizons) | {primary_horizon}))
 
     feat_path = out_dir / "surge_features.parquet" if save_features else None
+    pbar_s = ProgressBar(5, "初始化 Phase 2A-5 全量研究套件")
+    pbar_s.start()
+    pbar_s.set(0, f"构建严格 XHKG 因果特征 ({bdir.name})...", force=True)
     LOG.info("Building strict XHKG session-window causal features from %s ...", bdir)
     panel = build_unified_surge_features(
         bdir,
@@ -1470,6 +1474,7 @@ def run_surge_study(
     pd.DataFrame(win_cov_rows).to_csv(out_dir / "window_coverage_diagnostics.csv", index=False)
 
     # Real raw vs tr_verified Triple-Barrier attribution (separate from coverage status counts).
+    pbar_s.advance(1, f"计算 raw vs tr_verified 归因 (h={primary_horizon})...", force=True)
     LOG.info("Computing raw vs tr_verified outcome attribution (h=%d) ...", primary_horizon)
     attr_df, flip_sec_df = compute_raw_vs_tr_attribution(
         panel, p_ld, sidx_to_date,
@@ -1993,6 +1998,7 @@ def run_surge_study(
     regime_diag_df.to_csv(out_dir / "regime_diagnostics.csv", index=False)
 
     # 7d. P1-1 Fast-Surge targets (5d+15%, 10d+20%) & Volatility-Adaptive Stop-Loss sensitivity.
+    pbar_s.advance(1, "计算爆发速度与波动率自适应止损敏感性...", force=True)
     LOG.info("Computing fast-surge & volatility-adaptive stop-loss barrier sensitivity ...")
     sens_rules = ("C_PVB_20D", "F_PVB_40D_CLEAN", "G_HYBRID_FRESH_IGNITION", "I_IGNITION_RANK_TOP5")
     sens_union = np.zeros(len(panel), dtype=bool)
@@ -2080,6 +2086,7 @@ def run_surge_study(
     sens_df.to_csv(out_dir / "barrier_sensitivity.csv", index=False)
 
     # 7e. P1-2 True Nested Purged Walk-Forward parameter selection around G.
+    pbar_s.advance(1, f"运行真嵌套 Purged Walk-Forward ({len(folds)} 折)...", force=True)
     LOG.info("Running nested purged walk-forward parameter selection around G (%d folds) ...", len(folds))
     nested_df = evaluate_nested_walk_forward_g(
         panel, code_id, sidx, p_ld, folds, core_masks["G_HYBRID_FRESH_IGNITION"],
@@ -2269,5 +2276,6 @@ def run_surge_study(
         "s2_incomplete_rows": int((~s2_complete).sum()),
         "ignition_pool_incomplete_rows": int((f_calm_pool_global & (~ig_complete)).sum()),
     }
+    pbar_s.finish("Phase 2A-5 全量研究套件完成！")
     LOG.info("Completed Phase 2A-5 surge study: %s", summary)
     return summary

@@ -65,18 +65,26 @@ log_msg() {
   printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" | tee -a "${LOG_FILE}"
 }
 
+# shellcheck source=scripts/_progress.sh
+source "${SCRIPT_DIR}/_progress.sh"
+
 log_msg "日志文件: ${LOG_FILE}"
 log_msg "策略口径: POLICY_VERSION=${POLICY_VERSION} | 数据包: ${BUNDLE_DIR} | 输出目录: ${OUTPUT_DIR}"
 log_msg "Phase 2A-4: 严格 XHKG RANGE 窗口 | 纯毛收益无交易成本 | REFRESH_TR=${REFRESH_TR}"
 
+P4_TOT=2
+P4_CUR=0
 if [ "${REFRESH_TR}" = "1" ]; then
-  log_msg ">>> 刷新 tr_verified（应用 PR #8 stale_raw_on_ex_date 隔离）..."
-  "${HKROCKET_BIN}" build-adjusted-bars --policy-version "${POLICY_VERSION}" --ordinary-only 2>&1 | tee -a "${LOG_FILE}"
+  P4_TOT=3
+  P4_CUR=1
+  hkq_step "${P4_CUR}" "${P4_TOT}" "刷新 tr_verified（应用 stale_raw_on_ex_date 隔离）" | tee -a "${LOG_FILE}"
+  hkq_run_heartbeat "tr_verified 刷新" "${HKROCKET_BIN}" build-adjusted-bars --policy-version "${POLICY_VERSION}" --ordinary-only 2>&1 | tee -a "${LOG_FILE}"
 fi
 
+P4_CUR=$((P4_CUR + 1))
 if [ "${SKIP_EXPORT}" != "1" ]; then
   if [ -f "${BUNDLE_DIR}/manifest.json" ] && [ "${OVERWRITE_BUNDLE}" != "1" ]; then
-    log_msg "已存在数据包 ${BUNDLE_DIR}/manifest.json，跳过导出（如需覆盖请设 OVERWRITE_BUNDLE=1）。"
+    hkq_step "${P4_CUR}" "${P4_TOT}" "复用已有数据包 ${BUNDLE_DIR}（跳过导出）" | tee -a "${LOG_FILE}"
   else
     EXPORT_ARGS=(
       export-data-product
@@ -87,9 +95,11 @@ if [ "${SKIP_EXPORT}" != "1" ]; then
     if [ "${OVERWRITE_BUNDLE}" = "1" ]; then
       EXPORT_ARGS+=(--overwrite)
     fi
-    log_msg ">>> 导出独立数据产品 v1.0.0 Parquet 包..."
-    "${HKROCKET_BIN}" "${EXPORT_ARGS[@]}" 2>&1 | tee -a "${LOG_FILE}"
+    hkq_step "${P4_CUR}" "${P4_TOT}" "导出独立数据产品 v1.0.0 Parquet 包" | tee -a "${LOG_FILE}"
+    hkq_run_heartbeat "导出数据包" "${HKROCKET_BIN}" "${EXPORT_ARGS[@]}" 2>&1 | tee -a "${LOG_FILE}"
   fi
+else
+  hkq_step "${P4_CUR}" "${P4_TOT}" "跳过数据包导出 (SKIP_EXPORT=1)" | tee -a "${LOG_FILE}"
 fi
 
 if [ ! -f "${BUNDLE_DIR}/manifest.json" ]; then
@@ -112,10 +122,11 @@ if [ "${SAVE_FEATURES}" = "1" ]; then
   STUDY_ARGS+=(--save-features)
 fi
 
-log_msg ">>> 运行 Phase 2A-4 严格 XHKG 窗口研究套件..."
-"${HKROCKET_BIN}" "${STUDY_ARGS[@]}" 2>&1 | tee -a "${LOG_FILE}"
+P4_CUR=$((P4_CUR + 1))
+hkq_step "${P4_CUR}" "${P4_TOT}" "运行 Phase 2A-4 严格 XHKG 窗口研究套件" | tee -a "${LOG_FILE}"
+hkq_run_heartbeat "Phase 2A-4 研究" "${HKROCKET_BIN}" "${STUDY_ARGS[@]}" 2>&1 | tee -a "${LOG_FILE}"
 
-log_msg "完成！汇总报告: ${OUTPUT_DIR}/surge_study_latest.md"
+log_msg "$(hkq_progress_bar "${P4_TOT}" "${P4_TOT}") 完成！汇总报告: ${OUTPUT_DIR}/surge_study_latest.md"
 log_msg "新增/更新文件:"
 log_msg "  - ${OUTPUT_DIR}/window_coverage_diagnostics.csv"
 log_msg "  - ${OUTPUT_DIR}/raw_vs_tr_attribution.csv"

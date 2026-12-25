@@ -12,6 +12,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${REPO_ROOT}"
+# shellcheck source=scripts/_progress.sh
+source "${SCRIPT_DIR}/_progress.sh"
 
 BUNDLE_ROOT="${BUNDLE_ROOT:-dist/hk_market_data}"
 if [ -z "${BUNDLE_DIR:-}" ]; then
@@ -52,9 +54,8 @@ if [ ! -x "${HKROCKET_BIN}" ]; then
   fi
 fi
 
-echo "[$(date '+%Y-%m-%d %H:%M:%S')] >>> 启动触达概率研究 (x<30, y>10%)"
-echo "[$(date '+%Y-%m-%d %H:%M:%S')]     数据包: ${BUNDLE_DIR} | 输出目录: ${OUTPUT_DIR}"
-echo "[$(date '+%Y-%m-%d %H:%M:%S')]     N_SIGNALS=${N_SIGNALS} | HORIZONS=${HORIZONS} | TARGETS=${TARGETS} | MIN_TRAIN=${MIN_TRAIN}"
+hkq_step 1 2 "检查数据包与输出路径 (${BUNDLE_DIR} -> ${OUTPUT_DIR})"
+echo "    N_SIGNALS=${N_SIGNALS} | HORIZONS=${HORIZONS} | TARGETS=${TARGETS} | MIN_TRAIN=${MIN_TRAIN}"
 
 RUN_CMD=(
   "${HKROCKET_BIN}" touch-study
@@ -69,10 +70,11 @@ RUN_CMD=(
   --cooldown "${COOLDOWN}"
 )
 
+hkq_step 2 2 "启动触达概率研究 (x<30, y>10%)"
 if command -v caffeinate >/dev/null 2>&1; then
-  caffeinate -i "${RUN_CMD[@]}"
+  hkq_run_heartbeat "Touch Study" caffeinate -i "${RUN_CMD[@]}"
 else
-  "${RUN_CMD[@]}"
+  hkq_run_heartbeat "Touch Study" "${RUN_CMD[@]}"
 fi
 
-echo "[$(date '+%Y-%m-%d %H:%M:%S')] 完成！请查看 ${OUTPUT_DIR}/touch_report.md 与 ${OUTPUT_DIR}/touch_best_by_xy.csv"
+echo "[$(date '+%Y-%m-%d %H:%M:%S')] $(hkq_progress_bar 2 2) 完成！请查看 ${OUTPUT_DIR}/touch_report.md 与 ${OUTPUT_DIR}/touch_best_by_xy.csv"

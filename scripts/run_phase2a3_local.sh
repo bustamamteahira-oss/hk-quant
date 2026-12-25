@@ -59,13 +59,16 @@ log_msg() {
   printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" | tee -a "${LOG_FILE}"
 }
 
+# shellcheck source=scripts/_progress.sh
+source "${SCRIPT_DIR}/_progress.sh"
+
 log_msg "日志文件: ${LOG_FILE}"
 log_msg "策略口径: POLICY_VERSION=${POLICY_VERSION} | 数据包: ${BUNDLE_DIR} | 输出目录: ${OUTPUT_DIR}"
 log_msg "标签口径: HORIZONS=${HORIZONS} PRIMARY=${PRIMARY_HORIZON} PT=+${PROFIT_TAKE} SL=${STOP_LOSS} COOLDOWN=${COOLDOWN} (纯毛收益，不扣交易成本)"
 
 if [ "${SKIP_EXPORT}" != "1" ]; then
   if [ -f "${BUNDLE_DIR}/manifest.json" ] && [ "${OVERWRITE_BUNDLE}" != "1" ]; then
-    log_msg "已存在数据包 ${BUNDLE_DIR}/manifest.json，跳过导出（如需覆盖请设 OVERWRITE_BUNDLE=1）。"
+    hkq_step 1 2 "复用已有数据包 ${BUNDLE_DIR}（跳过导出）" | tee -a "${LOG_FILE}"
   else
     EXPORT_ARGS=(
       export-data-product
@@ -76,12 +79,11 @@ if [ "${SKIP_EXPORT}" != "1" ]; then
     if [ "${OVERWRITE_BUNDLE}" = "1" ]; then
       EXPORT_ARGS+=(--overwrite)
     fi
-    log_msg ">>> 导出独立数据产品 v1.0.0 Parquet 包..."
-    log_msg "    CMD: ${HKROCKET_BIN} ${EXPORT_ARGS[*]}"
-    "${HKROCKET_BIN}" "${EXPORT_ARGS[@]}" 2>&1 | tee -a "${LOG_FILE}"
+    hkq_step 1 2 "导出独立数据产品 v1.0.0 Parquet 包" | tee -a "${LOG_FILE}"
+    hkq_run_heartbeat "导出数据包" "${HKROCKET_BIN}" "${EXPORT_ARGS[@]}" 2>&1 | tee -a "${LOG_FILE}"
   fi
 else
-  log_msg "跳过数据包导出 (SKIP_EXPORT=1)"
+  hkq_step 1 2 "跳过数据包导出 (SKIP_EXPORT=1)" | tee -a "${LOG_FILE}"
 fi
 
 if [ ! -f "${BUNDLE_DIR}/manifest.json" ]; then
@@ -104,11 +106,10 @@ if [ "${SAVE_FEATURES}" = "1" ]; then
   STUDY_ARGS+=(--save-features)
 fi
 
-log_msg ">>> 运行 Phase 2A-3 规则研究套件 (VAS / PVB / A2I / SurgeScore / Purged Walk-Forward)..."
-log_msg "    CMD: ${HKROCKET_BIN} ${STUDY_ARGS[*]}"
-"${HKROCKET_BIN}" "${STUDY_ARGS[@]}" 2>&1 | tee -a "${LOG_FILE}"
+hkq_step 2 2 "运行 Phase 2A-3 规则研究套件 (VAS / PVB / A2I / SurgeScore / WF)" | tee -a "${LOG_FILE}"
+hkq_run_heartbeat "Phase 2A-3 研究" "${HKROCKET_BIN}" "${STUDY_ARGS[@]}" 2>&1 | tee -a "${LOG_FILE}"
 
-log_msg "完成！汇总报告: ${OUTPUT_DIR}/surge_study_latest.md"
+log_msg "$(hkq_progress_bar 2 2) 完成！汇总报告: ${OUTPUT_DIR}/surge_study_latest.md"
 log_msg "可重点查看并回传:"
 log_msg "  - ${OUTPUT_DIR}/surge_study_latest.md"
 log_msg "  - ${OUTPUT_DIR}/ablation_abcd.csv"

@@ -88,10 +88,38 @@ init_log_file() {
 # 运行命令并同时输出到终端与日志，返回原命令真实退出码（不因非零中断）
 run_capture() {
   local rc=0
+  local t0
+  t0="$(date +%s)"
+  local hb_pid=""
+  local interval="${HKQ_HEARTBEAT_SEC:-30}"
+  if [ "${interval}" -gt 0 ]; then
+    (
+      s_pid=""
+      trap 'if [ -n "${s_pid}" ]; then kill "${s_pid}" 2>/dev/null || true; fi; exit 0' TERM INT
+      while true; do
+        sleep "${interval}" &
+        s_pid=$!
+        wait "${s_pid}" 2>/dev/null || exit 0
+        s_pid=""
+        local now elapsed
+        now="$(date +%s)"
+        elapsed=$((now - t0))
+        printf '[%s] [心跳] 任务仍在运行，已耗时 %ss ...\n' "$(date '+%Y-%m-%d %H:%M:%S')" "${elapsed}" >&2
+      done
+    ) &
+    hb_pid=$!
+  fi
   set +e
   "$@" 2>&1 | tee -a "${LOG_FILE}"
   rc=${PIPESTATUS[0]}
   set -e
+  if [ -n "${hb_pid}" ]; then
+    kill "${hb_pid}" 2>/dev/null || true
+    wait "${hb_pid}" 2>/dev/null || true
+  fi
+  local t1
+  t1="$(date +%s)"
+  log_msg "    [步骤耗时 $((t1 - t0))s | exit=${rc}]"
   return "${rc}"
 }
 

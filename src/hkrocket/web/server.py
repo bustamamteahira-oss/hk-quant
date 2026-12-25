@@ -80,6 +80,7 @@ ALLOWED_STUDY_FILES = frozenset({
     "ml_latest_signals.csv",
     "ml_equity_curve.csv",
     "ml_oos_trades.csv",
+    "ml_daily_attribution.csv",
     "ml_liquidity_tiers.csv",
     "ml_alpha_summary.json",
     "ml_alpha_report.md",

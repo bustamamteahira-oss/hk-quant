@@ -84,6 +84,84 @@ jobs:
           print(f"Docs/UI path audit clean ({len(files)} files)")
           PY
 
+  test-ml:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install OpenMP runtime for LightGBM
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgomp1
+      - run: python -m pip install --upgrade pip
+      - run: pip install -e ".[dev,ml]"
+      - name: Run ML Alpha tests with all backends installed
+        run: pytest tests/test_ml_alpha.py -v
+      - name: Assert all 3 ML backends and deterministic ensemble
+        run: |
+          python3 - <<'PY'
+          import tempfile
+          from datetime import date, timedelta
+          from pathlib import Path
+          import numpy as np
+          import pandas as pd
+          from hkrocket.research.ml_alpha import detect_available_ml_backends, run_ml_alpha_study
+
+          avail, errs = detect_available_ml_backends()
+          assert set(avail) == {"lightgbm", "sklearn", "numpy_linear"}, f"Missing ML backends: avail={avail}, errs={errs}"
+
+          rng = np.random.default_rng(19)
+          n_stocks, n_days = 16, 150
+          ds, cur = [], date(2024, 1, 2)
+          while len(ds) < n_days:
+              if cur.weekday() < 5:
+                  ds.append(cur)
+              cur += timedelta(days=1)
+          s2d = {i: ds[i] for i in range(n_days)}
+          rows = []
+          for s_i in range(n_stocks):
+              px = 1.5 + s_i * 0.4
+              for t in range(n_days):
+                  r = float(rng.normal(0.002, 0.03))
+                  if t % 19 == (s_i % 4):
+                      r = 0.08
+                  o = px * (1.0 + float(rng.normal(0.0, 0.005)))
+                  c = max(0.2, o * (1.0 + r))
+                  h = max(o, c) * (1.0 + abs(float(rng.normal(0.01, 0.01))))
+                  lo = max(0.15, min(o, c) * (1.0 - abs(float(rng.normal(0.01, 0.01)))))
+                  vol = float(rng.uniform(400_000, 3_000_000))
+                  amt = vol * c * (1.5 if s_i % 2 == 0 else 0.7)
+                  rows.append({
+                      "stock_code": f"{s_i + 1:05d}", "board": "Main Board", "session_index": t,
+                      "trade_date": ds[t], "tr_open": o, "tr_high": h, "tr_low": lo, "tr_close": c,
+                      "raw_close": c, "volume": vol, "amount": amt, "amount_median_20": amt * 0.9,
+                      "active_days_20": 20, "vr5_mean": float(rng.uniform(0.5, 4.0)),
+                      "vr5_med": float(rng.uniform(0.5, 4.0)), "vr10_med": float(rng.uniform(0.5, 3.5)),
+                      "vr20_mean": float(rng.uniform(0.5, 3.5)), "vr20_med": float(rng.uniform(0.5, 3.5)),
+                      "vr40_mean": float(rng.uniform(0.5, 3.0)), "ar5_med": float(rng.uniform(0.5, 4.0)),
+                      "ar10_med": float(rng.uniform(0.5, 3.5)), "ar20_med": float(rng.uniform(0.5, 3.5)),
+                      "ar40_med": float(rng.uniform(0.5, 3.0)), "persist_amt_5d": int(rng.integers(0, 6)),
+                      "rv_20_prev": float(rng.uniform(0.01, 0.08)), "range_20_prev": float(rng.uniform(0.08, 0.50)),
+                      "ret_1d": r, "ret_5d": float(rng.normal(0.0, 0.08)), "ret_10d": float(rng.normal(0.0, 0.12)),
+                      "ret_20d": float(rng.normal(0.0, 0.18)), "close_pos": float(rng.uniform(0.0, 1.0)),
+                      "breakout_40": bool(rng.random() > 0.85), "above_ma20": bool(rng.random() > 0.45),
+                      "is_post_resume": False, "ca_prev_5s": False, "board_lot_notional": 4000.0,
+                  })
+                  px = c
+          panel = pd.DataFrame(rows)
+          with tempfile.TemporaryDirectory() as td:
+              r1 = run_ml_alpha_study(td, output_dir=Path(td) / "a", backend="all", horizon=12, n_folds=2, top_k_daily=3, max_slots=6, seed=42, show_progress=False, _panel_override=panel, _sidx_to_date_override=s2d)
+              r2 = run_ml_alpha_study(td, output_dir=Path(td) / "b", backend="all", horizon=12, n_folds=2, top_k_daily=3, max_slots=6, seed=42, show_progress=False, _panel_override=panel, _sidx_to_date_override=s2d)
+              s1, s2 = r1["summary"], r2["summary"]
+              assert s1["models_run"] == ["lightgbm", "sklearn", "numpy_linear"], s1["models_run"]
+              assert s1["ensemble_included"] is True and s1["backend"] == "ensemble"
+              assert np.isfinite(s1["ml_chandelier_event_gross"])
+              assert s1["ml_chandelier_event_gross"] == s2["ml_chandelier_event_gross"]
+              assert s1["mean_rank_ic"] == s2["mean_rank_ic"]
+              print("3-model deterministic ensemble verified:", s1["models_run"], s1["mean_rank_ic"])
+          PY
+
   shell-macos:
     if: github.event_name == 'workflow_dispatch'
     runs-on: macos-15-intel
@@ -93,4 +171,5 @@ jobs:
           /bin/bash --version
           /bin/bash -n scripts/run_full_local.sh
           /bin/bash -n scripts/run_full_local.command
+
 
