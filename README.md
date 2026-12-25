@@ -60,6 +60,9 @@ hkrocket export-data-product --output-dir dist/hk_market_data --version v2026122
 # 短中线暴涨触达概率矩阵（x<30天内曾涨+y%，默认 24万组，可调 N_SIGNALS=10000）
 ./scripts/run_touch_study_local.sh
 
+# 回调挂单 vs 次日开盘追高对照（无未来函数，含机会调整均益）
+hkrocket pullback-study --bundle dist/hk_market_data/v20261224_p2 --output-dir reports/pullback_study_latest
+
 # 每日秒级扫描并更新纸面台账
 ./scripts/run_daily_monitor_local.sh
 UPDATE_DATA=1 ./scripts/run_daily_monitor_local.sh              # 含日线增量同步 + 新日期包导出
@@ -71,7 +74,7 @@ hkrocket serve --host 127.0.0.1 --port 8080 --open
 
 可以使用 `python -m hkrocket.cli` 代替 `hkrocket`。
 
-## CLI（共 24 个子命令）
+## CLI（共 25 个子命令）
 
 | 命令 | 用途 |
 |---|---|
@@ -85,15 +88,16 @@ hkrocket serve --host 127.0.0.1 --port 8080 --open
 | `build-adjusted-bars` | 构建纯乘法 `tr_verified` 前复权序列并输出异常除权覆盖审计 |
 | `export-data-product` | 导出独立只读 ZSTD Parquet 数据包（`v1.0.0`，含 SHA-256 `manifest.json`） |
 | `audit-bars` | 基于 `XHKG` 官方交易日历输出数据覆盖、质量标记与连续疑似填充时长 |
-| `build-features` | 按 `(source, adjustment_type, policy_version)` 隔离生成量价特征 |
+| `build-features` | 按 `(source, adjustment_type, policy_version)` 隔离生成严格 `XHKG` 对齐的量价特征 |
 | `build-labels` | 按 `(source, adjustment_type, policy_version)` 隔离生成严格 `XHKG` 固定窗口前瞻 MFE/MAE 标签 |
 | `build-triple-barrier` | 生成三重障碍毛收益标签（开盘跳空穿障按实际开盘价结算，同日双触保守判负） |
 | `event-study --horizon N` | 统计指定 N 日标签与数据源的放量异动条件 |
 | `surge-study` | 运行 Phase 2A-5 全量研究套件（`A–J`、池内排序器、状态开关、自适应止损、真嵌套 WF） |
-| `monte-carlo` | 运行 2 阶段向量化蒙特卡洛（信号 × Triple-Barrier 退出，3 段净化切分 + 多重检验门槛） |
-| `touch-study` | 运行高速向量化 `MFE_x >= y` 触达概率蒙特卡洛（`x<30天内曾涨+y%`，输出矩阵报告、Lift、`clean_hit` 与回撤） |
-| `daily-scan` | 秒级收盘后候选扫描（内置 `G`/`I5`/`F`/`G宽30`/`MC200万`），可选同步更新纸面台账 |
-| `paper-track` | 自动追加/回填纸面跟踪台账（按规则独立冷却，按障碍分档并行记账） |
+| `monte-carlo` | 运行 2 阶段向量化蒙特卡洛（第一阶段去重 + Welch 双样本 SE + 精确 Bonferroni，仅用 Train/Val 排序选优） |
+| `touch-study` | 运行高速向量化 `MFE_x >= y` 触达概率蒙特卡洛（分档匹配基准 + 日期分块 Bootstrap CI + 无泄漏 Train/Val 选优） |
+| `pullback-study` | 对比次日开盘追高与因果回调挂单/缩量收跌入场，同时报告 `fill_rate` 与 `opportunity_adjusted_mean` |
+| `daily-scan` | 秒级收盘后候选扫描（内置 `G`/`I5`/`F`/`G宽30`/`MC200万` 及 `TOUCH_*`），可选同步更新纸面台账 |
+| `paper-track` | 自动追加/回填纸面跟踪台账（记录信号与重算双版本溯源，按规则独立冷却，按障碍分档并行记账） |
 | `serve` | 启动仅绑定 `127.0.0.1` 的集成化本地网页工作台（Tab 01–08） |
 | `scan` | 导出指定数据源最新交易日的规则型候选 CSV（基础 v0.1 扫描） |
 | `status` | 查看本地 DuckDB 各层表覆盖状态 |
@@ -113,7 +117,7 @@ data/research.duckdb    DuckDB 分析库（本地保存，不提交 Git）
 dist/hk_market_data/    独立只读 Parquet 数据包（本地保存，不提交 Git）
 reports/                研究报告、触达矩阵、蒙特卡洛、扫描与纸面台账（本地保存，不提交 Git）
 docs/                   完整交接、指标说明书、架构与方法论文档
-tests/                  24 个单元与集成测试文件（mock 无外网依赖）
+tests/                  25 个单元与集成测试文件（mock 无外网依赖）
 ```
 
 ## 当前限制

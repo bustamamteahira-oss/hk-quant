@@ -521,3 +521,82 @@ provider:
     assert ledger.read_bytes() == before_bytes
 
 
+def test_ledger_forward_gap_and_invalid_ohlc_semantics():
+    from datetime import timedelta
+
+    from hkrocket.research.daily_monitor import _evaluate_ledger_row_forward, _summarize_paper_ledger
+
+    dates = [date(2025, 3, 3) + timedelta(days=i) for i in range(10)]
+    date_to_sidx = {d: i for i, d in enumerate(dates)}
+    base_row = {
+        "signal_date": dates[0],
+        "profit_take": 0.15,
+        "stop_loss": -0.15,
+        "horizon": 5,
+        "tr_close_sig": 10.0,
+    }
+
+    def _bar(i: int, o=10.0, h=10.2, low=9.9, c=10.1, vol=1000.0):
+        return {
+            "session_index": i, "trade_date": dates[i],
+            "raw_open": o, "raw_volume": vol,
+            "tr_open": o, "tr_high": h, "tr_low": low, "tr_close": c,
+        }
+
+    # (a) Missing session 2 BEFORE session 3 hits +15% -> MUST return suspended_or_gap_window!
+    bars_gap_before = pd.DataFrame([_bar(1), _bar(3, o=10.5, h=12.0, low=10.4, c=11.8), _bar(4), _bar(5)])
+    r_a = _evaluate_ledger_row_forward(base_row, bars_gap_before, date_to_sidx, dates[6])
+    assert r_a["tb_status"] == "suspended_or_gap_window"
+
+    # (b) Invalid OHLC on session 2 BEFORE session 3 hits +15% -> MUST return invalid_future_prices!
+    bars_bad_before = pd.DataFrame([_bar(1), _bar(2, o=10.0, h=9.0, low=11.0, c=10.0), _bar(3, o=10.5, h=12.0, low=10.4, c=11.8)])
+    r_b = _evaluate_ledger_row_forward(base_row, bars_bad_before, date_to_sidx, dates[6])
+    assert r_b["tb_status"] == "invalid_future_prices"
+
+    # (c) Upper hit cleanly resolved on session 2 BEFORE session 4 gap -> stays complete_upper_hit!
+    bars_gap_after = pd.DataFrame([_bar(1), _bar(2, o=10.2, h=11.8, low=10.1, c=11.6), _bar(4)])
+    r_c = _evaluate_ledger_row_forward(base_row, bars_gap_after, date_to_sidx, dates[6])
+    assert r_c["tb_status"] == "complete_upper_hit"
+    assert abs(float(r_c["tb_exit_ret"]) - 0.15) < 1e-9
+
+    # (d) Suspension gap followed by resume gap-up past upper barrier -> still suspended_or_gap_window!
+    bars_resume = pd.DataFrame([_bar(1), _bar(5, o=14.0, h=14.5, low=13.5, c=14.2)])
+    r_d = _evaluate_ledger_row_forward(base_row, bars_resume, date_to_sidx, dates[6])
+    assert r_d["tb_status"] == "suspended_or_gap_window"
+
+    # Summary slices separate live_recorded and seeded_replay cleanly.
+    led_df = pd.DataFrame([
+        {
+            "record_mode": "live_recorded", "in_cooldown_10s": False,
+            "rules_triggered": "G_HYBRID_FRESH_IGNITION", "fresh_rules": "G_HYBRID_FRESH_IGNITION",
+            "tb_status": "complete_upper_hit", "tb_exit_ret": 0.30,
+            "upper_hit_any_so_far": True, "mfe_so_far": 0.32, "mae_so_far": -0.02,
+            "tb_holding_sessions": 4, "entry_gap_pct": 0.01, "latest_ret": 0.30,
+        },
+        {
+            "record_mode": "seeded_replay", "in_cooldown_10s": False,
+            "rules_triggered": "G_HYBRID_FRESH_IGNITION", "fresh_rules": "G_HYBRID_FRESH_IGNITION",
+            "tb_status": "complete_lower_hit", "tb_exit_ret": -0.15,
+            "upper_hit_any_so_far": False, "mfe_so_far": 0.03, "mae_so_far": -0.16,
+            "tb_holding_sessions": 3, "entry_gap_pct": 0.02, "latest_ret": -0.15,
+        },
+    ])
+    sm = _summarize_paper_ledger(led_df, ("G_HYBRID_FRESH_IGNITION",)).set_index("slice")
+    assert "LIVE_RECORDED_FRESH" in sm.index
+    assert "SEEDED_REPLAY_FRESH" in sm.index
+    assert "G_HYBRID_FRESH_IGNITION_REPLAY_FRESH" in sm.index
+    assert float(sm.loc["LIVE_RECORDED_FRESH", "closed_gross_ret_mean"]) == 0.30
+    assert float(sm.loc["SEEDED_REPLAY_FRESH", "closed_gross_ret_mean"]) == -0.15
+
+
+def test_paper_track_records_evaluation_provenance_columns(tmp_path):
+    bdir, sessions = _make_monitor_bundle(tmp_path, n_sessions=100)
+    ledger = tmp_path / "monitor" / "ledger_prov.csv"
+    update_paper_track(bdir, ledger_path=ledger, as_of=sessions[70], rules=("G_HYBRID_FRESH_IGNITION",))
+    update_paper_track(bdir, ledger_path=ledger, as_of=sessions[75], rules=("G_HYBRID_FRESH_IGNITION",))
+    df = pd.read_csv(ledger, dtype={"stock_code": str})
+    for col in ("evaluation_dataset_version", "evaluation_policy_version", "evaluation_code_commit", "evaluation_as_of_date"):
+        assert col in df.columns
+        assert df[col].notna().all()
+    assert (df["evaluation_as_of_date"].astype(str) == str(sessions[75])).all()
+    assert (df["data_as_of_date"].astype(str) == str(sessions[70])).all()

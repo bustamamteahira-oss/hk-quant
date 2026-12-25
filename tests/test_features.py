@@ -41,3 +41,30 @@ def test_consecutive_up_day_count_starts_at_one():
     result = compute_features_for_security(bars)
     assert result.loc[1, "consecutive_up_days"] == 1
     assert result.loc[2, "consecutive_up_days"] == 2
+
+
+def test_suspended_gap_does_not_compress_returns():
+    from hkrocket.calendar import HKEXCalendar
+
+    cal = HKEXCalendar()
+    sessions = cal.sessions_in_range(pd.Timestamp("2024-03-01").date(), pd.Timestamp("2024-04-10").date())[:15]
+    # Drop session index 7 to simulate a 1-session suspension gap.
+    kept = [d for i, d in enumerate(sessions) if i != 7]
+    bars = pd.DataFrame({
+        "stock_code": "00001",
+        "trade_date": kept,
+        "open": [10.0 + i * 0.1 for i in range(len(kept))],
+        "high": [10.5 + i * 0.1 for i in range(len(kept))],
+        "low": [9.5 + i * 0.1 for i in range(len(kept))],
+        "close": [10.0 + i * 0.5 for i in range(len(kept))],
+        "volume": [1000] * len(kept),
+        "amount": [10000.0] * len(kept),
+    })
+    res = compute_features_for_security(bars).set_index("trade_date")
+    # First session after the gap (session 8) has missing t-1 -> return_1d MUST be NaN.
+    assert pd.isna(res.loc[sessions[8], "return_1d"])
+    assert res.loc[sessions[8], "consecutive_up_days"] == 0.0
+    # Session 12 has missing t-5 (session 7) -> return_5d MUST be NaN (not bridged!).
+    assert pd.isna(res.loc[sessions[12], "return_5d"])
+    assert res.loc[sessions[12], "feature_version"] == "pv_v3_xhkg"
+

@@ -45,13 +45,21 @@ def completed_hk_date(
     cutoff_hour: int = 16,
     cutoff_minute: int = 30,
 ) -> date:
-    """Return the latest calendar date whose HKEX session close is complete (after cutoff HKT)."""
+    """Return the latest completed XHKG trading date (after ``cutoff_hour:cutoff_minute`` HKT)."""
     ts = now_hk if now_hk is not None else hong_kong_now()
     if ts.tzinfo is not None:
         ts = ts.astimezone(ZoneInfo("Asia/Hong_Kong"))
-    if (ts.hour, ts.minute) < (cutoff_hour, cutoff_minute):
-        return ts.date() - timedelta(days=1)
-    return ts.date()
+    cap = ts.date() - timedelta(days=1) if (ts.hour, ts.minute) < (cutoff_hour, cutoff_minute) else ts.date()
+    try:
+        from .calendar import HKEXCalendar
+
+        cal = HKEXCalendar()
+        sessions = cal.sessions_in_range(cap - timedelta(days=30), cap)
+        if sessions:
+            return sessions[-1]
+    except Exception:
+        pass
+    return cap
 
 
 def load_settings(path: str | Path | None = None) -> Settings:

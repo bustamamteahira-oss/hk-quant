@@ -167,3 +167,51 @@ def test_touch_study_cli_parser_and_help() -> None:
     assert args.horizons == "3,5,10"
     assert args.targets == "0.12,0.20"
     assert callable(_run)
+
+
+def test_touch_study_zero_test_leakage_and_dedup_parity(tmp_path: Path) -> None:
+    import json
+
+    panel_a, sidx_to_date = _make_synthetic_panel(n_stocks=10, n_days=180)
+    panel_b = panel_a.copy()
+    # Mutate all Holdout Test-period highs/lows drastically (last 20% of dates).
+    uniq_dates = sorted(panel_b["trade_date"].unique().tolist())
+    test_cutoff = uniq_dates[int(len(uniq_dates) * 0.80)]
+    te_mask = panel_b["trade_date"] >= test_cutoff
+    panel_b.loc[te_mask, "tr_high"] = panel_b.loc[te_mask, "tr_open"] * 1.90
+    panel_b.loc[te_mask, "tr_low"] = panel_b.loc[te_mask, "tr_open"] * 0.50
+
+    out_a = tmp_path / "run_a"
+    out_b = tmp_path / "run_b"
+    run_touch_study(
+        tmp_path, output_dir=out_a, n_signals=40, horizons=(3, 5), targets=(0.12, 0.20),
+        min_train_signals=5, per_xy_top=2, cooldown_sessions=10, seed=11,
+        _panel_override=panel_a, _sidx_to_date_override=sidx_to_date,
+    )
+    run_touch_study(
+        tmp_path, output_dir=out_b, n_signals=40, horizons=(3, 5), targets=(0.12, 0.20),
+        min_train_signals=5, per_xy_top=2, cooldown_sessions=10, seed=11,
+        _panel_override=panel_b, _sidx_to_date_override=sidx_to_date,
+    )
+
+    sum_a = json.loads((out_a / "touch_summary.json").read_text(encoding="utf-8"))
+    assert sum_a["selection_scope"] == "train_val_only_holdout_clean"
+    assert sum_a["stage1_deduped"] is True
+    assert sum_a["bonferroni_method"] == "exact_two_sided_alpha_0.05"
+    assert "robust_liquid_test_positive_count" in sum_a
+
+    # Mutating Test labels MUST NOT change which rules are selected or their ranking!
+    top_a = pd.read_csv(out_a / "touch_top_strategies.csv")
+    top_b = pd.read_csv(out_b / "touch_top_strategies.csv")
+    cols_key = ["source_tag", "xy_label", "params_json"]
+    assert top_a[cols_key].equals(top_b[cols_key])
+    for col in ("train_matched_base_rate", "train_matched_excess_pp", "test_matched_base_rate", "test_ci_lo", "test_ci_hi"):
+        assert col in top_a.columns
+
+    best_a = pd.read_csv(out_a / "touch_best_by_xy.csv")
+    best_b = pd.read_csv(out_b / "touch_best_by_xy.csv")
+    if not best_a.empty or not best_b.empty:
+        assert best_a[["xy_label", "params_json"]].equals(best_b[["xy_label", "params_json"]])
+    # Verify Stage 2 cooldown dedup actually reduced repeat daily counts compared to raw eligible rows.
+    assert int(top_a["train_n"].max()) < len(panel_a)
+

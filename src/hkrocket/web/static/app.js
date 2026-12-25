@@ -282,9 +282,14 @@
     const s = String(slice || "");
     if (s === "ALL_TRACKED_FRESH") return "全部策略合并（新信号去重）";
     if (s === "ALL_TRACKED_INCL_COOLDOWN") return "全部策略合并（含冷却重复）";
+    if (s === "LIVE_RECORDED_FRESH") return "仅实盘前向（新信号去重）";
+    if (s === "LIVE_RECORDED_INCL_COOLDOWN") return "仅实盘前向（含冷却重复）";
+    if (s === "SEEDED_REPLAY_FRESH") return "仅历史回放（新信号去重）";
+    if (s === "SEEDED_REPLAY_INCL_COOLDOWN") return "仅历史回放（含冷却重复）";
     let suffix = "";
     let base = s;
     if (s.endsWith("_LIVE_FRESH")) { base = s.slice(0, -11); suffix = "（实盘前向·去重）"; }
+    else if (s.endsWith("_REPLAY_FRESH")) { base = s.slice(0, -13); suffix = "（历史回放·去重）"; }
     else if (s.endsWith("_INCL_COOLDOWN")) { base = s.slice(0, -14); suffix = "（含冷却重复）"; }
     else if (s.endsWith("_FRESH")) { base = s.slice(0, -6); suffix = "（新信号去重）"; }
     const m = RULE_META[base];
@@ -1767,7 +1772,7 @@
     const starRow = [...bestPos].sort((a, b) => (b.test_excess_pp || -9) - (a.test_excess_pp || -9))[0];
     renderKpis("touchSummaryKpis", [
       { label: "理论 / 实际评估组合", val: s ? `${fmtInt(s.n_trials_total)} / ${fmtInt(s.n_trials_evaluated)}` : "—", sub: s ? `${fmtInt(s.n_signals)} 信号 × ${s.horizons?.length || 0}x × ${s.targets?.length || 0}y` : "在 Tab 08 或脚本运行 touch-study" },
-      { label: "稳健可交易 (≥100万)", val: s ? String(s.robust_liquid_discovered_count ?? 0) : "—", sub: s ? `z_bar=${Number(s.bonferroni_z_bar || 0).toFixed(2)} · 耗时 ${s.elapsed_seconds}s` : "三段超额同正且过门槛" },
+      { label: "Train/Val 选出 (≥100万)", val: s ? String(s.robust_liquid_discovered_count ?? 0) : "—", sub: s ? `z_bar=${Number(s.bonferroni_z_bar || 0).toFixed(2)} · 测段正超额 ${s.robust_liquid_test_positive_count ?? "—"}` : "仅用 Train/Val 选优" },
       { label: "明星甜点 (到期毛均>0)", val: starRow ? `${starRow.xy_label} · ${fmtPct(starRow.test_hit_rate, 1)}` : "—", sub: starRow ? `Lift ${Number(starRow.test_lift || 0).toFixed(2)}x · 到期毛均 ${fmtPct(starRow.test_end_ret_mean, 1, true)}` : "同时看命中与到期收益" },
       { label: "留出测试段起点", val: s?.test_start_date || "—", sub: s ? `clean 阈值 ${Math.round((s.clean_stop ?? -0.15) * 100)}%` : "严格净化 Purge" },
     ]);
@@ -1843,8 +1848,17 @@
       { key: "z_hkd", label: "成交额≥", type: "hkd" },
       { key: "test_n", label: "测n", type: "int" },
       { key: "test_hit_rate", label: "命中率", type: "pct", title: "x 个交易日内盘中最高曾≥+y%" },
-      { key: "test_base_rate", label: "基准", type: "pct", title: "同期随机入场命中率" },
-      { key: "test_excess_pp", label: "超额", type: "pp", cls: (v) => isFiniteNum(v) ? (v > 0 ? "pos" : "neg") : "neutral" },
+      { key: "test_matched_base_rate", label: "同档基准", type: "pct", title: "同成交额分档随机入场命中率（旧版CSV无此列则显示—）" },
+      { key: "test_matched_excess_pp", label: "匹配超额", type: "pp", cls: (v) => isFiniteNum(v) ? (v > 0 ? "pos" : "neg") : "neutral", title: "相对同成交额分档基准的超额（旧版CSV显示—）" },
+      {
+        key: "test_ci_lo",
+        label: "95%CI(分块)",
+        title: "按交易日分块 Bootstrap 的匹配超额 95% 置信区间",
+        render: (_, r) => (isFiniteNum(r.test_ci_lo) && isFiniteNum(r.test_ci_hi))
+          ? esc(`[${(r.test_ci_lo * 100 >= 0 ? "+" : "")}${(r.test_ci_lo * 100).toFixed(1)}, ${(r.test_ci_hi * 100 >= 0 ? "+" : "")}${(r.test_ci_hi * 100).toFixed(1)}]pp`)
+          : "—",
+      },
+      { key: "test_base_rate", label: "全池基准", type: "pct", title: "全合格池随机入场命中率" },
       { key: "test_lift", label: "Lift", render: (v) => esc(isFiniteNum(v) ? `${v.toFixed(2)}x` : "—") },
       { key: "test_close_hit_rate", label: "收盘触达", type: "pct", title: "过滤盘中瞬间插针" },
       { key: "test_clean_hit_rate", label: "稳稳触达", type: "pct", title: "摸+y%前未跌破止损阈值" },
@@ -1882,7 +1896,7 @@
       { key: "spread_pp", label: "组内差幅", type: "pp" },
       { key: "value", label: "取值", render: (v, r) => esc(r.param === "z_hkd" && isFiniteNum(Number(v)) ? fmtHkd(Number(v)) : (v === null || v === undefined || v === "" ? "不限" : String(v))) },
       { key: "signal_count", label: "次数", type: "int" },
-      { key: "mean_excess_pp", label: "平均超额", type: "pp", cls: (v) => isFiniteNum(v) ? (v > 0 ? "pos" : "neg") : "neutral" },
+      { key: "mean_excess_pp", label: "平均匹配超额", type: "pp", cls: (v) => isFiniteNum(v) ? (v > 0 ? "pos" : "neg") : "neutral" },
       { key: "positive_cell_rate", label: "正超额格率", type: "pct" },
     ], "等待 touch_feature_importance.csv");
   }
@@ -1895,8 +1909,8 @@
 
     renderKpis("mcSummaryKpis", [
       { label: "理论 / 实际评估组合", val: s ? `${fmtInt(s.n_trials_total)} / ${fmtInt(s.n_trials_evaluated)}` : "—", sub: s ? `${fmtInt(s.n_signals)} 信号 × ${fmtInt(s.n_exits)} 退出` : "点击 Tab 08 启动挖掘" },
-      { label: "多重检验 z 门槛", val: s && isFiniteNum(s.bonferroni_z_bar) ? s.bonferroni_z_bar.toFixed(2) : "—", sub: "√(2·ln N) 防偶然碰运气" },
-      { label: "三段同正且过门槛", val: s ? String(s.robust_discovered_count ?? 0) : "—", sub: s ? `耗时 ${s.elapsed_seconds}s · 种子 ${s.seed}` : "训练 / 验证 / 留出测试" },
+      { label: "精确 Bonferroni z 门槛", val: s && isFiniteNum(s.bonferroni_z_bar) ? s.bonferroni_z_bar.toFixed(2) : "—", sub: "双侧 α=0.05 + Welch SE" },
+      { label: "Train/Val 双正且过门槛", val: s ? String(s.robust_discovered_count ?? 0) : "—", sub: s ? `测段正超额 ${s.robust_test_positive_count ?? "—"} · 耗时 ${s.elapsed_seconds}s` : "仅用 Train/Val 排序选优" },
       { label: "测试留出段起点", val: s?.test_start_date || "—", sub: s ? `训练至 ${s.train_end_date}` : "严格净化 Purge" },
     ]);
 
@@ -2703,32 +2717,40 @@
 
     state.ledFilteredRows = filtered;
 
-    // Live verification stats for the exact filtered slice.
-    const liveCnt = filtered.filter((r) => r.record_mode === "live_recorded").length;
-    const replayCnt = filtered.filter((r) => r.record_mode === "seeded_replay").length;
+    // Separate live_recorded vs seeded_replay verification stats so replay never pollutes live results.
     const closedStatuses = new Set(["complete_upper_hit", "complete_lower_hit", "complete_ambiguous_same_day", "complete_timeout"]);
-    const closedRows = filtered.filter((r) => closedStatuses.has(r.tb_status));
-    const touchedBase = filtered.filter((r) => r.entry_date && r.tb_status !== "pending_entry");
-    const touchedHit = touchedBase.filter((r) => r.upper_hit_any_so_far === true).length;
-    const uCnt = filtered.filter((r) => r.tb_status === "complete_upper_hit").length;
-    const lCnt = filtered.filter((r) => r.tb_status === "complete_lower_hit").length;
-    const tCnt = filtered.filter((r) => r.tb_status === "complete_timeout").length;
-    const retVals = closedRows.map((r) => r.tb_exit_ret).filter(isFiniteNum);
-    const meanRet = retVals.length ? retVals.reduce((s, v) => s + v, 0) / retVals.length : null;
+    const calcSliceStats = (arr) => {
+      const closed = arr.filter((r) => closedStatuses.has(r.tb_status));
+      const tBase = arr.filter((r) => r.entry_date && r.tb_status !== "pending_entry");
+      const tHit = tBase.filter((r) => r.upper_hit_any_so_far === true).length;
+      const u = arr.filter((r) => r.tb_status === "complete_upper_hit").length;
+      const lo = arr.filter((r) => r.tb_status === "complete_lower_hit").length;
+      const t = arr.filter((r) => r.tb_status === "complete_timeout").length;
+      const rv = closed.map((r) => r.tb_exit_ret).filter(isFiniteNum);
+      const mean = rv.length ? rv.reduce((s, v) => s + v, 0) / rv.length : null;
+      return { n: arr.length, closedN: closed.length, tBaseN: tBase.length, tHit, u, lo, t, mean };
+    };
+    const liveRows = filtered.filter((r) => r.record_mode === "live_recorded");
+    const replayRows = filtered.filter((r) => r.record_mode === "seeded_replay");
+    const ls = calcSliceStats(liveRows);
+    const rs = calcSliceStats(replayRows);
+    const fmtStatsFrag = (label, st) => {
+      if (!st.n) return `<b>${label} 0</b>`;
+      const meanHtml = isFiniteNum(st.mean) ? `<b class="${st.mean >= 0 ? "pos" : "neg"}">${fmtPct(st.mean, 2, true)}</b>` : "—";
+      const touchTxt = st.tBaseN ? `${((st.tHit / st.tBaseN) * 100).toFixed(1)}% (${st.tHit}/${st.tBaseN})` : "—";
+      return `<b>${label} ${st.n}</b>（已结${st.closedN} · 曾摸${touchTxt} · 盈${st.u}/损${st.lo}/期${st.t} · 毛均${meanHtml}）`;
+    };
     const statsEl = $("autoPaperFilterStats");
     if (statsEl) {
       const ceTag = state.customEval
-        ? `<span class="badge badge-purple">自定义重算：${state.customEval.horizon}天 / +${(state.customEval.profit_take * 100).toFixed(1)}% / ${state.customEval.stop_loss === null ? "无止损" : `${(state.customEval.stop_loss * 100).toFixed(1)}%`}</span>`
+        ? `<span class="badge badge-purple">卖出/验证目标：${state.customEval.horizon}天 / +${(state.customEval.profit_take * 100).toFixed(1)}% / ${state.customEval.stop_loss === null ? "无止损" : `${(state.customEval.stop_loss * 100).toFixed(1)}%`}（股票池不变）</span>`
         : "";
       statsEl.innerHTML = [
         ceTag,
-        `当前显示 <b>${filtered.length}</b> / ${led.length} 条`,
-        `（实盘前向 <b>${liveCnt}</b> · 历史回放 <b>${replayCnt}</b>）`,
-        `已结算 <b>${closedRows.length}</b> 条`,
-        `期间曾摸目标 <b>${touchedBase.length ? `${((touchedHit / touchedBase.length) * 100).toFixed(1)}%` : "—"}</b> (${touchedHit}/${touchedBase.length})`,
-        `止盈 <b>${uCnt}</b> / 止损 <b>${lCnt}</b> / 到期 <b>${tCnt}</b>`,
-        `已结平均毛收益 <b class="${isFiniteNum(meanRet) ? (meanRet >= 0 ? "pos" : "neg") : ""}">${isFiniteNum(meanRet) ? fmtPct(meanRet, 2, true) : "—"}</b>`,
-        `<span class="muted">（纯毛收益，不含税费滑点）</span>`,
+        `当前筛选 <b>${filtered.length}</b> / ${led.length} 条`,
+        fmtStatsFrag("实盘前向", ls),
+        fmtStatsFrag("历史回放", rs),
+        `<span class="muted">（纯毛收益，不含税费滑点；实盘与回放分列统计）</span>`,
       ].filter(Boolean).join(" · ");
     }
 

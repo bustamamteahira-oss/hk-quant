@@ -255,6 +255,8 @@ def fetch_and_store_one(
         raw_file_path = raw_file_path or parquet_path
 
         bars = normalize_bars(raw, code)
+        if not bars.empty:
+            bars = bars[bars["trade_date"] <= req_end].copy()
         if bars.empty:
             store.set_ingestion_state(
                 code, provider.name, "no_data", rows=0, adjustment_type=adjustment_type,

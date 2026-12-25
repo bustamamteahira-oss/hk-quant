@@ -31,21 +31,55 @@ def compute_features_for_security(
         raise ValueError(f"Unsupported rolling windows: {sorted(unsupported)}")
 
     df = bars.sort_values("trade_date").copy().reset_index(drop=True)
-    close = pd.to_numeric(df["close"], errors="coerce")
-    high = pd.to_numeric(df["high"], errors="coerce")
-    low = pd.to_numeric(df["low"], errors="coerce")
-    volume = pd.to_numeric(df["volume"], errors="coerce")
-    amount = pd.to_numeric(df["amount"], errors="coerce")
+    df["_orig_date"] = pd.to_datetime(df["trade_date"]).dt.date
+    code_val = str(df["stock_code"].iloc[0])
+    orig_dates = df["_orig_date"].tolist()
+    orig_date_set = set(orig_dates)
+
+    if "session_index" in df.columns and df["session_index"].notna().all():
+        df["_sidx"] = pd.to_numeric(df["session_index"], errors="raise").astype("int64")
+        df = df.drop_duplicates(subset=["_sidx"], keep="last").sort_values("_sidx").reset_index(drop=True)
+        full_sidx = np.arange(int(df["_sidx"].min()), int(df["_sidx"].max()) + 1, dtype="int64")
+        work = df.set_index("_sidx").reindex(full_sidx).reset_index()
+        orig_mask = work["_orig_date"].notna().to_numpy(dtype=bool)
+        work["stock_code"] = code_val
+        work["trade_date"] = work["_orig_date"]
+    else:
+        df = df.drop_duplicates(subset=["_orig_date"], keep="last").sort_values("_orig_date").reset_index(drop=True)
+        min_d, max_d = min(orig_dates), max(orig_dates)
+        try:
+            from ..calendar import HKEXCalendar
+
+            cal_sessions = HKEXCalendar().sessions_in_range(min_d, max_d, allow_approx=True)
+        except Exception:
+            cal_sessions = []
+        grid_dates = sorted(set(cal_sessions) | orig_date_set)
+        work = df.set_index("_orig_date").reindex(grid_dates)
+        work.index.name = "_grid_date"
+        work = work.reset_index()
+        orig_mask = work["_grid_date"].isin(orig_date_set).to_numpy(dtype=bool)
+        work["stock_code"] = code_val
+        # Preserve original trade_date representation where present.
+        orig_td_map = dict(zip(df["_orig_date"], df["trade_date"]))
+        work["trade_date"] = work["_grid_date"].map(lambda d: orig_td_map.get(d, d))
+
+    close = pd.to_numeric(work["close"], errors="coerce")
+    high = pd.to_numeric(work["high"], errors="coerce")
+    low = pd.to_numeric(work["low"], errors="coerce")
+    volume = pd.to_numeric(work["volume"], errors="coerce")
+    amount = pd.to_numeric(work["amount"], errors="coerce")
     previous_close = close.shift(1)
     ret1 = close.pct_change(fill_method=None)
 
-    result = pd.DataFrame(index=df.index)
-    result["stock_code"] = df["stock_code"].astype(str)
-    result["trade_date"] = df["trade_date"]
+    result = pd.DataFrame(index=work.index)
+    result["stock_code"] = work["stock_code"].astype(str)
+    result["trade_date"] = work["trade_date"]
     for window in (1, 3, 5, 10, 20):
-        result[f"return_{window}d"] = close.pct_change(window, fill_method=None)
+        # Use strict session-index lag (no silent forward fill across suspended sessions).
+        prev_c = close.shift(window)
+        result[f"return_{window}d"] = (close / prev_c.replace(0, np.nan)) - 1.0
 
-    nan_series = pd.Series(np.nan, index=df.index, dtype="float64")
+    nan_series = pd.Series(np.nan, index=work.index, dtype="float64")
     amount_ma_20_prev = amount.shift(1).rolling(20, min_periods=5).mean() if 20 in supported else nan_series
     amount_ma_60_prev = amount.shift(1).rolling(60, min_periods=15).mean() if 60 in supported else nan_series
     result["amount_ma_20_prev"] = amount_ma_20_prev
@@ -69,7 +103,7 @@ def compute_features_for_security(
 
     result["active_days_20"] = volume.gt(0).rolling(20, min_periods=1).sum()
     result["zero_volume_days_20"] = volume.eq(0).rolling(20, min_periods=1).sum()
-    result["zero_volume_ratio_20"] = result["zero_volume_days_20"] / np.minimum(np.arange(1, len(df) + 1), 20)
+    result["zero_volume_ratio_20"] = result["zero_volume_days_20"] / np.minimum(np.arange(1, len(work) + 1), 20)
     result["distance_to_20d_high"] = (
         close / high.shift(1).rolling(20, min_periods=5).max().replace(0, np.nan) - 1
         if 20 in supported else nan_series
@@ -89,8 +123,8 @@ def compute_features_for_security(
     result["median_amount_60"] = (
         amount.shift(1).rolling(60, min_periods=15).median() if 60 in supported else nan_series
     )
-    result["feature_version"] = "pv_v2"
-    return result[FEATURE_COLUMNS]
+    result["feature_version"] = "pv_v3_xhkg"
+    return result.loc[orig_mask, FEATURE_COLUMNS].reset_index(drop=True)
 
 
 def build_features(bars: pd.DataFrame) -> pd.DataFrame:

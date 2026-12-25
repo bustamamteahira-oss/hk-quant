@@ -300,31 +300,32 @@
               </div>
             </div>
             <details class="audit-details" style="margin:0 0 12px;padding:10px 12px;background:var(--surface2);border:1px solid var(--line);border-radius:9px">
-              <summary>怎么看触达矩阵？（避开高波动与插针陷阱）</summary>
+              <summary>怎么看触达矩阵？（避开高波动与插针陷阱 · 含审计修正说明）</summary>
               <div class="small muted" style="margin-top:8px;line-height:1.65">
-                <p style="margin:0 0 6px"><strong>「曾摸到 +y%」&ne; 保证按 +y% 卖出。</strong>放宽波动率（<code>rv20=None</code>）能同时放大冲高和暴跌概率，因此请同时盯三列：<strong>① <code>到期毛均</code> &gt; 0</strong>（证明不是纯高波赌博）；<strong>② <code>稳稳触达(clean)</code></strong>（摸 +y% 前未跌破 -15%）；<strong>③ <code>MAE 中位 / P10</code></strong>（过程中最大回撤代价）。</p>
-                <p style="margin:0">点击下方任意行的 <strong>「载入看板」</strong> 即可将该组参数一键带入 Tab 07 候选盯盘筛选（仍不含税费/滑点，存在退市幸存者偏差）。</p>
+                <p style="margin:0 0 6px;color:#ffb4a2"><strong>审计撤回声明：</strong>旧版 <code>touch_study_20261224</code>（<code>43.4% / 46.9% / 28.1%</code>、<code>349</code> 组）因存在留出测试集泄漏、<code>deduplicate_causal_mask</code> 参数反序及未分档基准问题，<strong>旧结论已作废</strong>；请使用修复后的代码重新运行 <code>hkrocket touch-study</code>。</p>
+                <p style="margin:0 0 6px"><strong>「曾摸到 +y%」&ne; 保证按 +y% 卖出。</strong>放宽波动率（<code>rv20=None</code>）能同时放大冲高和暴跌概率，因此请同时盯：<strong>① <code>匹配超额</code> 与 <code>95%CI(分块)</code></strong>（对比同成交额分档基准）；<strong>② <code>到期毛均</code> &gt; 0</strong>；<strong>③ <code>稳稳触达(clean)</code></strong>；<strong>④ <code>MAE 中位 / P10</code></strong>。</p>
+                <p style="margin:0">新版严格仅用 Train+Val 选优（第一阶段已去重 + 精确双侧 Bonferroni <code>α=0.05</code>），留出 Test 段只跑一次；仍不含税费/滑点，存在退市幸存者偏差。</p>
               </div>
             </details>
             <div class="kpi-grid four" id="touchSummaryKpis"></div>
             <div id="touchHeatmap" class="heatmap" style="margin-top:10px"></div>
             <div class="heat-legend"><span>低值</span><i></i><span>高值</span><span class="muted">留出测试段（最干净样本外）</span></div>
-            <h3 style="font-size:11px;margin:14px 0 6px">每格 (x, y) 最优可交易策略（成交额 &ge; 100万 HKD，可一键载入 Tab 07）</h3>
+            <h3 style="font-size:11px;margin:14px 0 6px">每格 (x, y) 最优可交易策略（Train/Val 选出 · 成交额 &ge; 100万 HKD，留出测试段只跑一次）</h3>
             <div class="table-scroll" id="touchBestTable"></div>
-            <h3 style="font-size:11px;margin:14px 0 6px">触达概率参数边际贡献（按组内差幅降序）</h3>
+            <h3 style="font-size:11px;margin:14px 0 6px">触达概率参数边际贡献（仅训练集 · 按组内差幅降序）</h3>
             <div class="table-scroll" id="touchImportanceTable"></div>
           </article>
           <article class="panel table-panel">
             <div class="panel-head">
-              <div><h2>蒙特卡洛 10 万组参数挖掘（反过拟合 3 段净化切分）</h2><p>仅用训练段初筛 + 同障碍随机基准超额 + 多重检验门槛 √(2·ln N)，Top 200 去重后在验证/留出测试段复核</p></div>
+              <div><h2>蒙特卡洛 10 万组参数挖掘（反过拟合 3 段净化切分）</h2><p>第一阶段已去重 + 同障碍基准 Welch 双样本 t 值 + 精确双侧 Bonferroni (α=0.05)，严格仅用 Train/Val 排序选优</p></div>
               <select id="mcDirSelect" class="top-select hidden" title="切换 reports/monte_carlo_* 结果"></select>
             </div>
             <details class="audit-details" style="margin:6px 0 12px;padding:10px 12px;background:var(--surface2);border:1px solid var(--line);border-radius:9px">
               <summary>看板怎么看？（通俗说明 · 有用吗？）</summary>
               <div class="small muted" style="margin-top:8px;line-height:1.65">
                 <p style="margin:0 0 6px"><strong>核心用途：</strong>不是让你照抄第 1 行参数，而是回答两个结构性问题：<strong>① 哪个卖出窗口更合适</strong>（见左下「退出障碍前沿」）；<strong>② 哪个过滤条件真正拉高超额</strong>（见右下「参数边际贡献」，已按组内差幅从高到低排序）。</p>
-                <p style="margin:0 0 6px"><strong>数据怎么切：</strong>严格按时间先后分三段并做 Purge 净化——训练段初筛（&le; 训练截止）&rarr; 验证段复核 &rarr; <strong>留出测试段（最干净的样本外）</strong>。<strong>超额</strong> = 策略毛均 &minus; 同一退出障碍下的随机基准毛均；<strong>训t值 &gt; z 门槛</strong>（<code>&radic;(2&middot;ln N)</code>）用于防几十万次瞎试碰运气；<strong>测毛均</strong>才是测试期未扣成本的平均收益；<strong>测u/(u+l)比</strong>只是先止盈与先止损之间的条件比例（剔除了超时单，<strong>不等于总胜率</strong>）。</p>
-                <p style="margin:0"><strong>风险红线：</strong>结果均不含佣金/印花税/滑点且存在退市股缺失幸存者偏差。小成交额（如 <code>30万</code>）容易靠极差流动性抬高回测毛均，实盘滑点极大；请重点看 <strong>成交额 &ge; 100万</strong> 且 <strong>三段同正</strong>、<strong>测毛均 &gt; 0</strong> 的组合，并先用纸面台账前向验证。</p>
+                <p style="margin:0 0 6px"><strong>数据怎么切：</strong>严格按时间先后分三段并做 Purge 净化——训练段初筛（&le; 训练截止，<strong>第一阶段同步执行冷却去重</strong>）&rarr; 验证段复核 &rarr; <strong>留出测试段（不参与排序，仅作一次性核验）</strong>。<strong>超额</strong> = 策略毛均 &minus; 同一退出障碍下的随机基准毛均；<strong>训t值</strong>使用包含基准方差的 Welch 双样本 SE，门槛为精确双侧 Bonferroni (<code>α=0.05</code>)；<strong>测u/(u+l)比</strong>只是先止盈与先止损之间的条件比例（剔除了超时单，<strong>不等于总胜率</strong>）。</p>
+                <p style="margin:0"><strong>风险红线：</strong>结果均不含佣金/印花税/滑点且存在退市股缺失幸存者偏差。小成交额（如 <code>30万</code>）容易靠极差流动性抬高回测毛均，实盘滑点极大；请重点看 <strong>成交额 &ge; 100万</strong> 且 <strong>Train/Val 双正</strong>、<strong>测毛均 &gt; 0</strong> 的组合，并先用纸面台账前向验证。</p>
               </div>
             </details>
             <div class="kpi-grid four" id="mcSummaryKpis"></div>
@@ -429,21 +430,21 @@
             </div>
           </div>
           <details class="rule-guide-box" open>
-            <summary>📖 点此收起/展开：各策略是怎么挖出来的 &amp; 命中了什么具体规则？</summary>
+            <summary>📖 点此收起/展开：各策略是怎么挖出来的 &amp; 命中了什么具体规则？（含审计撤回说明）</summary>
             <div class="rule-guide-grid">
               <div class="rule-guide-item">
-                <strong>🟠 10天冲+15%（短线爆破）</strong>
-                来源：从 <b>48 万组</b>触达概率挖掘（训练≤2024-03-07 筛出、留出测试 2025-08-05+ 验证：命中 <b>43.4%</b> vs 随机 16.0%，到期毛均 <b>+5.6%</b>，7/7 年跑赢；回撤中位 -11.6%）。<br>
+                <strong>🟠 10天冲+15%（短线爆破 · 待重跑复核）</strong>
+                <span style="color:#ffb4a2">旧版 <code>touch_study_20261224</code> 统计因测试集泄漏与去重参数反序已撤回，请重跑 <code>hkrocket touch-study</code> 获取无泄漏结果。</span><br>
                 规则：成交额≥200万 · 5日均量≥5倍 · 5日额比≥3倍 · 20日活跃≥15天 · 突破40日高 · 收盘在当日高点前20% · 5日内≥3天放量 · 市场≥40%站上20日线 · 排除复牌/近5日公告。
               </div>
               <div class="rule-guide-item">
-                <strong>🔵 15天冲+15%（大样本主力）</strong>
-                来源：同上 48 万组挖掘（留出测试命中 <b>46.9%</b> vs 随机 20.9%，到期毛均 <b>+4.9%</b>，7/7 年跑赢；回撤中位 -12.7%）。<br>
+                <strong>🔵 15天冲+15%（大样本候选 · 待重跑复核）</strong>
+                <span style="color:#ffb4a2">旧版统计已撤回，请重跑 <code>hkrocket touch-study</code> 获取无泄漏结果。</span><br>
                 规则：成交额≥100万 · 5日均量≥4倍 · 20日活跃≥12天 · 收盘在当日高点前30% · 5日内≥4天放量 · 近20日涨幅≥+5%。
               </div>
               <div class="rule-guide-item">
-                <strong>🟣 15天冲+30%（大波段主力）</strong>
-                来源：同上 48 万组挖掘（留出测试命中 <b>28.1%</b> vs 随机 7.7%，到期毛均 <b>+4.1%</b>，7/7 年跑赢；回撤中位 -15.4%）。<br>
+                <strong>🟣 15天冲+30%（大波段候选 · 待重跑复核）</strong>
+                <span style="color:#ffb4a2">旧版统计已撤回，请重跑 <code>hkrocket touch-study</code> 获取无泄漏结果。</span><br>
                 规则：成交额≥300万 · 20日均量≥5倍 · 20日活跃≥15天 · 突破40日高 · 5日内≥4天放量 · 排除复牌/近5日公告。
               </div>
               <div class="rule-guide-item">
@@ -531,12 +532,12 @@
               <label>搜索代码 / 名称 / 原因<input id="ledSearch" type="search" placeholder="如 00517 / 突破40日"></label>
             </div>
             <div class="custom-eval-bar">
-              <label>自定义目标涨幅 (%)<input id="customPtPct" type="number" min="0.5" max="500" step="0.5" value="5" placeholder="如 5"></label>
-              <label>自定义观察天数<input id="customHorizon" type="number" min="1" max="120" step="1" value="5" placeholder="如 5"></label>
+              <label>卖出/验证目标涨幅 (%)<input id="customPtPct" type="number" min="0.5" max="500" step="0.5" value="5" placeholder="如 5"></label>
+              <label>卖出/验证观察天数<input id="customHorizon" type="number" min="1" max="120" step="1" value="5" placeholder="如 5"></label>
               <label>止损 (%) <span style="opacity:.7">留空=不设止损</span><input id="customSlPct" type="number" min="-95" max="-0.5" step="0.5" placeholder="如 -15"></label>
-              <button class="btn btn-primary" id="customEvalBtn" title="不修改磁盘原台账，基于本地日线数据即时重算全部历史标的在新目标/天数/止损下的命中率与收益">按自定义参数重算</button>
+              <button class="btn btn-primary" id="customEvalBtn" title="仅重算已挖出股票池在新卖出目标/天数/止损下的表现，不改变入选股票池、也不修改磁盘原台账">按自定义卖出目标重算</button>
               <button class="btn btn-quiet hidden" id="customEvalResetBtn">恢复各策略默认目标</button>
-              <span class="custom-eval-note" id="customEvalStatus">可搭配上方「筛选策略」任意测试（如选「15天冲+30%」再填 5% / 5天 看短线快跑命中率；不改原台账）</span>
+              <span class="custom-eval-note" id="customEvalStatus">说明：仅改变<strong>卖出/验证标准</strong>（如 5% / 5天），<strong>不会改变筛选出的股票池</strong>；选股由上方「筛选策略」决定，不改原台账</span>
             </div>
             <div class="ledger-stats-bar">
               <span id="autoPaperFilterStats">等待加载台账...</span>

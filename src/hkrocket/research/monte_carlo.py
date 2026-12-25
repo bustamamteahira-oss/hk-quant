@@ -7,6 +7,7 @@ import subprocess
 import time
 from datetime import date
 from pathlib import Path
+from statistics import NormalDist
 from typing import Any
 
 import numpy as np
@@ -25,6 +26,38 @@ from .surge_study import (
     deduplicate_causal_mask,
     validate_bundle_dir,
 )
+
+_NORMAL = NormalDist()
+
+
+def _bonferroni_z_bar(n_tests: int, alpha: float = 0.05) -> float:
+    """Exact two-sided Bonferroni critical z-value at family-wise error rate ``alpha``."""
+    m = max(int(n_tests), 1)
+    tail = max(min(alpha / (2.0 * m), 0.24), 1e-12)
+    return float(_NORMAL.inv_cdf(1.0 - tail))
+
+
+def _dedup_sorted_subset(
+    code_id: np.ndarray,
+    sidx: np.ndarray,
+    sorted_idx: np.ndarray,
+    cooldown_sessions: int,
+) -> np.ndarray:
+    """Fast strictly causal per-security cooldown deduplication on (code_id, sidx)-sorted indices."""
+    if cooldown_sessions <= 1 or len(sorted_idx) == 0:
+        return sorted_idx
+    kept: list[int] = []
+    last_code = -1
+    last_sidx = -10**9
+    for idx in sorted_idx:
+        ii = int(idx)
+        c = int(code_id[ii])
+        s = int(sidx[ii])
+        if c != last_code or (s - last_sidx) >= cooldown_sessions:
+            kept.append(ii)
+            last_code = c
+            last_sidx = s
+    return np.asarray(kept, dtype=sorted_idx.dtype)
 
 LOG = logging.getLogger(__name__)
 
@@ -284,6 +317,9 @@ def _compute_split_stats(
     ocode: np.ndarray,
     mask: np.ndarray,
     base_mean: float,
+    *,
+    base_std: float = np.nan,
+    base_n: int = 0,
 ) -> dict[str, Any]:
     r = gret[mask]
     oc = ocode[mask]
@@ -302,7 +338,11 @@ def _compute_split_stats(
     mean_r = float(rv.mean())
     excess = mean_r - base_mean if np.isfinite(base_mean) else np.nan
     std_r = float(rv.std(ddof=1)) if n_v > 1 else np.nan
-    t_exc = (excess / (std_r / math.sqrt(n_v))) if (n_v > 1 and np.isfinite(std_r) and std_r > 1e-12 and np.isfinite(excess)) else np.nan
+    se_sq = (std_r * std_r / n_v) if (n_v > 1 and np.isfinite(std_r)) else np.nan
+    if np.isfinite(se_sq) and base_n > 1 and np.isfinite(base_std):
+        se_sq += (base_std * base_std) / float(base_n)
+    se = math.sqrt(se_sq) if (np.isfinite(se_sq) and se_sq > 0.0) else np.nan
+    t_exc = (excess / se) if (np.isfinite(se) and se > 1e-12 and np.isfinite(excess)) else np.nan
     u = int((ov == OUTCOME_UPPER_HIT).sum())
     dn = int((ov == OUTCOME_LOWER_HIT).sum())
     amb = int((ov == OUTCOME_AMBIGUOUS).sum())
@@ -470,24 +510,40 @@ def run_monte_carlo_search(
             va_ok_mat[:, e_i] = is_comp & _purge_before(elig_va_raw, wend_e, test_start)
             te_ok_mat[:, e_i] = is_comp & elig_te_raw
 
-    # Exact per-exit baselines on eligible universe (same barrier, same split).
+    # Exact per-exit baselines (mean, std, n) on eligible universe (same barrier, same split).
     base_tr = np.full(n_e, np.nan, dtype="float64")
     base_va = np.full(n_e, np.nan, dtype="float64")
     base_te = np.full(n_e, np.nan, dtype="float64")
+    base_tr_std = np.full(n_e, np.nan, dtype="float64")
+    base_va_std = np.full(n_e, np.nan, dtype="float64")
+    base_te_std = np.full(n_e, np.nan, dtype="float64")
+    base_tr_n = np.zeros(n_e, dtype="int64")
+    base_va_n = np.zeros(n_e, dtype="int64")
+    base_te_n = np.zeros(n_e, dtype="int64")
     for e_i in range(n_e):
         if tr_ok_mat[:, e_i].any():
-            base_tr[e_i] = float(ret_mat[tr_ok_mat[:, e_i], e_i].astype("float64").mean())
+            vals = ret_mat[tr_ok_mat[:, e_i], e_i].astype("float64")
+            base_tr[e_i] = float(vals.mean())
+            base_tr_n[e_i] = len(vals)
+            base_tr_std[e_i] = float(vals.std(ddof=1)) if len(vals) > 1 else np.nan
         if va_ok_mat[:, e_i].any():
-            base_va[e_i] = float(ret_mat[va_ok_mat[:, e_i], e_i].astype("float64").mean())
+            vals = ret_mat[va_ok_mat[:, e_i], e_i].astype("float64")
+            base_va[e_i] = float(vals.mean())
+            base_va_n[e_i] = len(vals)
+            base_va_std[e_i] = float(vals.std(ddof=1)) if len(vals) > 1 else np.nan
         if te_ok_mat[:, e_i].any():
-            base_te[e_i] = float(ret_mat[te_ok_mat[:, e_i], e_i].astype("float64").mean())
+            vals = ret_mat[te_ok_mat[:, e_i], e_i].astype("float64")
+            base_te[e_i] = float(vals.mean())
+            base_te_n[e_i] = len(vals)
+            base_te_std[e_i] = float(vals.std(ddof=1)) if len(vals) > 1 else np.nan
 
+    code_elig = code_id[elig_idx]
+    sidx_elig = sidx[elig_idx]
     sig_configs = sample_signal_configs(n_signals, seed=seed)
     n_s = len(sig_configs)
     base_elig_tr = elig_tr_raw  # purge checked per exit inside tr_ok_mat
 
-    # Stage 1: Fast vectorized Train-only screening across n_signals x n_exits.
-    # Keep track of exit frontier aggregates and parameter marginal stats.
+    # Stage 1: Fast vectorized Train-only screening WITH exact causal cooldown deduplication (matches Stage 2!).
     exit_cnt = np.zeros(n_e, dtype="int64")
     exit_sum_exc = np.zeros(n_e, dtype="float64")
     exit_sum_mean = np.zeros(n_e, dtype="float64")
@@ -502,7 +558,10 @@ def run_monte_carlo_search(
 
     for s_i, scfg in enumerate(sig_configs):
         m_tr = _eval_signal_mask(fc_elig, scfg, base_elig_tr)
-        idx = np.flatnonzero(m_tr)
+        idx_raw = np.flatnonzero(m_tr)
+        if len(idx_raw) < min_train_signals:
+            continue
+        idx = _dedup_sorted_subset(code_elig, sidx_elig, idx_raw, cooldown_sessions)
         if len(idx) < min_train_signals:
             continue
         rm = ret_mat[idx]              # (m, n_e)
@@ -524,11 +583,16 @@ def run_monte_carlo_search(
             n_v = int(nv[e_i])
             mean_r = float(sum_r[e_i] / n_v)
             var_r = max(0.0, float((sum_sq[e_i] - n_v * mean_r * mean_r) / max(1, n_v - 1)))
-            std_r = math.sqrt(var_r)
             exc = mean_r - float(base_tr[e_i]) if np.isfinite(base_tr[e_i]) else np.nan
             if not np.isfinite(exc):
                 continue
-            t_exc = (exc / (std_r / math.sqrt(n_v))) if std_r > 1e-12 else 0.0
+            se_sq = var_r / n_v
+            bn = int(base_tr_n[e_i])
+            bs = float(base_tr_std[e_i])
+            if bn > 1 and np.isfinite(bs):
+                se_sq += (bs * bs) / float(bn)
+            se = math.sqrt(se_sq) if se_sq > 0.0 else 0.0
+            t_exc = (exc / se) if se > 1e-12 else 0.0
             ul_den = int(u_cnt[e_i] + l_cnt[e_i])
             ul = float(u_cnt[e_i] / ul_den) if ul_den > 0 else np.nan
 
@@ -556,7 +620,8 @@ def run_monte_carlo_search(
                     acc[2] += is_pos
 
     n_trials_total = n_s * n_e
-    mt_bar = math.sqrt(2.0 * math.log(max(2, n_trials_evaluated))) if n_trials_evaluated > 1 else 0.0
+    # Exact two-sided Bonferroni critical z at family-wise error rate alpha = 0.05.
+    mt_bar = _bonferroni_z_bar(max(2, n_trials_evaluated), alpha=0.05) if n_trials_evaluated > 1 else 0.0
 
     # Select diverse Top-K candidates purely from training split: 75% by t_stat_excess, 25% by excess_mean.
     by_t = sorted(screened_records, key=lambda x: x[0], reverse=True)
@@ -595,11 +660,20 @@ def run_monte_carlo_search(
 
         gret = ret_mat[:, e_i]
         oc = oc_mat[:, e_i]
-        tr_s = _compute_split_stats(gret, oc, dedup_elig & tr_ok_mat[:, e_i], float(base_tr[e_i]))
-        va_s = _compute_split_stats(gret, oc, dedup_elig & va_ok_mat[:, e_i], float(base_va[e_i]))
-        te_s = _compute_split_stats(gret, oc, dedup_elig & te_ok_mat[:, e_i], float(base_te[e_i]))
+        tr_s = _compute_split_stats(
+            gret, oc, dedup_elig & tr_ok_mat[:, e_i], float(base_tr[e_i]),
+            base_std=float(base_tr_std[e_i]), base_n=int(base_tr_n[e_i]),
+        )
+        va_s = _compute_split_stats(
+            gret, oc, dedup_elig & va_ok_mat[:, e_i], float(base_va[e_i]),
+            base_std=float(base_va_std[e_i]), base_n=int(base_va_n[e_i]),
+        )
+        te_s = _compute_split_stats(
+            gret, oc, dedup_elig & te_ok_mat[:, e_i], float(base_te[e_i]),
+            base_std=float(base_te_std[e_i]), base_n=int(base_te_n[e_i]),
+        )
 
-        # Yearly consistency across all valid purged/complete rows.
+        # Yearly consistency across all valid purged/complete rows (post-hoc descriptive).
         all_ok = dedup_elig & (tr_ok_mat[:, e_i] | va_ok_mat[:, e_i] | te_ok_mat[:, e_i])
         yr_pos = 0
         yr_tot = 0
@@ -613,11 +687,11 @@ def run_monte_carlo_search(
                     yr_pos += 1
 
         ecfg = exit_grid[e_i]
-        all_pos = (
+        tv_pos = (
             np.isfinite(tr_s["excess_gross"]) and tr_s["excess_gross"] > 0
             and np.isfinite(va_s["excess_gross"]) and va_s["excess_gross"] > 0
-            and np.isfinite(te_s["excess_gross"]) and te_s["excess_gross"] > 0
         )
+        all_pos = bool(tv_pos and np.isfinite(te_s["excess_gross"]) and te_s["excess_gross"] > 0)
         passes_mt = bool(np.isfinite(tr_s["t_stat_excess"]) and tr_s["t_stat_excess"] >= mt_bar)
         retention = (
             float(te_s["gross_mean"] / tr_s["gross_mean"])
@@ -660,6 +734,7 @@ def run_monte_carlo_search(
             "val_excess_gross": va_s["excess_gross"],
             "val_u_over_ul": va_s["u_over_ul"],
             "val_timeout_rate": va_s["timeout_rate"],
+            "train_val_pos_splits": bool(tv_pos),
             "test_n": te_s["n"],
             "test_gross_mean": te_s["gross_mean"],
             "test_baseline_gross": float(base_te[e_i]),
@@ -673,11 +748,12 @@ def run_monte_carlo_search(
             "params_json": cache_key,
         })
 
+    # Sort STRICTLY on Train+Val (zero Test-set leakage!).
     top_df = pd.DataFrame(top_rows)
     if not top_df.empty:
         top_df = top_df.sort_values(
-            ["source_tag", "all_pos_splits", "val_excess_gross", "train_t_stat_excess"],
-            ascending=[True, False, False, False],
+            ["source_tag", "train_val_pos_splits", "passes_mt_bar", "val_excess_gross", "train_t_stat_excess"],
+            ascending=[True, False, False, False, False],
             na_position="last",
         ).reset_index(drop=True)
     top_csv = out_dir / "mc_top_strategies.csv"
@@ -722,7 +798,13 @@ def run_monte_carlo_search(
 
     elapsed = round(time.perf_counter() - t0, 2)
     n_pass_mt = int(top_df["passes_mt_bar"].sum()) if not top_df.empty else 0
-    n_robust = int((top_df["source_tag"] == "mc_discovered").sum() and ((top_df["source_tag"] == "mc_discovered") & top_df["all_pos_splits"] & top_df["passes_mt_bar"]).sum()) if not top_df.empty else 0
+    if not top_df.empty:
+        mc_rob_mask = (top_df["source_tag"] == "mc_discovered") & top_df["train_val_pos_splits"] & top_df["passes_mt_bar"]
+        n_robust = int(mc_rob_mask.sum())
+        n_robust_test_pos = int((mc_rob_mask & top_df["test_excess_gross"].gt(0)).sum())
+    else:
+        n_robust = 0
+        n_robust_test_pos = 0
     del ones_elig
 
     summary = {
@@ -738,6 +820,10 @@ def run_monte_carlo_search(
         "n_trials_total": int(n_trials_total),
         "n_trials_evaluated": int(n_trials_evaluated),
         "bonferroni_z_bar": round(mt_bar, 4),
+        "bonferroni_method": "exact_two_sided_alpha_0.05",
+        "selection_scope": "train_val_only_holdout_clean",
+        "stage1_deduped": True,
+        "t_stat_method": "welch_two_sample_vs_baseline",
         "min_train_signals": int(min_train_signals),
         "cooldown_sessions": int(cooldown_sessions),
         "train_end_date": str(train_end),
@@ -747,6 +833,7 @@ def run_monte_carlo_search(
         "top_k_evaluated": int(len(chosen_pairs)),
         "top_pass_mt_bar": n_pass_mt,
         "robust_discovered_count": n_robust,
+        "robust_test_positive_count": n_robust_test_pos,
         "elapsed_seconds": elapsed,
     }
     summary_json = out_dir / "mc_summary.json"
@@ -762,9 +849,9 @@ def run_monte_carlo_search(
         "# 蒙特卡洛大规模参数挖掘报告（反过拟合 3 段净化切分）",
         "",
         f"- 数据包：`{bname}` (`{policy_ver}` / `{summary['code_commit']}`) | 耗时：**{elapsed}s** | 随机种子：`{seed}`",
-        f"- 搜索规模：**{n_s:,}** 组因果入场 × **{n_e}** 组障碍退出 = **{n_trials_total:,}** 组理论组合（训练集满足 `≥{min_train_signals}` 样本实际评估：**{n_trials_evaluated:,}** 组）",
-        f"- 时间切分（严格净化 Purge）：训练截止 `{train_end}` | 验证 `{val_start} ~ {val_end}` | 留出测试 `{test_start}+`",
-        f"- 多重检验门槛：`t_stat_excess ≥ √(2·ln N) = {mt_bar:.2f}` | 满足三段同正且过门槛的新发现：**{n_robust}** 组",
+        f"- 搜索规模：**{n_s:,}** 组因果入场（**第一阶段已去重**） × **{n_e}** 组障碍退出 = **{n_trials_total:,}** 组理论组合（训练集满足 `≥{min_train_signals}` 样本实际评估：**{n_trials_evaluated:,}** 组）",
+        f"- 时间切分（严格净化 Purge + **仅用 Train/Val 排序选优**）：训练截止 `{train_end}` | 验证 `{val_start} ~ {val_end}` | 留出测试 `{test_start}+`",
+        f"- 多重检验门槛：严格双侧 Bonferroni (`α=0.05`) + Welch 双样本 `t_stat_excess ≥ {mt_bar:.2f}` | Train/Val 双正且过门槛的新发现：**{n_robust}** 组（其中测试段正超额：**{n_robust_test_pos}** 组）",
         "- 口径警示：所有收益均为**纯毛收益（不含佣金/印花税/滑点，存在退市幸存者偏差）**；10 万次搜索极易产生偶然优胜者，任何发现均需锁定参数后进入 `live_recorded` 前向验证，绝不可直接实盘重手。",
         "",
         "## 与锚点策略对照 & Top 稳健发现",

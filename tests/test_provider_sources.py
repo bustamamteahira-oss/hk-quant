@@ -672,8 +672,11 @@ def test_intraday_fetch_caps_requested_end_date_and_post_close_refetches(tmp_pat
     hk_tz = ZoneInfo("Asia/Hong_Kong")
     intraday_hk = datetime(2026, 12, 23, 11, 0, tzinfo=hk_tz)
     post_close_hk = datetime(2026, 12, 23, 17, 30, tzinfo=hk_tz)
+    # 2026-12-27 is Sunday, 2026-12-26 is Boxing Day/Saturday, 2026-12-25 is Christmas (HK holiday) -> snaps to 2026-12-24!
+    holiday_sun_hk = datetime(2026, 12, 27, 10, 0, tzinfo=hk_tz)
     assert completed_hk_date(intraday_hk) == date(2026, 12, 22)
     assert completed_hk_date(post_close_hk) == date(2026, 12, 23)
+    assert completed_hk_date(holiday_sun_hk) == date(2026, 12, 24)
 
     settings = type(
         "SettingsStub",
@@ -694,10 +697,17 @@ def test_intraday_fetch_caps_requested_end_date_and_post_close_refetches(tmp_pat
         name = "tencent_finance"
 
         def get_daily_bars(self, code, start, end, adj=""):
-            df = pd.DataFrame([{
-                "date": date(2026, 12, 22), "open": 10.0, "high": 10.5,
-                "low": 9.8, "close": 10.2, "volume": 1000, "amount": 10200.0,
-            }])
+            df = pd.DataFrame([
+                {
+                    "date": date(2026, 12, 22), "open": 10.0, "high": 10.5,
+                    "low": 9.8, "close": 10.2, "volume": 1000, "amount": 10200.0,
+                },
+                {
+                    # Unclosed intraday bar dated 2026-12-23 returned at 11:00 HKT -> MUST be truncated!
+                    "date": date(2026, 12, 23), "open": 10.2, "high": 10.8,
+                    "low": 10.1, "close": 10.7, "volume": 500, "amount": 5300.0,
+                },
+            ])
             df.attrs["currency"] = "HKD"
             return df
 
@@ -725,6 +735,13 @@ def test_intraday_fetch_caps_requested_end_date_and_post_close_refetches(tmp_pat
         ).iloc[0]
         assert pd.Timestamp(row["requested_start_date"]).date() == date(2026, 12, 1)
         assert pd.Timestamp(row["requested_end_date"]).date() == date(2026, 12, 22)
+        stored_dates = [
+            pd.Timestamp(d).date()
+            for d in store.query_df(
+                "SELECT trade_date FROM provider_daily_bars WHERE stock_code = '00001' ORDER BY trade_date"
+            )["trade_date"].tolist()
+        ]
+        assert stored_dates == [date(2026, 12, 22)]
 
         # Simulate a legacy poisoned row for 00002 written at 11:00 HKT claiming req_end=2026-12-23.
         store.save_bars(

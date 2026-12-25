@@ -79,6 +79,10 @@ LEDGER_COLUMNS: tuple[str, ...] = (
     "code_commit",
     "data_as_of_date",
     "calculated_at",
+    "evaluation_dataset_version",
+    "evaluation_policy_version",
+    "evaluation_code_commit",
+    "evaluation_as_of_date",
     "ignition_rank",
     "ignition_rank_score",
     "raw_close_sig",
@@ -614,13 +618,26 @@ def _evaluate_ledger_row_forward(
     min_l = np.inf
     u_any = False
     bad_bar_seen = False
+    pre_res_gap = False
+    pre_res_bad = False
     resolved = False
     for i in range(len(w_sidx)):
+        cur_sidx = int(w_sidx[i])
+        prev_sidx = entry_sidx if i == 0 else int(w_sidx[i - 1])
+        if (cur_sidx - prev_sidx) > 1:
+            if not resolved:
+                pre_res_gap = True
+                break
+            # Barrier was already cleanly settled on an earlier contiguous bar.
+            continue
         ok = _bar_is_valid(w_o[i], w_h[i], w_l[i], w_c[i])
         if not ok:
             bad_bar_seen = True
+            if not resolved:
+                pre_res_bad = True
+                break
             continue
-        k = int(w_sidx[i] - entry_sidx + 1)
+        k = int(cur_sidx - entry_sidx + 1)
         if w_h[i] > max_h:
             max_h = float(w_h[i])
         if w_l[i] < min_l:
@@ -670,6 +687,12 @@ def _evaluate_ledger_row_forward(
 
     if resolved:
         return res
+    if pre_res_gap:
+        res["tb_status"] = STATUS_GAP_WINDOW
+        return res
+    if pre_res_bad:
+        res["tb_status"] = STATUS_BAD_FUTURE
+        return res
 
     if max_data_sidx < target_end_sidx:
         res["tb_status"] = "open"
@@ -699,8 +722,22 @@ def _summarize_paper_ledger(ledger: pd.DataFrame, rules: tuple[str, ...]) -> pd.
     if ledger.empty:
         return pd.DataFrame()
     has_fresh_rules = "fresh_rules" in ledger.columns
-    slices: list[tuple[str, pd.DataFrame]] = [("ALL_TRACKED_FRESH", ledger[~ledger["in_cooldown_10s"].map(_parse_bool)])]
-    slices.append(("ALL_TRACKED_INCL_COOLDOWN", ledger))
+    has_mode = "record_mode" in ledger.columns
+    fresh_all = ledger[~ledger["in_cooldown_10s"].map(_parse_bool)]
+    slices: list[tuple[str, pd.DataFrame]] = [
+        ("ALL_TRACKED_FRESH", fresh_all),
+        ("ALL_TRACKED_INCL_COOLDOWN", ledger),
+    ]
+    if has_mode:
+        modes = ledger["record_mode"].fillna("").astype(str)
+        live_df = ledger[modes == "live_recorded"]
+        replay_df = ledger[modes == "seeded_replay"]
+        slices.extend([
+            ("LIVE_RECORDED_FRESH", live_df[~live_df["in_cooldown_10s"].map(_parse_bool)] if not live_df.empty else live_df),
+            ("LIVE_RECORDED_INCL_COOLDOWN", live_df),
+            ("SEEDED_REPLAY_FRESH", replay_df[~replay_df["in_cooldown_10s"].map(_parse_bool)] if not replay_df.empty else replay_df),
+            ("SEEDED_REPLAY_INCL_COOLDOWN", replay_df),
+        ])
     for rn in rules:
         sub = ledger[ledger["rules_triggered"].fillna("").astype(str).apply(lambda s: rn in s.split("|"))]
         if has_fresh_rules:
@@ -709,6 +746,10 @@ def _summarize_paper_ledger(ledger: pd.DataFrame, rules: tuple[str, ...]) -> pd.
             sub_fresh = sub[~sub["in_cooldown_10s"].map(_parse_bool)]
         slices.append((f"{rn}_FRESH", sub_fresh))
         slices.append((f"{rn}_INCL_COOLDOWN", sub))
+        if has_mode and not sub_fresh.empty:
+            sf_m = sub_fresh["record_mode"].fillna("").astype(str)
+            slices.append((f"{rn}_LIVE_FRESH", sub_fresh[sf_m == "live_recorded"]))
+            slices.append((f"{rn}_REPLAY_FRESH", sub_fresh[sf_m == "seeded_replay"]))
 
     rows: list[dict] = []
     for label, df in slices:
@@ -992,7 +1033,7 @@ def update_paper_track(
             d_to_s, eff_max_date, max_entry_session_gap=max_entry_session_gap,
         )
         rec.update(fwd)
-        # Preserve original provenance if present; stamp backfill timestamp.
+        # Preserve original signal-time provenance; always stamp latest evaluation provenance.
         if not rec.get("dataset_version") or pd.isna(rec.get("dataset_version")):
             rec["dataset_version"] = dataset_version
         if not rec.get("policy_version") or pd.isna(rec.get("policy_version")):
@@ -1001,6 +1042,10 @@ def update_paper_track(
             rec["code_commit"] = code_commit
         if not rec.get("data_as_of_date") or pd.isna(rec.get("data_as_of_date")):
             rec["data_as_of_date"] = str(target_date)
+        rec["evaluation_dataset_version"] = dataset_version
+        rec["evaluation_policy_version"] = policy_version
+        rec["evaluation_code_commit"] = code_commit
+        rec["evaluation_as_of_date"] = str(eff_max_date)
         rec["calculated_at"] = calc_ts
         updated_records.append(rec)
 

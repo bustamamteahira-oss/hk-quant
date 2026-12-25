@@ -328,6 +328,16 @@ def build_parser() -> argparse.ArgumentParser:
     ts.add_argument("--train-frac", type=float, default=0.60, help="Chronological train split fraction")
     ts.add_argument("--val-frac", type=float, default=0.20, help="Chronological validation split fraction")
 
+    pb = sub.add_parser(
+        "pullback-study",
+        help="Compare chase T+1 open vs causal pullback entries with opportunity-adjusted returns",
+    )
+    pb.add_argument("--bundle", required=True, help="Exported HK market data bundle directory")
+    pb.add_argument("--output-dir", default="reports/pullback_study_latest", help="Output directory for pullback reports")
+    pb.add_argument("--cooldown", type=int, default=10, help="Causal cooldown sessions for signal dedup")
+    pb.add_argument("--train-frac", type=float, default=0.60, help="Chronological train split fraction")
+    pb.add_argument("--val-frac", type=float, default=0.20, help="Chronological validation split fraction")
+
     scan = sub.add_parser("scan", help="Export latest rule-based volume/price candidates")
     scan.add_argument("--source", choices=SOURCE_CHOICES, default=None)
     scan.add_argument("--adjustment", default=None, help="Adjustment basis (defaults to config: raw)")
@@ -1126,6 +1136,21 @@ def _run(args: argparse.Namespace) -> int:
             f"{s['n_trials_evaluated']:,}/{s['n_trials_total']:,} evaluated, "
             f"z_bar={s['bonferroni_z_bar']}, robust_liquid={s['robust_liquid_discovered_count']}"
         )
+        print(f"Report: {res['report_md']}")
+        return 0
+
+    if args.command == "pullback-study":
+        from .research.pullback_study import run_pullback_study
+
+        res = run_pullback_study(
+            args.bundle,
+            output_dir=args.output_dir,
+            cooldown_sessions=args.cooldown,
+            train_frac=args.train_frac,
+            val_frac=args.val_frac,
+        )
+        s = res["summary"]
+        print(f"Pullback study finished in {s['elapsed_seconds']}s: {len(s['rules_evaluated'])} rules x {len(s['entry_modes'])} modes")
         print(f"Report: {res['report_md']}")
         return 0
 
