@@ -25,7 +25,7 @@ from .surge_study import (
 
 LOG = logging.getLogger(__name__)
 
-PULLBACK_SCHEMA_VERSION = "pullback_study_v2_2_reclaim_audited"
+PULLBACK_SCHEMA_VERSION = "pullback_study_v2_3_reclaim_audited"
 MAX_WAIT_COHORT = 8
 ATR_WINDOW = 14
 ATR_MIN_PERIODS = 10
@@ -139,7 +139,7 @@ def _compute_causal_structural_arrays(
             else:
                 tr[i] = highs[i] - lows[i]
 
-    clean_vols = np.where(np.isfinite(vols) & (vols >= 0.0), vols, np.nan)
+    clean_vols = np.where(np.isfinite(vols) & (vols > 0.0), vols, np.nan)
     s = pd.DataFrame({"c": code_id, "s": sidx, "tr": tr, "v": clean_vols})
     for _, grp in s.groupby("c", sort=False):
         idx = grp.index.to_numpy()
@@ -333,13 +333,17 @@ def _simulate_single_entry(
                 return _ret("gap_or_bad")
             if not _bar_valid_tradable(opens[p], highs[p], lows[p], closes[p], vols[p]):
                 return _ret("gap_or_bad")
-            if closes[p] < support_floor:
-                return _ret("cancelled_support_break")
-
             depth_p = float((sig_close - lows[p]) / sig_close)
             in_zone = (lows[p] <= support_zone_top) and (depth_p >= spec.min_pullback_depth)
             dry_vs_sig = vols[p] <= spec.vol_vs_sig_max * sig_vol
             dry_vs_pre20 = vols[p] <= spec.vol_vs_pre20_max * pre_vol20
+
+            # Record heavy-volume down day after retest BEFORE exiting on support break so the most
+            # severe breakdown cases enter both numerator and denominator of hv_down_after_retest_rate.
+            if retest_pos >= 0 and (not dry_vs_sig or not dry_vs_pre20) and closes[p] < closes[p - 1]:
+                diag["hv_down_after_retest"] = True
+            if closes[p] < support_floor:
+                return _ret("cancelled_support_break")
 
             if retest_pos < 0:
                 if in_zone and dry_vs_sig and dry_vs_pre20:
@@ -395,8 +399,6 @@ def _simulate_single_entry(
                     wait_s = w + 1
                     entry_gap_after_confirm = gap_ret
                     break
-                if (not dry_vs_sig or not dry_vs_pre20) and closes[p] < closes[p - 1]:
-                    diag["hv_down_after_retest"] = True
         if fill_pos < 0:
             return _ret("unfilled")
     elif spec.kind == "failed_retest":
@@ -444,13 +446,6 @@ def _simulate_single_entry(
     enters_at_open = spec.kind in ("chase_open", "dryup_reclaim", "dryup_no_confirm", "failed_retest")
     start_offset = 0 if enters_at_open else 1
     end_offset = start_offset + horizon - 1
-    last_needed_pos = fill_pos + end_offset
-    if (
-        last_needed_pos >= n_tot
-        or int(code_id[last_needed_pos]) != sig_c
-        or int(sidx[last_needed_pos]) != int(sidx[fill_pos]) + end_offset
-    ):
-        return _ret("gap_or_bad")
 
     mfe_until = 0.0
     mae_until = 0.0
@@ -462,7 +457,10 @@ def _simulate_single_entry(
     gret = np.nan
     fw_contiguous = True
     fw_bad_after_exit = False
+    fw_gap_after_exit = False
+    fw_partial_after_exit = False
     fw_obs_ok = 0
+    last_valid_pos = -1
 
     if spec.kind == "limit_retest":
         lo_r0 = float(lows[fill_pos] / fill_px - 1.0)
@@ -479,12 +477,25 @@ def _simulate_single_entry(
 
     for k in range(start_offset, end_offset + 1):
         pk = fill_pos + k
+        if pk >= n_tot or int(code_id[pk]) != sig_c:
+            if outcome == 0:
+                return _ret("gap_or_bad")
+            fw_partial_after_exit = True
+            fw_contiguous = False
+            break
+        if int(sidx[pk]) != int(sidx[fill_pos]) + k:
+            if outcome == 0:
+                return _ret("gap_or_bad")
+            fw_gap_after_exit = True
+            fw_contiguous = False
+            break
         if not _bar_valid_tradable(opens[pk], highs[pk], lows[pk], closes[pk], vols[pk]):
             if outcome == 0:
                 return _ret("gap_or_bad")
             fw_bad_after_exit = True
             fw_contiguous = False
             continue
+        last_valid_pos = pk
         hi_r = float(highs[pk] / fill_px - 1.0)
         lo_r = float(lows[pk] / fill_px - 1.0)
         op_r = float(opens[pk] / fill_px - 1.0)
@@ -538,12 +549,16 @@ def _simulate_single_entry(
             mae_until = min(mae_until, lo_r)
 
     if outcome == 0:
+        if last_valid_pos < 0 or last_valid_pos != fill_pos + end_offset:
+            return _ret("gap_or_bad")
         outcome = OUTCOME_TIMEOUT
-        gret = float(closes[last_needed_pos] / fill_px - 1.0)
+        gret = float(closes[last_valid_pos] / fill_px - 1.0)
 
     if fw_bad_after_exit:
         fw_status = "bad_bar_after_exit"
-    elif fw_obs_ok < horizon:
+    elif fw_gap_after_exit:
+        fw_status = "gap_after_exit"
+    elif fw_partial_after_exit or fw_obs_ok < horizon:
         fw_status = "partial_after_exit"
     else:
         fw_status = "complete"
@@ -807,7 +822,7 @@ def run_pullback_study(
         "denominator_scope": "valid_observation_n_excludes_gap_and_insufficient",
         "d_mode_execution": "next_session_open",
         "atr_coverage_rule": f"min_{ATR_MIN_PERIODS}_of_{ATR_WINDOW}_valid_ohlc_tr_contiguous_xhkg",
-        "vol20_coverage_rule": f"min_{VOL20_MIN_PERIODS}_of_{VOL20_WINDOW}_prev_vols_contiguous_xhkg",
+        "vol20_coverage_rule": f"min_{VOL20_MIN_PERIODS}_of_{VOL20_WINDOW}_prev_positive_vols_contiguous_xhkg",
         "hv_down_denominator": "all_valid_retests_plus_filled_conditional",
         "train_end_date": str(train_end),
         "val_start_date": str(val_start),
@@ -825,19 +840,19 @@ def run_pullback_study(
         return f"{float(v) * 100:+.2f}%" if signed else f"{float(v) * 100:.1f}%"
 
     md = [
-        "# 放量突破 vs 缩量回踩确认入场 对照研究报告（v2.2 · 审计闭环版）",
+        "# 放量突破 vs 缩量回踩确认入场 对照研究报告（v2.3 · 审计闭环版）",
         "",
         f"- 数据包：`{bname}` (`{policy_ver}` / `{summary['code_commit']}`) | 耗时：**{elapsed}s** | 去重冷却：`{cooldown_sessions}` 交易日",
         f"- **严格同队列（Common Cohort）**：所有入场模式 A/B/C/D/E 使用完全相同的 `(rule, split)` 原始信号集合（统一预留 `max_wait={MAX_WAIT_COHORT} + 1 + horizon`）。",
-        f"- 结构参考覆盖规则：ATR 须满足连续 `XHKG` 14 日内至少 **{ATR_MIN_PERIODS}** 根完整合法 OHLC（`low <= O/C <= high`）；前 20 日均量须满足连续 20 日内至少 **{VOL20_MIN_PERIODS}** 根有效成交量。",
+        f"- 结构参考覆盖规则：ATR 须满足连续 `XHKG` 14 日内至少 **{ATR_MIN_PERIODS}** 根完整合法 OHLC（`low <= O/C <= high`）；前 20 日均量须满足连续 20 日内至少 **{VOL20_MIN_PERIODS}** 根有效**正成交量**（排除零成交日）。",
         f"- 时间切分（严格 Purge，不做自动 Test 选优）：训练截止 `{train_end}` | 验证 `{val_start} ~ {val_end}` | 测试 `{test_start}+`",
         "- **口径与风险提醒**：",
-        "  1. `fill_rate_valid` 与 `opportunity_adjusted_event_mean` 的分母均为 **`valid_observation_n`**（排除缺口/坏 K 线/缺失基准等未知样本，不把数据缺失当 0%）；同时单列 `data_missing_rate` 与 `full_window_complete_rate`。",
+        "  1. `fill_rate_valid` 与 `opportunity_adjusted_event_mean` 的分母均为 **`valid_observation_n`**（排除退出前缺口/坏 K 线/缺失基准等未知样本，不把数据缺失当 0%）；同时单列 `data_missing_rate` 与 `full_window_complete_rate`。",
         "  2. `opportunity_adjusted_event_mean` 是**每信号机会事件均值**（有效观察中未成交/取消记 `0%`），**不是**受资金容量与仓位重叠约束的真实组合收益率。",
         "  3. B 组保守/基准档为日线 OHLC 的 **`assumed_fill_sensitivity_range`（假设成交敏感性区间）**；**乐观档 `trig_px > limit_px` 属接近限价代理成交（`assumed_fill_proxy_above_limit`）**，不可当成实际限价单成交概率。",
         "  4. C/D/E 全部在确认或失效后的**次日开盘价**执行（C 额外要求：高开 ≤ `+3%`、低开不跌破支撑且不低于突破位；D 已改为次日开盘消除收盘前视）；`C_struct` 止损过紧（`<1%`）或无效时直接取消，不退回宽固定止损。",
-        "  5. `hv_down_after_retest_rate` 现以**全部有效回踩样本（`retest_seen_n`，含最终未收复/取消）**为分母，另列 `hv_down_after_retest_rate_filled` 作条件比例。",
-        "  6. `MAE/MFE until_exit` 仅含退出日前完整 K 线极值 + 确认退出价；全窗口参考附 `full_window_complete_rate` 表明完整性。全部结果均为**纯毛收益（不含佣金/印花税/滑点，存在退市幸存者偏差）**。",
+        "  5. `hv_down_after_retest_rate` 在支撑破位退出前记录，以**全部有效回踩样本（`retest_seen_n`，含放量跌破支撑取消与最终未收复）**为分母，另列 `hv_down_after_retest_rate_filled` 作条件比例。",
+        "  6. `MAE/MFE until_exit` 仅含退出日前完整 K 线极值 + 确认退出价；已干净退出后遇缺口/截断/坏 K **保留成交记录**，并以 `full_window_status` / `full_window_complete_rate` 标注完整性。全部结果均为**纯毛收益（不含佣金/印花税/滑点，存在退市幸存者偏差）**。",
         "",
     ]
     for rspec in PULLBACK_RULE_SPECS:

@@ -329,3 +329,81 @@ def test_pullback_unfilled_retest_hv_down_diag_and_atr_ohlc_validation() -> None
     assert np.isnan(atr_out[13]), f"Expected NaN ATR with only 8/14 valid OHLC bars, got {atr_out[13]}"
     assert np.isfinite(atr_out[15]), "Once >=10/14 bars are valid OHLC, ATR should become finite"
 
+
+def test_pullback_post_exit_gap_hv_down_support_break_and_zero_vol_exclusion() -> None:
+    from hkrocket.research.pullback_study import _compute_causal_structural_arrays
+
+    code_id, sidx, opens, highs, lows, closes, vols, amts, brk_levels, atr14, pre20 = _base_arrays()
+
+    # 1) First holding day hits PT (+15%), next session has a MISSING session_index gap ->
+    #    MUST keep the completed trade and mark full_window_status='gap_after_exit'!
+    sidx_gap = np.array([0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], dtype="int64")
+    opens_pt = opens.copy()
+    highs_pt = highs.copy()
+    lows_pt = lows.copy()
+    closes_pt = closes.copy()
+    opens_pt[1], highs_pt[1], lows_pt[1], closes_pt[1] = 10.0, 12.0, 9.9, 11.6  # PT=+15% (11.5) hit day 1!
+    st_gap, res_gap = _simulate_single_entry(
+        code_id, sidx_gap, opens_pt, highs_pt, lows_pt, closes_pt, vols, amts, brk_levels, atr14, pre20,
+        0, EntryModeSpec("A", "A", "chase_open", max_wait=1), horizon=3, profit_take=0.15, stop_loss=-0.15,
+    )
+    assert st_gap == "filled" and res_gap is not None
+    assert np.isclose(res_gap["gross_return"], 0.15, atol=1e-9)
+    assert res_gap["full_window_status"] == "gap_after_exit"
+
+    # 1b) Series truncated right after PT hit on bar 1 -> MUST keep filled with partial_after_exit.
+    st_tr, res_tr = _simulate_single_entry(
+        code_id[:2], sidx[:2], opens_pt[:2], highs_pt[:2], lows_pt[:2], closes_pt[:2],
+        vols[:2], amts[:2], brk_levels[:2], atr14[:2], pre20[:2],
+        0, EntryModeSpec("A", "A", "chase_open", max_wait=1), horizon=3, profit_take=0.15, stop_loss=-0.15,
+    )
+    assert st_tr == "filled" and res_tr is not None
+    assert np.isclose(res_tr["gross_return"], 0.15, atol=1e-9)
+    assert res_tr["full_window_status"] == "partial_after_exit"
+
+    # 1c) Gap BEFORE any exit (day 1 did NOT hit PT/SL, day 2 missing) -> MUST return gap_or_bad.
+    opens_no = opens.copy()
+    highs_no = highs.copy()
+    lows_no = lows.copy()
+    closes_no = closes.copy()
+    opens_no[1], highs_no[1], lows_no[1], closes_no[1] = 10.0, 10.5, 9.8, 10.2
+    st_pre, _ = _simulate_single_entry(
+        code_id, sidx_gap, opens_no, highs_no, lows_no, closes_no, vols, amts, brk_levels, atr14, pre20,
+        0, EntryModeSpec("A", "A", "chase_open", max_wait=1), horizon=3, profit_take=0.15, stop_loss=-0.15,
+    )
+    assert st_pre == "gap_or_bad"
+
+    # 2) Heavy-volume down day after dry-up retest that ALSO closes below support_floor (9.80) ->
+    #    MUST return cancelled_support_break AND set diag['hv_down_after_retest'] = True!
+    reclaim_spec = EntryModeSpec("C", "C", "dryup_reclaim", max_wait=8)
+    opens_sb = opens.copy()
+    highs_sb = highs.copy()
+    lows_sb = lows.copy()
+    closes_sb = closes.copy()
+    vols_sb = vols.copy()
+    opens_sb[3], highs_sb[3], lows_sb[3], closes_sb[3] = 10.05, 10.10, 9.10, 9.20
+    vols_sb[3] = 2500.0  # > 1.5 * pre20 (1500) and close (9.20) < prev_close (10.05) AND < support_floor (9.80)
+    st_sb, payload_sb, diag_sb = _simulate_single_entry(
+        code_id, sidx, opens_sb, highs_sb, lows_sb, closes_sb, vols_sb, amts, brk_levels, atr14, pre20,
+        0, reclaim_spec, horizon=3, profit_take=0.15, stop_loss=-0.15, return_diag=True,
+    )
+    assert st_sb == "cancelled_support_break" and payload_sb is None
+    assert diag_sb["retest_seen"] is True
+    assert diag_sb["hv_down_after_retest"] is True
+
+    # 3) Zero-volume days must be excluded from vol_mean_20_prev (6 zeros in prev 20 -> only 14 positive < 15 -> NaN!).
+    n = 25
+    cid_v = np.zeros(n, dtype="int32")
+    si_v = np.arange(n, dtype="int64")
+    o_v = np.full(n, 10.0)
+    h_v = np.full(n, 10.5)
+    l_v = np.full(n, 9.5)
+    c_v = np.full(n, 10.0)
+    v_arr = np.full(n, 1000.0)
+    for k in range(6):
+        v_arr[k] = 0.0
+    _, vol_ma20 = _compute_causal_structural_arrays(cid_v, si_v, h_v, l_v, c_v, v_arr, opens=o_v)
+    assert np.isnan(vol_ma20[20]), f"Expected NaN vol_ma20 with 6 zero-vol days (14/20 positive), got {vol_ma20[20]}"
+    assert np.isclose(vol_ma20[21], 1000.0, atol=1e-9), "Once 15/20 prev bars are positive, mean must ignore zeros"
+
+

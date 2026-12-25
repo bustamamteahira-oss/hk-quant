@@ -200,16 +200,16 @@
 | **`full_window_status`** | 整个观察窗口连续性状态：`complete` / `gap_after_exit` / `bad_bar_after_exit` / `gap_in_window` / `bad_bar_in_window` / `open_partial` / `partial_after_exit` / `incomplete` / `not_evaluated`；退出后遇缺口/零量/坏 K 即截断 `full_contiguous`，不再静默拼入完整窗口统计 |
 | **自定义卖出/验证目标（如 `5% / 5天`）** | 调用 `POST /api/custom-eval`，基于本地 Parquet 日线即时重算**已选定股票池**在任意目标涨幅（`0.5%~500%`）、观察天数（`1~120`）与止损下的表现——**不改变入选的股票池，也不改动磁盘原台账** |
 
-### 6.3 突破回踩确认研究报告（`hkrocket pullback-study` v2.2）
+### 6.3 突破回踩确认研究报告（`hkrocket pullback-study` v2.3）
 | 指标 / 模式 | 白话解释 |
 | --- | --- |
 | **`A/B/C/D/E` 同队列对照** | 在**完全相同**的 `(rule, split)` 原始信号集合上对比：`A` 次日开盘追高、`B` 突破位限价回踩（保守/基准为 **`assumed_fill_sensitivity_range` 假设成交敏感性区间**；乐观档 `trig_px > limit_px` 单独标为 **`assumed_fill_proxy_above_limit` 接近限价代理成交，非实际限价成交率**）、`C` **缩量回踩突破位 + 止跌收复关键位 + 次日开盘价入场**（高开超 `+3%`、低开跌破支撑或跌破突破位均取消；`C_struct` 止损 `<1%` 直接取消不退回宽止损）、`D` 缩量未确认 + **次日开盘价入场**（消融对照，无收盘前视）、`E` 跌破支撑失效 + 次日开盘反例 |
-| **`valid_observation_n` / `data_missing_rate`** | 有效观察分母（排除缺口、坏 K 线、缺少突破位/ATR/前 20 日量基准/成交额等未知样本）；ATR 要求完整正 OHLC（`low ≤ O/C ≤ high`）且至少 `10/14` 个有效 TR，前 20 日均量要求至少 `15/20` 个有效成交量；数据缺失不再被混入成交率分母或记为 `0%` |
+| **`valid_observation_n` / `data_missing_rate`** | 有效观察分母（排除**退出前**缺口、坏 K 线、缺少突破位/ATR/前 20 日量基准/成交额等未知样本）；ATR 要求完整正 OHLC（`low ≤ O/C ≤ high`）且至少 `10/14` 个有效 TR，前 20 日均量要求至少 `15/20` 个有效**正成交量**（排除零成交/停牌日）；数据缺失不再被混入成交率分母或记为 `0%` |
 | **`fill_rate_valid`（有效成交率）** | 有效观察样本中实际触发入场的比例（B 组乐观档为接近限价代理成交，不可与 A/C/D/E 次日开盘执行率直接等同） |
 | **`cancelled_n`（含细项）** | 合计取消数（有效跌破支撑 `cancel_support_n` / 确认次日高开 `>3%` `cancel_chase_n` / 低开跌破支撑 `cancel_below_support_n` / 低开失守突破位 `cancel_lost_reclaim_n` / 结构止损过紧或无效 `cancel_struct_stop_n`） |
 | **`opportunity_adjusted_event_mean`（事件均值）** | 在 `valid_observation_n` 分母下将有效未成交/取消记为 `0%` 的每信号机会均值——**不是受资金容量、持仓重叠约束的组合收益率** |
-| **`mae_until_exit_med` / `exit_day_ambig_rate` / `full_window_complete_rate`** | 仅含退出日前完整 K 线极值+确认退出价的回撤中位数（与 `mae_full_window_med` 分列）、退出当日日内路径不确定占比、以及完整无缺口观察窗口占比 |
-| **`hv_down_after_retest_rate_all_retests` / `*_filled`** | 主口径统计**全部有效回踩**（含未成交/取消，分母 `retest_seen_n`）后出现放量下跌但未破支撑的占比；`*_filled` 单独保留已成交条件口径 |
+| **`mae_until_exit_med` / `exit_day_ambig_rate` / `full_window_complete_rate`** | 仅含退出日前完整 K 线极值+确认退出价的回撤中位数（与 `mae_full_window_med` 分列）、退出当日日内路径不确定占比、以及完整无缺口观察窗口占比（已干净退出后遇缺口/截断会**保留成交记录**并标记 `gap_after_exit` / `partial_after_exit` / `bad_bar_after_exit`） |
+| **`hv_down_after_retest_rate_all_retests` / `*_filled`** | 主口径统计**全部有效回踩**（含放量跌破支撑取消与最终未收复，分母 `retest_seen_n`）后出现放量下跌的占比；`*_filled` 单独保留已成交条件口径 |
 
 ---
 

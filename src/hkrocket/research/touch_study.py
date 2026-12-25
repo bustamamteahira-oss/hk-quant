@@ -563,8 +563,9 @@ def run_touch_study(
     cell_best_lift = np.full((n_h, n_y), -np.inf, dtype="float64")
 
     # Track per-(h, y) top candidates in both ALL and liquid (z >= 1M HKD) buckets (Train-only!).
-    top_all_by_cell: dict[tuple[int, int], list[tuple[float, float, int, int, float]]] = {}
-    top_liq_by_cell: dict[tuple[int, int], list[tuple[float, float, int, int, float]]] = {}
+    top_all_by_cell: dict[tuple[int, int], list[tuple[float, float, int, int, float, str]]] = {}
+    top_liq_by_cell: dict[tuple[int, int], list[tuple[float, float, int, int, float, str]]] = {}
+    stage1_scope_counts: dict[str, int] = {"matched_raw": 0, "wide_fallback": 0, "unavailable": 0}
     param_stats: dict[tuple[str, str], list[float]] = {}  # [trials, sum_excess, pos_excess_cnt]
 
     keep_pool = max(per_xy_top * 3, 12)
@@ -594,11 +595,12 @@ def run_touch_study(
             hits = (v_h[:, None] >= y_arr[None, :]).sum(axis=0).astype("float64")
             rates = hits / n_h_v
             # Atomic baseline population selection: NEVER mix matched mean with wide n!
-            b_row, nb_v, exc, z_row, _ = _select_stage1_baseline_and_se(
+            b_row, nb_v, exc, z_row, s1_scope = _select_stage1_baseline_and_se(
                 hits, rates, n_h_v,
                 mbase_raw_tr[z_i, a_i, h_i], int(mbase_raw_tr_n[z_i, a_i, h_i]),
                 base_tr[h_i], int(base_tr_n[h_i]),
             )
+            stage1_scope_counts[s1_scope] = stage1_scope_counts.get(s1_scope, 0) + 1
             lifts = np.divide(rates, b_row, out=np.full_like(rates, np.nan), where=np.isfinite(b_row) & (b_row > 0))
 
             for y_i in range(n_y):
@@ -623,7 +625,7 @@ def run_touch_study(
                     s_pos_acc += 1
                 s_cells += 1
 
-                cand = (ex, zs, s_i, n_h_v, hr)
+                cand = (ex, zs, s_i, n_h_v, hr, s1_scope)
                 key = (h_i, y_i)
                 lst = top_all_by_cell.setdefault(key, [])
                 if len(lst) < keep_pool or cand[0] > lst[-1][0]:
@@ -666,7 +668,14 @@ def run_touch_study(
         dedup_cache[ck] = res
         return res
 
-    def _eval_stage2(source_tag: str, scfg: dict[str, Any], h_i: int, y_i: int) -> dict[str, Any]:
+    def _eval_stage2(
+        source_tag: str,
+        scfg: dict[str, Any],
+        h_i: int,
+        y_i: int,
+        *,
+        stage1_baseline_scope: str = "anchor_stage2_only",
+    ) -> dict[str, Any]:
         h = horizons[h_i]
         y = float(targets[y_i])
         z_i = _z_idx_for_cfg(scfg)
@@ -684,20 +693,41 @@ def run_touch_study(
         va_s = _split_touch_metrics(va_m, mh_col, mc_col, ml_col, er_col, y, float(base_va[h_i, y_i]))
         te_s = _split_touch_metrics(te_m, mh_col, mc_col, ml_col, er_col, y, float(base_te[h_i, y_i]))
 
-        # Exact (z_hkd, active_days_min) cooldown-deduplicated matched baselines per split.
-        mb_tr = float(mbase_tr[z_i, a_i, h_i, y_i]) if np.isfinite(mbase_tr[z_i, a_i, h_i, y_i]) else float(base_tr[h_i, y_i])
-        mb_va = float(mbase_va[z_i, a_i, h_i, y_i]) if np.isfinite(mbase_va[z_i, a_i, h_i, y_i]) else float(base_va[h_i, y_i])
-        mb_te = float(mbase_te[z_i, a_i, h_i, y_i]) if np.isfinite(mbase_te[z_i, a_i, h_i, y_i]) else float(base_te[h_i, y_i])
-        tr_mexc = (tr_s["hit_rate"] - mb_tr) if np.isfinite(tr_s["hit_rate"]) and np.isfinite(mb_tr) else np.nan
-        va_mexc = (va_s["hit_rate"] - mb_va) if np.isfinite(va_s["hit_rate"]) and np.isfinite(mb_va) else np.nan
-        te_mexc = (te_s["hit_rate"] - mb_te) if np.isfinite(te_s["hit_rate"]) and np.isfinite(mb_te) else np.nan
-        te_mlift = (te_s["hit_rate"] / mb_te) if (np.isfinite(te_s["hit_rate"]) and np.isfinite(mb_te) and mb_te > 0) else np.nan
+        # STRICT atomic matched (z_hkd, active_days_min) cooldown-deduplicated baselines per split.
+        # NEVER silently fall back to wide baseline while keeping matched column names or matched n!
+        nb_tr = int(mbase_tr_n[z_i, a_i, h_i])
+        nb_va = int(mbase_va_n[z_i, a_i, h_i])
+        nb_te = int(mbase_te_n[z_i, a_i, h_i])
+        raw_mb_tr = float(mbase_tr[z_i, a_i, h_i, y_i])
+        raw_mb_va = float(mbase_va[z_i, a_i, h_i, y_i])
+        raw_mb_te = float(mbase_te[z_i, a_i, h_i, y_i])
+
+        if np.isfinite(raw_mb_tr) and nb_tr >= 2:
+            mb_tr, scope_tr = raw_mb_tr, "matched"
+        else:
+            mb_tr, scope_tr = np.nan, "unavailable"
+        if np.isfinite(raw_mb_va) and nb_va >= 2:
+            mb_va, scope_va = raw_mb_va, "matched"
+        else:
+            mb_va, scope_va = np.nan, "unavailable"
+        if np.isfinite(raw_mb_te) and nb_te >= 2:
+            mb_te, scope_te = raw_mb_te, "matched"
+        else:
+            mb_te, scope_te = np.nan, "unavailable"
+
+        tr_mexc = (tr_s["hit_rate"] - mb_tr) if (scope_tr == "matched" and np.isfinite(tr_s["hit_rate"])) else np.nan
+        va_mexc = (va_s["hit_rate"] - mb_va) if (scope_va == "matched" and np.isfinite(va_s["hit_rate"])) else np.nan
+        te_mexc = (te_s["hit_rate"] - mb_te) if (scope_te == "matched" and np.isfinite(te_s["hit_rate"])) else np.nan
+        te_mlift = (te_s["hit_rate"] / mb_te) if (scope_te == "matched" and np.isfinite(te_s["hit_rate"]) and mb_te > 0) else np.nan
 
         # Exact-length paired circular moving-block bootstrap (requires >= 2 full blocks of declared block_len).
         bkey = (z_i, a_i, h_i)
         skey = (z_i, a_i, h_i, y_i)
         bl_h = max(5, int(h))
-        if n_te_days < 2 * bl_h:
+        if scope_te != "matched":
+            boot_se = boot_z = ci_lo = ci_hi = np.nan
+            test_ci_status = "unavailable_matched_baseline"
+        elif n_te_days < 2 * bl_h:
             boot_se = boot_z = ci_lo = ci_hi = np.nan
             test_ci_status = "insufficient_test_span"
         elif bkey in te_mbase_by_day_cnt and skey in te_mbase_by_day_sum:
@@ -746,27 +776,33 @@ def run_touch_study(
                 if float((mh_col[ym] >= y).mean()) > float((mh_col[yb] >= y).mean()):
                     yr_pos += 1
 
-        # STRICTLY Train+Val selection flags (ZERO Test leakage!).
-        nb_tr = int(mbase_tr_n[z_i, a_i, h_i])
+        # STRICTLY Train+Val matched-baseline selection flags (ZERO Test leakage, ZERO silent wide fallback!).
         ns_tr = int(tr_s["n"])
-        if ns_tr >= 2 and nb_tr >= 2 and np.isfinite(tr_s["hit_rate"]) and np.isfinite(mb_tr):
+        if scope_tr == "matched" and ns_tr >= 2 and nb_tr >= 2 and np.isfinite(tr_s["hit_rate"]):
             var_s = max(0.0, min(0.25, tr_s["hit_rate"] * (1.0 - tr_s["hit_rate"])))
             var_b = max(0.0, min(0.25, mb_tr * (1.0 - mb_tr)))
             tr_mz_denom = math.sqrt(var_s / float(ns_tr) + var_b / float(nb_tr))
         else:
             tr_mz_denom = np.nan
         tr_mz = float(tr_mexc / tr_mz_denom) if (np.isfinite(tr_mexc) and np.isfinite(tr_mz_denom) and tr_mz_denom > 1e-12) else np.nan
+        train_val_matched_ok = (scope_tr == "matched" and scope_va == "matched")
         train_val_pos_exc = bool(
-            np.isfinite(tr_mexc) and tr_mexc > 0
+            train_val_matched_ok
+            and np.isfinite(tr_mexc) and tr_mexc > 0
             and np.isfinite(va_mexc) and va_mexc > 0
         )
         all_pos_exc = bool(
             train_val_pos_exc
+            and scope_te == "matched"
             and np.isfinite(te_mexc) and te_mexc > 0
         )
-        passes_mt = bool(np.isfinite(tr_mz) and tr_mz >= z_bar)
+        passes_mt = bool(train_val_matched_ok and np.isfinite(tr_mz) and tr_mz >= z_bar)
         return {
             "source_tag": source_tag,
+            "stage1_baseline_scope": stage1_baseline_scope,
+            "baseline_scope_train": scope_tr,
+            "baseline_scope_val": scope_va,
+            "baseline_scope_test": scope_te,
             "xy_label": f"{h}d_+{int(round(y * 100))}%",
             "horizon": int(h),
             "target_y": float(y),
@@ -791,6 +827,7 @@ def run_touch_study(
             "train_hit_rate": tr_s["hit_rate"],
             "train_base_rate": tr_s["base_rate"],
             "train_matched_base_rate": mb_tr,
+            "train_matched_base_n": nb_tr if scope_tr == "matched" else 0,
             "train_excess_pp": tr_s["excess_pp"],
             "train_matched_excess_pp": tr_mexc,
             "train_lift": tr_s["lift"],
@@ -801,6 +838,7 @@ def run_touch_study(
             "val_hit_rate": va_s["hit_rate"],
             "val_base_rate": va_s["base_rate"],
             "val_matched_base_rate": mb_va,
+            "val_matched_base_n": nb_va if scope_va == "matched" else 0,
             "val_excess_pp": va_s["excess_pp"],
             "val_matched_excess_pp": va_mexc,
             "val_lift": va_s["lift"],
@@ -813,6 +851,7 @@ def run_touch_study(
             "test_clean_hit_rate": pq_te["clean_hit_rate"],
             "test_base_rate": te_s["base_rate"],
             "test_matched_base_rate": mb_te,
+            "test_matched_base_n": nb_te if scope_te == "matched" else 0,
             "test_excess_pp": te_s["excess_pp"],
             "test_matched_excess_pp": te_mexc,
             "test_lift": te_s["lift"],
@@ -838,7 +877,7 @@ def run_touch_study(
     for acfg in anchor_list:
         for h_i in range(n_h):
             for y_i in range(n_y):
-                row = _eval_stage2(str(acfg["anchor_name"]), acfg, h_i, y_i)
+                row = _eval_stage2(str(acfg["anchor_name"]), acfg, h_i, y_i, stage1_baseline_scope="anchor_stage2_only")
                 stage2_rows.append(row)
                 if acfg["anchor_name"] == "ANCHOR_G_DUAL_REGIME_RV6":
                     g_dual_by_xy[(h_i, y_i)] = row
@@ -858,32 +897,58 @@ def run_touch_study(
     for h_i in range(n_h):
         for y_i in range(n_y):
             key = (h_i, y_i)
-            chosen_sigs: list[int] = []
+            chosen_sigs: list[tuple[int, str]] = []
+            seen_s: set[int] = set()
             for bucket in (top_liq_by_cell.get(key, []), top_all_by_cell.get(key, [])):
                 added = 0
-                for _, _, s_i, _, _ in bucket:
-                    if s_i in chosen_sigs:
+                for _, _, s_i, _, _, s1_scope in bucket:
+                    if s_i in seen_s:
                         continue
-                    chosen_sigs.append(s_i)
+                    seen_s.add(s_i)
+                    chosen_sigs.append((s_i, s1_scope))
                     added += 1
                     if added >= per_xy_top:
                         break
-            cell_rows = [_eval_stage2("mc_discovered", sig_configs[s_i], h_i, y_i) for s_i in chosen_sigs]
+            cell_rows = [
+                _eval_stage2("mc_discovered", sig_configs[s_i], h_i, y_i, stage1_baseline_scope=s1_scope)
+                for s_i, s1_scope in chosen_sigs
+            ]
             stage2_rows.extend(cell_rows)
 
             valid_liq = [
                 r for r in cell_rows
-                if r["liquidity_tier"] == "liquid_1m+" and r["train_val_pos_excess"] and r["passes_mt_bar"] and r["val_n"] >= 20
+                if (
+                    r["liquidity_tier"] == "liquid_1m+"
+                    and r["baseline_scope_train"] == "matched"
+                    and r["baseline_scope_val"] == "matched"
+                    and r["train_val_pos_excess"]
+                    and r["passes_mt_bar"]
+                    and r["val_n"] >= 20
+                )
             ]
             if not valid_liq:
-                valid_liq = [r for r in cell_rows if r["liquidity_tier"] == "liquid_1m+" and r["val_n"] >= 10]
+                valid_liq = [
+                    r for r in cell_rows
+                    if (
+                        r["liquidity_tier"] == "liquid_1m+"
+                        and r["baseline_scope_train"] == "matched"
+                        and r["baseline_scope_val"] == "matched"
+                        and r["val_n"] >= 10
+                    )
+                ]
             if valid_liq:
                 valid_liq.sort(key=_tv_rank_key, reverse=True)
                 best_liq_by_xy.append(valid_liq[0])
 
             valid_all = [
                 r for r in cell_rows
-                if r["train_val_pos_excess"] and r["passes_mt_bar"] and r["val_n"] >= 20
+                if (
+                    r["baseline_scope_train"] == "matched"
+                    and r["baseline_scope_val"] == "matched"
+                    and r["train_val_pos_excess"]
+                    and r["passes_mt_bar"]
+                    and r["val_n"] >= 20
+                )
             ]
             if valid_all:
                 valid_all.sort(key=_tv_rank_key, reverse=True)
@@ -976,7 +1041,17 @@ def run_touch_study(
         and r["train_val_pos_excess"] and r["passes_mt_bar"]
     ]
     robust_liq_cnt = len(robust_liq_rows)
-    test_confirmed_cnt = sum(1 for r in robust_liq_rows if np.isfinite(r["test_matched_excess_pp"]) and r["test_matched_excess_pp"] > 0)
+    test_confirmed_cnt = sum(
+        1 for r in robust_liq_rows
+        if r["baseline_scope_test"] == "matched" and np.isfinite(r["test_matched_excess_pp"]) and r["test_matched_excess_pp"] > 0
+    )
+    stage2_scope_counts = {
+        sp: {
+            "matched": sum(1 for r in stage2_rows if r[f"baseline_scope_{sp}"] == "matched"),
+            "unavailable": sum(1 for r in stage2_rows if r[f"baseline_scope_{sp}"] == "unavailable"),
+        }
+        for sp in ("train", "val", "test")
+    }
     summary = {
         "dataset_version": bname,
         "policy_version": policy_ver,
@@ -991,7 +1066,9 @@ def run_touch_study(
         "n_trials_evaluated": int(n_trials_eval),
         "bonferroni_z_bar": round(z_bar, 4),
         "bonferroni_method": "heuristic_two_sided_bonferroni_alpha_0.05",
-        "baseline_scope": "exact_z_hkd_active_days_cooldown_deduped",
+        "baseline_scope": "exact_z_hkd_active_days_cooldown_deduped_no_silent_fallback",
+        "stage1_baseline_scope_counts": stage1_scope_counts,
+        "stage2_baseline_scope_counts": stage2_scope_counts,
         "t_stat_method": "stage1_overlap_complement_stage2_welch_heuristic",
         "ci_method": "paired_moving_block_bootstrap_exact_length",
         "n_boot": int(n_boot),
@@ -1044,9 +1121,10 @@ def run_touch_study(
         "",
         f"- 数据包：`{bname}` (`{policy_ver}` / `{summary['code_commit']}`) | 耗时：**{elapsed}s** | 种子：`{seed}`",
         f"- 规模：**{len(sig_configs):,}** 组信号 × **{n_h}** 个周期 `x` × **{n_y}** 个目标 `y` = **{n_trials_total:,}** 组（**第一阶段已去重**，训练集 ≥`{min_train_signals}` 实际评估：**{n_trials_eval:,}**）",
+        f"- 基准来源统计（禁止静默混拼或逐切分回退）：Stage 1 `(signal, horizon)` = `matched_raw:{stage1_scope_counts.get('matched_raw', 0)}` / `wide_fallback:{stage1_scope_counts.get('wide_fallback', 0)}` / `unavailable:{stage1_scope_counts.get('unavailable', 0)}`；Stage 2 `matched` 覆盖 `train:{stage2_scope_counts['train']['matched']}` / `val:{stage2_scope_counts['val']['matched']}` / `test:{stage2_scope_counts['test']['matched']}`",
         f"- 入场口径：`strict_t1_only={bool(strict_t1_only)}`（排除延迟复牌入场：`{summary['delayed_resume_excluded_count']:,}` 行）",
         f"- 时间切分（严格净化 Purge + **仅用 Train/Val 选优，Test 只跑一次**）：训练截止 `{train_end}` | 验证 `{val_start} ~ {val_end}` | **留出测试 `{test_start}+`**",
-        f"- 统计口径：Stage 2 采用**同 `(z_hkd, active_days_min)` 且同冷却去重**匹配基准（Welch SE 启发式筛查）+ 双侧 Bonferroni (`α=0.05`) `z_bar = {z_bar:.2f}`（**非形式化 FWER=5% 保证**）+ 测试段**精确截断配对移动区块 Bootstrap 95% CI**（`n_boot={n_boot}`）",
+        f"- 统计口径：Stage 2 严格要求同 `(z_hkd, active_days_min)` 且同冷却去重匹配基准（缺失即 `unavailable`，不再静默回退宽基准）；Welch SE 仅作启发式初筛，双侧 Bonferroni (`α=0.05`) `z_bar = {z_bar:.2f}`（**非形式化 FWER=5% 保证**）+ 测试段**精确截断配对移动区块 Bootstrap 95% CI**（`n_boot={n_boot}`）",
         f"- Train/Val 选出的高流动性策略数：**{robust_liq_cnt}**（其中留出测试段匹配超额 > 0：**{test_confirmed_cnt}**）",
         "- **重要提醒**：`曾摸到 +y%` **不是**保证能按 `+y%` 卖出的利润！结果不含佣金/印花税/滑点且存在退市幸存者偏差；请同时盯 **`匹配超额`**、**`日期分块 Bootstrap 95% CI`**、**`收盘触达`** 与 **`MAE 中位数/P10`**。",
         "",

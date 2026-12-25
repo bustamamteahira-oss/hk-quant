@@ -198,25 +198,46 @@ def test_touch_study_zero_test_leakage_and_dedup_parity(tmp_path: Path) -> None:
     assert sum_a["selection_scope"] == "train_val_only_holdout_clean"
     assert sum_a["stage1_deduped"] is True
     assert sum_a["bonferroni_method"] == "heuristic_two_sided_bonferroni_alpha_0.05"
-    assert sum_a["baseline_scope"] == "exact_z_hkd_active_days_cooldown_deduped"
+    assert sum_a["baseline_scope"] == "exact_z_hkd_active_days_cooldown_deduped_no_silent_fallback"
     assert sum_a["t_stat_method"] == "stage1_overlap_complement_stage2_welch_heuristic"
     assert sum_a["ci_method"] == "paired_moving_block_bootstrap_exact_length"
     assert sum_a["strict_t1_only"] is True
     assert sum_a["n_boot"] == 2000
     assert "robust_liquid_test_positive_count" in sum_a
+    assert {"matched_raw", "wide_fallback", "unavailable"}.issubset(sum_a["stage1_baseline_scope_counts"])
+    assert set(sum_a["stage2_baseline_scope_counts"]) == {"train", "val", "test"}
 
     # Mutating Test labels MUST NOT change which rules are selected or their ranking!
     top_a = pd.read_csv(out_a / "touch_top_strategies.csv")
     top_b = pd.read_csv(out_b / "touch_top_strategies.csv")
     cols_key = ["source_tag", "xy_label", "params_json"]
     assert top_a[cols_key].equals(top_b[cols_key])
-    for col in ("train_matched_base_rate", "train_matched_excess_pp", "test_matched_base_rate", "test_ci_lo", "test_ci_hi", "test_ci_status"):
+    for col in (
+        "stage1_baseline_scope", "baseline_scope_train", "baseline_scope_val", "baseline_scope_test",
+        "train_matched_base_rate", "train_matched_base_n", "train_matched_excess_pp",
+        "val_matched_base_n", "test_matched_base_rate", "test_matched_base_n",
+        "test_ci_lo", "test_ci_hi", "test_ci_status",
+    ):
         assert col in top_a.columns
+
+    # Strict no-silent-fallback invariants on Stage 2 rows.
+    te_unavail = top_a[top_a["baseline_scope_test"] == "unavailable"]
+    if not te_unavail.empty:
+        assert te_unavail["test_matched_base_rate"].isna().all()
+        assert te_unavail["test_matched_excess_pp"].isna().all()
+        assert (te_unavail["test_ci_status"] == "unavailable_matched_baseline").all()
+    tv_unavail = top_a[(top_a["baseline_scope_train"] != "matched") | (top_a["baseline_scope_val"] != "matched")]
+    if not tv_unavail.empty:
+        assert (~tv_unavail["passes_mt_bar"]).all()
+        assert (~tv_unavail["train_val_pos_excess"]).all()
+    assert "基准来源统计" in (out_a / "touch_report.md").read_text(encoding="utf-8")
 
     best_a = pd.read_csv(out_a / "touch_best_by_xy.csv")
     best_b = pd.read_csv(out_b / "touch_best_by_xy.csv")
     if not best_a.empty or not best_b.empty:
         assert best_a[["xy_label", "params_json"]].equals(best_b[["xy_label", "params_json"]])
+        assert (best_a["baseline_scope_train"] == "matched").all()
+        assert (best_a["baseline_scope_val"] == "matched").all()
     # Verify Stage 2 cooldown dedup actually reduced repeat daily counts compared to raw eligible rows.
     assert int(top_a["train_n"].max()) < len(panel_a)
 
@@ -271,3 +292,34 @@ def test_select_stage1_baseline_and_se_atomic_fallback() -> None:
     assert scope3 == "unavailable"
     assert nb_v3 == 0
     assert np.isnan(b_row3).all() and np.isnan(exc3).all() and np.isnan(z_row3).all()
+
+
+def test_touch_study_stage2_no_silent_wide_fallback_when_test_matched_missing(tmp_path: Path) -> None:
+    panel, sidx_to_date = _make_synthetic_panel(n_stocks=10, n_days=180)
+    # In the Test period (last 20%), reduce amount below 2M HKD so high-liquidity matched baselines are unavailable,
+    # while wide baseline (300k+) remains fully populated!
+    uniq_dates = sorted(panel["trade_date"].unique().tolist())
+    test_cutoff = uniq_dates[int(len(uniq_dates) * 0.80)]
+    te_mask = panel["trade_date"] >= test_cutoff
+    panel.loc[te_mask, "amount"] = 500_000.0
+    panel.loc[te_mask, "amount_median_20"] = 500_000.0
+
+    out_dir = tmp_path / "touch_no_fb"
+    run_touch_study(
+        tmp_path, output_dir=out_dir, n_signals=40, horizons=(3, 5), targets=(0.12, 0.20),
+        min_train_signals=5, per_xy_top=2, cooldown_sessions=10, seed=11,
+        _panel_override=panel, _sidx_to_date_override=sidx_to_date,
+    )
+    top_df = pd.read_csv(out_dir / "touch_top_strategies.csv")
+    high_z = top_df[top_df["z_hkd"] >= 1_000_000]
+    assert not high_z.empty
+    assert (high_z["baseline_scope_test"] == "unavailable").all()
+    assert high_z["test_matched_base_rate"].isna().all()
+    assert high_z["test_matched_excess_pp"].isna().all()
+    assert (high_z["test_matched_base_n"] == 0).all()
+    assert (high_z["test_ci_status"] == "unavailable_matched_baseline").all()
+    # Wide baseline must still remain populated separately for reference.
+    assert high_z["test_base_rate"].notna().all()
+    # all_pos_excess_splits MUST be False when Test matched baseline is unavailable!
+    assert (~high_z["all_pos_excess_splits"]).all()
+
