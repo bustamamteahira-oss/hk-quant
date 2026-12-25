@@ -20,8 +20,11 @@ jobs:
       - run: ruff check src tests scripts
       - run: pytest
       - run: |
-          bash -n scripts/run_full_local.sh
-          bash -n scripts/run_full_local.command
+          for s in scripts/*.sh scripts/*.command start_workbench.command; do
+            if [ -f "$s" ]; then
+              bash -n "$s"
+            fi
+          done
           python3 - <<'PY'
           import pathlib, re, sys
           patterns = [
@@ -33,8 +36,12 @@ jobs:
               (r";;&", ";;& case fallthrough"),
               (r"\bshopt\s+-s\s+globstar\b", "globstar"),
           ]
+          targets = sorted(pathlib.Path("scripts").glob("*.sh")) + sorted(pathlib.Path("scripts").glob("*.command"))
+          wb = pathlib.Path("start_workbench.command")
+          if wb.exists():
+              targets.append(wb)
           bad = []
-          for p in [pathlib.Path("scripts/run_full_local.sh"), pathlib.Path("scripts/run_full_local.command")]:
+          for p in targets:
               for i, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
                   stripped = line.lstrip()
                   if stripped.startswith("#"):
@@ -46,7 +53,35 @@ jobs:
               print("Bash 3.2 incompatibility detected:", file=sys.stderr)
               print("\n".join(bad), file=sys.stderr)
               sys.exit(1)
-          print("Bash 3.2 static guard OK")
+          print(f"Bash 3.2 static guard OK ({len(targets)} scripts)")
+          PY
+      - name: Check workbench JavaScript syntax
+        run: |
+          if command -v node >/dev/null 2>&1; then
+            node --check src/hkrocket/web/static/app.js
+          else
+            echo "::warning::node not installed; skipping app.js syntax check"
+            exit 1
+          fi
+      - name: Check docs and UI for local/personal paths
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+          pat = re.compile(r"file:///|/Users/|youzuyu|/home/antigravity")
+          files = [pathlib.Path("README.md"), pathlib.Path("src/hkrocket/web/static/index.html"), pathlib.Path("src/hkrocket/web/static/app.js")]
+          files.extend(sorted(pathlib.Path("docs").rglob("*.md")))
+          hits = []
+          for p in files:
+              if not p.exists():
+                  continue
+              for i, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+                  if pat.search(line):
+                      hits.append(f"{p}:{i}: {line}")
+          if hits:
+              print("Personal/local path found:", file=sys.stderr)
+              print("\n".join(hits), file=sys.stderr)
+              sys.exit(1)
+          print(f"Docs/UI path audit clean ({len(files)} files)")
           PY
 
   shell-macos:

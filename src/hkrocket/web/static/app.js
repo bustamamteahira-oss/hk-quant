@@ -1910,7 +1910,7 @@
 
     renderKpis("mcSummaryKpis", [
       { label: "理论 / 实际评估组合", val: s ? `${fmtInt(s.n_trials_total)} / ${fmtInt(s.n_trials_evaluated)}` : "—", sub: s ? `${fmtInt(s.n_signals)} 信号 × ${fmtInt(s.n_exits)} 退出` : "点击 Tab 08 启动挖掘" },
-      { label: "启发式 Bonferroni 门槛", val: s && isFiniteNum(s.bonferroni_z_bar) ? s.bonferroni_z_bar.toFixed(2) : "—", sub: "补集 SE 初筛 + 区块 Bootstrap" },
+      { label: "启发式 Bonferroni 门槛", val: s && isFiniteNum(s.bonferroni_z_bar) ? s.bonferroni_z_bar.toFixed(2) : "—", sub: "启发式初筛 + 精确截断区块 Bootstrap" },
       { label: "Train/Val 双正且过门槛", val: s ? String(s.robust_discovered_count ?? 0) : "—", sub: s ? `测段正超额 ${s.robust_test_positive_count ?? "—"} · 耗时 ${s.elapsed_seconds}s` : "仅用 Train/Val 排序选优" },
       { label: "测试留出段起点", val: s?.test_start_date || "—", sub: s ? `训练至 ${s.train_end_date}` : "严格净化 Purge" },
     ]);

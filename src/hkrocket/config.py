@@ -53,7 +53,7 @@ def completed_hk_date(
     from .calendar import HKEXCalendar
 
     cal = HKEXCalendar()
-    sessions = cal.sessions_in_range(cap - timedelta(days=30), cap)
+    sessions = cal.sessions_in_range(cap - timedelta(days=30), cap, allow_approx=False)
     if not sessions:
         raise RuntimeError(f"No authoritative XHKG trading sessions found in range [{cap - timedelta(days=30)}, {cap}]")
     return sessions[-1]

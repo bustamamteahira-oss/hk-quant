@@ -198,9 +198,11 @@ def test_touch_study_zero_test_leakage_and_dedup_parity(tmp_path: Path) -> None:
     assert sum_a["selection_scope"] == "train_val_only_holdout_clean"
     assert sum_a["stage1_deduped"] is True
     assert sum_a["bonferroni_method"] == "heuristic_two_sided_bonferroni_alpha_0.05"
-    assert sum_a["baseline_scope"] == "exact_z_hkd_threshold_all_eligible_sessions"
-    assert sum_a["t_stat_method"] == "overlap_adjusted_complement_se_heuristic"
-    assert sum_a["ci_method"] == "paired_moving_block_bootstrap"
+    assert sum_a["baseline_scope"] == "exact_z_hkd_active_days_cooldown_deduped"
+    assert sum_a["t_stat_method"] == "stage1_overlap_complement_stage2_welch_heuristic"
+    assert sum_a["ci_method"] == "paired_moving_block_bootstrap_exact_length"
+    assert sum_a["strict_t1_only"] is True
+    assert sum_a["n_boot"] == 2000
     assert "robust_liquid_test_positive_count" in sum_a
 
     # Mutating Test labels MUST NOT change which rules are selected or their ranking!
@@ -217,4 +219,21 @@ def test_touch_study_zero_test_leakage_and_dedup_parity(tmp_path: Path) -> None:
         assert best_a[["xy_label", "params_json"]].equals(best_b[["xy_label", "params_json"]])
     # Verify Stage 2 cooldown dedup actually reduced repeat daily counts compared to raw eligible rows.
     assert int(top_a["train_n"].max()) < len(panel_a)
+
+
+def test_touch_study_strict_t1_excludes_delayed_resume() -> None:
+    dates = [date(2025, 1, 2) + timedelta(days=i) for i in range(8)]
+    sidx_to_date = {i: d for i, d in enumerate(dates)}
+    # Signal bar 0 followed by 2-session halt (next traded bar is session_index=3, gap=3).
+    panel = pd.DataFrame([
+        {"stock_code": "00001", "session_index": 0, "trade_date": dates[0], "tr_open": 1.0, "tr_high": 1.05, "tr_low": 0.95, "tr_close": 1.0, "volume": 1000.0},
+        {"stock_code": "00001", "session_index": 3, "trade_date": dates[3], "tr_open": 2.0, "tr_high": 2.4, "tr_low": 1.9, "tr_close": 2.3, "volume": 1000.0},
+        {"stock_code": "00001", "session_index": 4, "trade_date": dates[4], "tr_open": 2.3, "tr_high": 2.5, "tr_low": 2.2, "tr_close": 2.4, "volume": 1000.0},
+    ])
+    elig = np.array([0], dtype=np.int64)
+    fwd_wide = _compute_forward_mfe_matrices(panel, sidx_to_date, (1,), elig, max_entry_session_gap=5)
+    assert bool(fwd_wide["delayed_resume_mask"][0]) is True
+    assert bool(fwd_wide["is_valid"][0, 0]) is True
+    fwd_strict = _compute_forward_mfe_matrices(panel, sidx_to_date, (1,), elig, max_entry_session_gap=1)
+    assert bool(fwd_strict["is_valid"][0, 0]) is False
 

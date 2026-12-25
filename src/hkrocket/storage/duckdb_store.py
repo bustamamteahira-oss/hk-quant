@@ -551,6 +551,7 @@ class DuckDBStore:
                 policy_version VARCHAR NOT NULL DEFAULT ''
             )
         """)
+        self._ensure_column("triple_barrier_labels", "entry_timing", "VARCHAR")
         self._ensure_column("daily_features", "source", "VARCHAR")
         self._ensure_column("daily_features", "adjustment_type", "VARCHAR")
         self._ensure_column("daily_features", "policy_version", "VARCHAR")
@@ -1451,7 +1452,7 @@ class DuckDBStore:
             else:
                 from ..calendar import HKEXCalendar
 
-                if not HKEXCalendar().sessions_in_range(gap_lo, gap_hi):
+                if not HKEXCalendar().sessions_in_range(gap_lo, gap_hi, allow_approx=False):
                     merged_req_start = min(old_start, new_req_start)
                     merged_req_end = max(old_end, new_req_end)
                 else:

@@ -193,20 +193,21 @@
 | **`5日` / `10日` / `30日` / `最新毛收益`** | 相对入场开盘价的阶段涨幅与最新浮盈/已结毛收益 |
 | **`在途浮盈`** | 所有持仓中（`open`）记录的当前平均未实现毛收益 |
 | **`盘口价差%`** | 人工台账里手动记录的 `(卖一价 − 买一价) / 中间价`，用来评估实盘真实冲击成本 |
-| **`mfe_until_exit` / `mae_until_exit`（及 `*_so_far`）** | **退出前**真实可确认的最大有利/不利波动（开盘跳空退出不计入当日盘后高低；退出后的行情不再污染持仓指标） |
-| **`mfe_full_window` / `mae_full_window`** | 整个观察窗口（含退出后）的极值参考，与持仓风险严格分离 |
-| **`exit_day_path_ambiguous`** | 退出当日若非开盘跳空且日内高低同时覆盖盈亏两侧，标注为“退出日内先后顺序不确定” |
-| **`entry_timing`** | 区分 **`next_session_entry`**（严格 T+1）、**`delayed_resume_entry`**（停牌数日后复牌入场）与 **`gap_entry`**（超间隔跳过） |
+| **`mfe_until_exit` / `mae_until_exit`（及 `*_so_far`）** | 仅含**退出日前完整 K 线极值 + 确认退出价**（开盘跳空退出不计当日盘后高低；日内触障退出**不再**混入退出日无法排序的高低极值；退出后的行情亦不再污染持仓指标） |
+| **`mfe_full_window` / `mae_full_window`** | 整个观察窗口（含退出当日极值与退出后行情）的参考值，与持仓风险严格分离 |
+| **`exit_day_path_ambiguous`** | 退出当日若非开盘跳空，且存在同日双触或退出当日极值超出已确认退出范围时标记为“退出日内先后顺序不确定” |
+| **`entry_timing`** | 区分 **`next_session_entry`**（严格 T+1）、**`delayed_resume_entry`**（停牌数日后复牌入场）与 **`gap_entry`**（超间隔跳过）；`touch-study` 与 `monte-carlo` 默认启用 `strict_t1_only=True` |
 | **自定义卖出/验证目标（如 `5% / 5天`）** | 调用 `POST /api/custom-eval`，基于本地 Parquet 日线即时重算**已选定股票池**在任意目标涨幅（`0.5%~500%`）、观察天数（`1~120`）与止损下的表现——**不改变入选的股票池，也不改动磁盘原台账** |
 
-### 6.3 突破回踩确认研究报告（`hkrocket pullback-study` v2）
+### 6.3 突破回踩确认研究报告（`hkrocket pullback-study` v2.1）
 | 指标 / 模式 | 白话解释 |
 | --- | --- |
-| **`A/B/C/D/E` 同队列对照** | 在**完全相同**的 `(rule, split)` 原始信号集合上对比：`A` 次日开盘追高、`B` 突破位限价回踩（含保守/基准/乐观 `assumed_fill` 三档）、`C` **缩量回踩突破位 + 止跌收复关键位 + 次日限价不追高（固定/结构止损）**、`D` 缩量未确认尾盘对照、`E` 跌破支撑失效反例 |
-| **`fill_rate`（成交率）** | 同队列信号中实际触发入场的比例（B 组为日线 OHLC 的 **`assumed_fill` 假设成交**，非盘口真实成交保证） |
-| **`cancel_support_n` / `cancel_chase_n`** | 因有效跌破突破支撑被取消 / 因确认次日高开超过 `+3%` 放弃追高的信号数 |
-| **`opportunity_adjusted_mean`（事件均值）** | 把未成交/取消记为 `0%` 的每信号机会均值——**不是受资金容量、持仓重叠约束的组合收益率** |
-| **`mae_until_exit_med` / `exit_day_ambig_rate`** | 退出前持仓最大回撤中位数（与 `mae_full_window_med` 分列）以及退出当日日内路径不确定占比 |
+| **`A/B/C/D/E` 同队列对照** | 在**完全相同**的 `(rule, split)` 原始信号集合上对比：`A` 次日开盘追高、`B` 突破位限价回踩（**假设成交敏感性区间**，分保守/基准/乐观三档，无盘口排队数据）、`C` **缩量回踩突破位 + 止跌收复关键位 + 次日开盘价入场**（高开超 `+3%`、低开跌破支撑或跌破突破位均取消；`C_struct` 止损 `<1%` 直接取消不退回宽止损）、`D` 缩量未确认 + **次日开盘价入场**（消融对照，无收盘前视）、`E` 跌破支撑失效 + 次日开盘反例 |
+| **`valid_observation_n` / `data_missing_rate`** | 有效观察分母（排除缺口、坏 K 线、缺少突破位/ATR/前 20 日量基准/成交额等未知样本）；数据缺失不再被混入成交率分母或记为 `0%` |
+| **`fill_rate_valid`（有效成交率）** | 有效观察样本中实际触发入场的比例（B 组为日线 OHLC 的 **`assumed_fill_sensitivity_range` 假设成交敏感性区间**，不可与 A/C/D/E 次日开盘执行率直接等同） |
+| **`cancelled_n`（含细项）** | 合计取消数（有效跌破支撑 `cancel_support_n` / 确认次日高开 `>3%` `cancel_chase_n` / 低开跌破支撑 `cancel_below_support_n` / 低开失守突破位 `cancel_lost_reclaim_n` / 结构止损过紧或无效 `cancel_struct_stop_n`） |
+| **`opportunity_adjusted_event_mean`（事件均值）** | 在 `valid_observation_n` 分母下将有效未成交/取消记为 `0%` 的每信号机会均值——**不是受资金容量、持仓重叠约束的组合收益率** |
+| **`mae_until_exit_med` / `exit_day_ambig_rate` / `hv_down_after_retest_rate`** | 仅含退出日前完整 K 线极值+确认退出价的回撤中位数（与 `mae_full_window_med` 分列）、退出当日日内路径不确定占比、以及首次缩量回踩后出现放量下跌但未破支撑的占比 |
 
 ---
 

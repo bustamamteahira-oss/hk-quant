@@ -122,10 +122,13 @@ def test_run_monte_carlo_search_end_to_end(tmp_path: Path) -> None:
     expected_z = NormalDist().inv_cdf(1.0 - tail)
     assert res["bonferroni_z_bar"] == pytest.approx(round(expected_z, 4), abs=1e-3)
     assert res["bonferroni_method"] == "heuristic_two_sided_bonferroni_alpha_0.05"
+    assert res["baseline_scope"] == "stage1_wide_300k_act8_stage2_matched_z_hkd_active_days_cooldown_deduped"
     assert res["selection_scope"] == "train_val_only_holdout_clean"
     assert res["stage1_deduped"] is True
+    assert res["strict_t1_only"] is True
+    assert res["n_boot"] == 2000
     assert res["t_stat_method"] == "overlap_adjusted_complement_se_heuristic"
-    assert res["ci_method"] == "paired_moving_block_bootstrap"
+    assert res["ci_method"] == "paired_moving_block_bootstrap_exact_length"
     assert res["train_end_date"] < res["val_start_date"] <= res["val_end_date"] < res["test_start_date"]
 
     for fn in ("mc_top_strategies.csv", "mc_exit_frontier.csv", "mc_feature_importance.csv", "mc_summary.json", "mc_report.md"):
@@ -133,7 +136,11 @@ def test_run_monte_carlo_search_end_to_end(tmp_path: Path) -> None:
 
     top_df = pd.read_csv(out_dir / "mc_top_strategies.csv")
     assert not top_df.empty
-    assert {"train_val_pos_splits", "test_boot_se", "test_ci_lo", "test_ci_hi"}.issubset(top_df.columns)
+    assert {
+        "train_val_pos_splits", "test_boot_se", "test_ci_lo", "test_ci_hi",
+        "train_matched_baseline_gross", "test_matched_baseline_gross",
+        "test_matched_excess_gross", "test_matched_ci_lo", "test_matched_ci_hi",
+    }.issubset(top_df.columns)
     tags = set(top_df["source_tag"])
     for a in ANCHOR_CONFIGS:
         assert a["anchor_name"] in tags
@@ -149,6 +156,35 @@ def test_run_monte_carlo_search_end_to_end(tmp_path: Path) -> None:
 
     meta = json.loads((out_dir / "mc_summary.json").read_text(encoding="utf-8"))
     assert meta["n_trials_total"] == 1200
+
+
+def test_paired_mbb_exact_length_truncation() -> None:
+    from hkrocket.research.monte_carlo import _paired_moving_block_bootstrap_diff
+
+    # n_d=25 is NOT divisible by block_len=10 (2*10 + 5): verify distribution matches explicit slice-to-n_d draws!
+    n_d, bl, n_boot = 25, 10, 1500
+    rng = np.random.default_rng(123)
+    s_sum = rng.normal(0.02, 0.05, size=n_d)
+    s_cnt = np.ones(n_d, dtype="float64")
+    b_sum = rng.normal(0.00, 0.03, size=n_d)
+    b_cnt = np.ones(n_d, dtype="float64")
+    se, z, lo, hi = _paired_moving_block_bootstrap_diff(s_sum, s_cnt, b_sum, b_cnt, block_len=bl, n_boot=n_boot, seed=99)
+    assert np.isfinite(se) and np.isfinite(z) and lo < hi
+
+    # Brute-force reference: concatenate ceil(n_d/bl) circular blocks and slice [:n_d].
+    ref_rng = np.random.default_rng(99)
+    n_blk = 3
+    diffs = []
+    for _ in range(n_boot):
+        idx = np.concatenate([(st + np.arange(bl)) % n_d for st in ref_rng.integers(0, n_d, size=n_blk)])[:n_d]
+        assert len(idx) == n_d
+        diffs.append((s_sum[idx].sum() / s_cnt[idx].sum()) - (b_sum[idx].sum() / b_cnt[idx].sum()))
+    ref_se = float(np.std(diffs, ddof=1))
+    ref_lo, ref_hi = np.percentile(diffs, [2.5, 97.5])
+    # Same distribution (independent RNG draw order differs slightly): check close agreement within MC noise.
+    assert abs(se - ref_se) < 0.003
+    assert abs(lo - float(ref_lo)) < 0.01
+    assert abs(hi - float(ref_hi)) < 0.01
 
 
 def test_monte_carlo_cli_parser_and_run(tmp_path: Path) -> None:

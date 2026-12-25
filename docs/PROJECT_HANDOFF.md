@@ -252,11 +252,12 @@ UPDATE_DATA=1 SKIP_BARS=1 ./scripts/run_daily_monitor_local.sh  # 跳过 Tencent
 **已落地的全链路修复清单（2026-12-25）：**
 - **盘中未收盘日 K 截断**：`completed_hk_date()` 改为回退到最近一个已完成 `XHKG` 交易日；`fetch_and_store_one()` 在写入 DuckDB 前按 `trade_date <= req_end` 截断。
 - **纸面台账缺口结算与双版本溯源**：`_evaluate_ledger_row_forward()` 在障未结算前遇缺口/坏 K 立即返回 `suspended_or_gap_window` / `invalid_future_prices`（仅保留已提前干净结算的记录）；台账新增 `evaluation_dataset_version`、`evaluation_policy_version`、`evaluation_code_commit`、`evaluation_as_of_date`；摘要与 Tab 07 分列统计 `live_recorded` 与 `seeded_replay`。
-- **`touch_study.py` 与 `monte_carlo.py` 统计加固**：修正 `deduplicate_causal_mask(code_id, sidx, full_m)` 参数顺序；Stage 1 与 Stage 2 同步去重；全流程严格仅用 Train+Val 排序选优（Test 只跑一次）；已进一步升级至精确 `z_hkd` 门槛匹配基准、重叠修正补集 SE 与配对连续区块 Bootstrap 95% CI（见下方说明）。
-- **旧版 `features/price_volume.py` 统一 XHKG 日历**：重索引至连续 `XHKG` 交易日（或 `session_index`）后再算滞后收益与滚动窗口，避免跨越停牌日压缩时间尺度。
-- **新增无未来函数 `pullback-study` v2（真正回踩确认 + 同队列）**：支持 `A` 次日开盘追高、`B` 突破位限价回踩（保守/基准/乐观三档 `assumed_fill`）、`C` **缩量回踩突破位（对比突破日与前 20 日正常均量）+ 支撑不破 + 止跌收复关键位 + 次日限价不追高（固定/结构止损）**、`D` 缩量未确认对照、`E` 跌破支撑反例；全部模式共享完全相同的 `(rule, split)` 原始信号队列；`opportunity_adjusted_mean` 明确标注为**事件均值（未成交/取消=0%，非资金约束组合收益）**。
-- **退出截断与数据层加固（第二轮审计）**：`daily_monitor.py` 与 `pullback_study.py` 严格拆出 `mfe_until_exit` / `mae_until_exit` / `upper_hit_any_so_far`（退出即停，开盘跳空退出不含当日盘后高低）与 `full_window` 参考，并新增 `exit_day_path_ambiguous` 与 `entry_timing`；`reconcile.py` 移除宽松 OHLC fallback 且仅允许 HKEX 官方源使用 `nominal_close_outside_hl`；`triple_barrier.py`、`touch_study.py`、`daily_monitor.py` 与 `pullback_study.py` 统一拒绝未来窗口零成交量 K 线触发障碍；`config.py` 与 `price_volume.py` 改为日历异常 fail-closed。
-- **统计推断诚实化**：`touch_study.py` 改为精确 `z_hkd` 门槛匹配基准；`touch_study.py` 与 `monte_carlo.py` 统一使用扣除子集重叠后的补集 SE 作为启发式初筛（明确非形式化 FWER=5% 保证），测试段引入同步重抽样策略与基准的**配对连续区块 Bootstrap 95% CI**。
+- **`touch_study.py` 与 `monte_carlo.py` 统计加固**：修正 `deduplicate_causal_mask(code_id, sidx, full_m)` 参数顺序；Stage 1 与 Stage 2 同步去重；全流程严格仅用 Train+Val 排序选优（Test 只跑一次）；默认启用 `strict_t1_only=True`（并单独记录 `delayed_resume_excluded_count`）；基准升级为**同 `(z_hkd, active_days_min)` 且同冷却去重**的匹配基准，测试段采用**精确截断至原样本长度 `n_d`、默认 `n_boot=2000`** 的配对移动区块 Bootstrap 95% CI。
+- **旧版 `features/price_volume.py` 与关键日历路径 fail-closed**：重索引至连续 `XHKG` 交易日（或 `session_index`）后再算滞后收益与滚动窗口；`config.py`、`price_volume.py`、`reconcile.py`、`backfill.py` 与 `duckdb_store.py` 均显式使用 `allow_approx=False`，超出权威 `XHKG` 日历范围即报错而非静默回退 Mon–Fri 近似日历。
+- **新增无未来函数 `pullback-study` v2.1（严格回踩确认 + 同队列 + 有效分母）**：支持 `A` 次日开盘追高、`B` 突破位限价回踩（明确标注为 **`assumed_fill_sensitivity_range` 假设成交敏感性区间**）、`C` **缩量回踩突破位 + 支撑不破 + 止跌收复关键位 + 次日开盘价入场**（高开 `>+3%`、低开破支撑或失守突破位均取消；`C_struct` 止损 `<1%` 直接取消不退回宽止损）、`D` 缩量未确认 + **次日开盘价入场**（消除收盘前视）、`E` 跌破支撑反例；缺失突破位/ATR/前 20 日均量/成交额一律 fail-closed，成交率与事件均值分母严格采用 `valid_observation_n`；记录首次缩量回踩后放量下跌占比 `hv_down_after_retest_rate`。
+- **退出当日无污染 MAE/MFE 与数据层加固**：`daily_monitor.py` 与 `pullback_study.py` 的 `mfe_until_exit` / `mae_until_exit` / `upper_hit_any_so_far` 仅包含**退出日前完整 K 线极值 + 确认退出价**（开盘跳空退出不计盘后高低；日内触障退出不计无法排序的退出日高低极值），并同步加固 `daily_monitor._bar_is_valid`（含 `low <= O/C <= high`）；`triple_barrier.py` 新增 `entry_timing` 字段；`reconcile.py` 对 `hkex_daily_quotations` 名义行追加零成交量/零成交额或已确认 odd-lot-only 校验，非官方源仅在 `>=2` 源一致确认 `nominal_close_vs_trade_range` 时例外。
+- **统计推断诚实化**：Stage 1 在严格子集 `S ⊆ B` 下使用重叠修正补集 SE 做启发式初筛（明确非形式化 FWER=5% 保证）；Stage 2 针对各自独立冷却去重的匹配基准改用 Welch 双样本 SE 与精确截断配对移动区块 Bootstrap 95% CI。
+- **CI 覆盖补齐**：`.github/workflows/tests.yml` 已纳入全部 `scripts/*.sh`、`start_workbench.command` 的 `bash -n` 与 Bash 3.2 静态守卫、`node --check src/hkrocket/web/static/app.js` 及文档/UI 个人路径扫描。
 
 ---
 

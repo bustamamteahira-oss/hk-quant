@@ -96,11 +96,13 @@ def _paired_moving_block_bootstrap_diff(
     base_cnt_by_day: np.ndarray,
     *,
     block_len: int = 10,
-    n_boot: int = 300,
+    n_boot: int = 2000,
     seed: int = 42,
 ) -> tuple[float, float, float, float]:
     """Circular moving-block bootstrap resampling strategy AND baseline together across contiguous date blocks.
 
+    Each resample concatenates full length-``bl`` blocks plus a truncated tail block of length
+    ``n_d % bl`` so EVERY bootstrap series has exact length ``n_d`` (standard MBB truncation).
     Returns ``(se, z_stat, ci_lo, ci_hi)`` for ``mean(strategy) - mean(baseline)``.
     """
     n_d = len(strat_cnt_by_day)
@@ -110,9 +112,10 @@ def _paired_moving_block_bootstrap_diff(
         return (np.nan, np.nan, np.nan, np.nan)
     point_diff = float(strat_sum_by_day.sum() / tot_s) - float(base_sum_by_day.sum() / tot_b)
     bl = max(2, min(int(block_len), n_d))
-    n_blocks = int(math.ceil(n_d / float(bl)))
+    n_full = n_d // bl
+    rem = n_d % bl
 
-    # Precompute circular block sums for O(n_boot * n_blocks) vectorized resampling.
+    # Precompute circular block sums for O(n_boot * n_full) vectorized resampling with exact length n_d.
     pad = bl - 1
     s_sum_p = np.concatenate([strat_sum_by_day, strat_sum_by_day[:pad]])
     s_cnt_p = np.concatenate([strat_cnt_by_day, strat_cnt_by_day[:pad]])
@@ -124,17 +127,32 @@ def _paired_moving_block_bootstrap_diff(
     cs_bs = np.concatenate([[0.0], np.cumsum(b_sum_p)])
     cs_bc = np.concatenate([[0.0], np.cumsum(b_cnt_p)])
 
-    blk_ss = cs_ss[bl : bl + n_d] - cs_ss[:n_d]
-    blk_sc = cs_sc[bl : bl + n_d] - cs_sc[:n_d]
-    blk_bs = cs_bs[bl : bl + n_d] - cs_bs[:n_d]
-    blk_bc = cs_bc[bl : bl + n_d] - cs_bc[:n_d]
-
     rng = np.random.default_rng(seed)
-    starts = rng.integers(0, n_d, size=(n_boot, n_blocks))
-    boot_ss = blk_ss[starts].sum(axis=1)
-    boot_sc = blk_sc[starts].sum(axis=1)
-    boot_bs = blk_bs[starts].sum(axis=1)
-    boot_bc = blk_bc[starts].sum(axis=1)
+    boot_ss = np.zeros(n_boot, dtype="float64")
+    boot_sc = np.zeros(n_boot, dtype="float64")
+    boot_bs = np.zeros(n_boot, dtype="float64")
+    boot_bc = np.zeros(n_boot, dtype="float64")
+    if n_full > 0:
+        blk_ss = cs_ss[bl : bl + n_d] - cs_ss[:n_d]
+        blk_sc = cs_sc[bl : bl + n_d] - cs_sc[:n_d]
+        blk_bs = cs_bs[bl : bl + n_d] - cs_bs[:n_d]
+        blk_bc = cs_bc[bl : bl + n_d] - cs_bc[:n_d]
+        starts = rng.integers(0, n_d, size=(n_boot, n_full))
+        boot_ss += blk_ss[starts].sum(axis=1)
+        boot_sc += blk_sc[starts].sum(axis=1)
+        boot_bs += blk_bs[starts].sum(axis=1)
+        boot_bc += blk_bc[starts].sum(axis=1)
+    if rem > 0:
+        tail_ss = cs_ss[rem : rem + n_d] - cs_ss[:n_d]
+        tail_sc = cs_sc[rem : rem + n_d] - cs_sc[:n_d]
+        tail_bs = cs_bs[rem : rem + n_d] - cs_bs[:n_d]
+        tail_bc = cs_bc[rem : rem + n_d] - cs_bc[:n_d]
+        t_starts = rng.integers(0, n_d, size=n_boot)
+        boot_ss += tail_ss[t_starts]
+        boot_sc += tail_sc[t_starts]
+        boot_bs += tail_bs[t_starts]
+        boot_bc += tail_bc[t_starts]
+
     valid = (boot_sc > 0.0) & (boot_bc > 0.0)
     if valid.sum() < 5:
         return (np.nan, np.nan, np.nan, np.nan)
@@ -488,6 +506,8 @@ def run_monte_carlo_search(
     val_frac: float = 0.20,
     ca_proximity_sessions: int = 5,
     max_entry_session_gap: int = 5,
+    strict_t1_only: bool = True,
+    n_boot: int = 2000,
     _panel_override: pd.DataFrame | None = None,
     _sidx_to_date_override: dict[int, date] | None = None,
 ) -> dict[str, Any]:
@@ -497,7 +517,8 @@ def run_monte_carlo_search(
     split (subtracting the exact same-barrier baseline return).
     Stage 2 runs exact causal cooldown deduplication on the top diverse candidates plus
     named anchor strategies (`G`, `G+regime+rv6`, `F_CALM`, `D`) across purged Train /
-    Validation / Holdout Test splits and applies a Bonferroni/max-noise multiple-testing bar.
+    Validation / Holdout Test splits and reports both wide and ``(z_hkd, active_days_min)``
+    cooldown-deduplicated matched baselines alongside exact-length paired MBB 95% CIs.
     """
     t0 = time.perf_counter()
     if n_signals <= 0 or n_exits <= 0:
@@ -546,6 +567,15 @@ def run_monte_carlo_search(
     if n_elig == 0:
         raise ValueError("No eligible rows (active_days_20>=8, amount>=300k, raw_close>=0.10)")
 
+    # Count delayed-resume entries (1 < gap <= max_entry_session_gap) for strict T+1 stratification.
+    e_pos_el = elig_idx + 1
+    in_b_el = e_pos_el < n_rows
+    safe_e_el = np.where(in_b_el, e_pos_el, 0)
+    same_el = in_b_el & (code_id[safe_e_el] == code_id[elig_idx])
+    gap_el = np.where(same_el, sidx[safe_e_el] - sidx[elig_idx], -1)
+    delayed_resume_cnt = int((same_el & (gap_el > 1) & (gap_el <= max_entry_session_gap)).sum())
+    eff_max_entry_gap = 1 if strict_t1_only else max_entry_session_gap
+
     train_end, val_start, val_end, test_start, raw_tr, raw_va, raw_te = _make_chronological_splits(
         trade_dates, train_frac=train_frac, val_frac=val_frac,
     )
@@ -577,7 +607,7 @@ def run_monte_carlo_search(
             profit_take=pt,
             stop_loss=sl,
             eval_mask=elig_mask,
-            max_entry_session_gap=max_entry_session_gap,
+            max_entry_session_gap=eff_max_entry_gap,
             price_prefix="tr_",
             complete_status=STATUS_COMPLETE,
         )
@@ -738,11 +768,56 @@ def run_monte_carlo_search(
     for acfg in ANCHOR_CONFIGS:
         chosen_pairs.append((acfg["anchor_name"], acfg, anchor_e_idx))
 
-    # Stage 2: Exact causal cooldown deduplication + purged Train / Val / Test evaluation.
+    # Stage 2: Exact causal cooldown deduplication + purged Train / Val / Test evaluation
+    # against BOTH wide baseline AND (z_hkd, active_days_min) cooldown-deduplicated matched baseline.
     top_rows: list[dict[str, Any]] = []
     sig_dedup_cache: dict[str, np.ndarray] = {}
+    matched_dedup_cache: dict[tuple[int, int], np.ndarray] = {}
+    matched_stats_cache: dict[tuple[int, int, int], dict[str, Any]] = {}
     te_base_by_exit: dict[int, tuple[np.ndarray, np.ndarray]] = {}
     years_elig = years_full[elig_idx]
+
+    def _get_matched_base_dedup(z_val: int, act_min: int) -> np.ndarray:
+        key_za = (int(z_val), int(act_min))
+        cached = matched_dedup_cache.get(key_za)
+        if cached is not None:
+            return cached
+        bm = (
+            np.isfinite(fc_elig["amount"]) & (fc_elig["amount"] >= float(z_val))
+            & np.isfinite(fc_elig["active_days_20"]) & (fc_elig["active_days_20"] >= float(act_min))
+        )
+        b_dedup = np.zeros(n_elig, dtype=bool)
+        b_idx = _dedup_sorted_subset(code_elig, sidx_elig, np.flatnonzero(bm), cooldown_sessions)
+        b_dedup[b_idx] = True
+        matched_dedup_cache[key_za] = b_dedup
+        return b_dedup
+
+    def _get_matched_base_split(z_val: int, act_min: int, e_i: int) -> dict[str, Any]:
+        key_e = (int(z_val), int(act_min), int(e_i))
+        cached = matched_stats_cache.get(key_e)
+        if cached is not None:
+            return cached
+        b_dedup = _get_matched_base_dedup(z_val, act_min)
+        gret_e = ret_mat[:, e_i]
+        info: dict[str, Any] = {}
+        for sp_name, ok_mat in (("tr", tr_ok_mat), ("va", va_ok_mat), ("te", te_ok_mat)):
+            m = b_dedup & ok_mat[:, e_i] & np.isfinite(gret_e)
+            vals = gret_e[m].astype("float64")
+            info[f"{sp_name}_n"] = int(len(vals))
+            info[f"{sp_name}_mean"] = float(vals.mean()) if len(vals) > 0 else np.nan
+            info[f"{sp_name}_std"] = float(vals.std(ddof=1)) if len(vals) > 1 else np.nan
+        if n_te_days >= 5:
+            bm = b_dedup & te_ok_mat[:, e_i] & (te_day_id_elig >= 0) & np.isfinite(gret_e)
+            bd = te_day_id_elig[bm]
+            bv = gret_e[bm].astype("float64")
+            info["te_day_sum"] = np.bincount(bd, weights=bv, minlength=n_te_days)
+            info["te_day_cnt"] = np.bincount(bd, minlength=n_te_days).astype("float64")
+        else:
+            info["te_day_sum"] = None
+            info["te_day_cnt"] = None
+        matched_stats_cache[key_e] = info
+        return info
+
     for source_tag, scfg, e_i in chosen_pairs:
         cache_key = json.dumps({k: scfg[k] for k in SIGNAL_PARAM_SPACE}, sort_keys=True)
         dedup_elig = sig_dedup_cache.get(cache_key)
@@ -759,7 +834,7 @@ def run_monte_carlo_search(
             gret, oc, tr_mask_e, float(base_tr[e_i]),
             base_std=float(base_tr_std[e_i]), base_n=int(base_tr_n[e_i]),
         )
-        # Override Train t_stat_excess with overlap-adjusted disjoint-complement SE.
+        # Override Train t_stat_excess with overlap-adjusted disjoint-complement SE (strict subset S <= B_wide).
         if tr_s["n"] >= 2 and np.isfinite(tr_s["gross_mean"]) and np.isfinite(tr_s["excess_gross"]):
             tr_vals = gret[tr_mask_e & np.isfinite(gret) & (oc > 0)].astype("float64")
             tr_var = float(tr_vals.var(ddof=1)) if len(tr_vals) > 1 else np.nan
@@ -779,7 +854,14 @@ def run_monte_carlo_search(
             base_std=float(base_te_std[e_i]), base_n=int(base_te_n[e_i]),
         )
 
-        # Paired circular moving-block bootstrap CI on Holdout Test excess vs baseline.
+        # Matched (z_hkd, active_days_min) cooldown-deduplicated baseline (Welch SE + paired MBB CI).
+        mb = _get_matched_base_split(int(scfg["z_hkd"]), int(scfg["active_days_min"]), e_i)
+        tr_mb_mean, va_mb_mean, te_mb_mean = mb["tr_mean"], mb["va_mean"], mb["te_mean"]
+        tr_mexc = (tr_s["gross_mean"] - tr_mb_mean) if (np.isfinite(tr_s["gross_mean"]) and np.isfinite(tr_mb_mean)) else np.nan
+        va_mexc = (va_s["gross_mean"] - va_mb_mean) if (np.isfinite(va_s["gross_mean"]) and np.isfinite(va_mb_mean)) else np.nan
+        te_mexc = (te_s["gross_mean"] - te_mb_mean) if (np.isfinite(te_s["gross_mean"]) and np.isfinite(te_mb_mean)) else np.nan
+
+        # Exact-length paired circular moving-block bootstrap CI on Holdout Test excess vs wide & matched baselines.
         ecfg = exit_grid[e_i]
         if n_te_days >= 5:
             b_pair = te_base_by_exit.get(e_i)
@@ -795,16 +877,26 @@ def run_monte_carlo_search(
             sm = te_mask_e & (te_day_id_elig >= 0) & np.isfinite(gret) & (oc > 0)
             sd = te_day_id_elig[sm]
             sv = gret[sm].astype("float64")
+            s_sum_d = np.bincount(sd, weights=sv, minlength=n_te_days)
+            s_cnt_d = np.bincount(sd, minlength=n_te_days).astype("float64")
             te_boot_se, te_boot_z, te_ci_lo, te_ci_hi = _paired_moving_block_bootstrap_diff(
-                np.bincount(sd, weights=sv, minlength=n_te_days),
-                np.bincount(sd, minlength=n_te_days).astype("float64"),
-                b_pair[0], b_pair[1],
+                s_sum_d, s_cnt_d, b_pair[0], b_pair[1],
                 block_len=max(5, int(ecfg["horizon"])),
-                n_boot=250,
+                n_boot=n_boot,
                 seed=seed,
             )
+            if mb["te_day_sum"] is not None and mb["te_day_cnt"] is not None:
+                te_mboot_se, te_mboot_z, te_mci_lo, te_mci_hi = _paired_moving_block_bootstrap_diff(
+                    s_sum_d, s_cnt_d, mb["te_day_sum"], mb["te_day_cnt"],
+                    block_len=max(5, int(ecfg["horizon"])),
+                    n_boot=n_boot,
+                    seed=seed,
+                )
+            else:
+                te_mboot_se = te_mboot_z = te_mci_lo = te_mci_hi = np.nan
         else:
             te_boot_se = te_boot_z = te_ci_lo = te_ci_hi = np.nan
+            te_mboot_se = te_mboot_z = te_mci_lo = te_mci_hi = np.nan
 
         # Yearly consistency across all valid purged/complete rows (post-hoc descriptive).
         all_ok = dedup_elig & (tr_ok_mat[:, e_i] | va_ok_mat[:, e_i] | te_ok_mat[:, e_i])
@@ -855,7 +947,9 @@ def run_monte_carlo_search(
             "train_n": tr_s["n"],
             "train_gross_mean": tr_s["gross_mean"],
             "train_baseline_gross": float(base_tr[e_i]),
+            "train_matched_baseline_gross": tr_mb_mean,
             "train_excess_gross": tr_s["excess_gross"],
+            "train_matched_excess_gross": tr_mexc,
             "train_u_over_ul": tr_s["u_over_ul"],
             "train_timeout_rate": tr_s["timeout_rate"],
             "train_t_stat_excess": tr_s["t_stat_excess"],
@@ -863,18 +957,26 @@ def run_monte_carlo_search(
             "val_n": va_s["n"],
             "val_gross_mean": va_s["gross_mean"],
             "val_baseline_gross": float(base_va[e_i]),
+            "val_matched_baseline_gross": va_mb_mean,
             "val_excess_gross": va_s["excess_gross"],
+            "val_matched_excess_gross": va_mexc,
             "val_u_over_ul": va_s["u_over_ul"],
             "val_timeout_rate": va_s["timeout_rate"],
             "train_val_pos_splits": bool(tv_pos),
             "test_n": te_s["n"],
             "test_gross_mean": te_s["gross_mean"],
             "test_baseline_gross": float(base_te[e_i]),
+            "test_matched_baseline_gross": te_mb_mean,
             "test_excess_gross": te_s["excess_gross"],
+            "test_matched_excess_gross": te_mexc,
             "test_boot_se": te_boot_se,
             "test_boot_z": te_boot_z,
             "test_ci_lo": te_ci_lo,
             "test_ci_hi": te_ci_hi,
+            "test_matched_boot_se": te_mboot_se,
+            "test_matched_boot_z": te_mboot_z,
+            "test_matched_ci_lo": te_mci_lo,
+            "test_matched_ci_hi": te_mci_hi,
             "test_u_over_ul": te_s["u_over_ul"],
             "test_timeout_rate": te_s["timeout_rate"],
             "all_pos_splits": bool(all_pos),
@@ -957,10 +1059,14 @@ def run_monte_carlo_search(
         "n_trials_evaluated": int(n_trials_evaluated),
         "bonferroni_z_bar": round(mt_bar, 4),
         "bonferroni_method": "heuristic_two_sided_bonferroni_alpha_0.05",
+        "baseline_scope": "stage1_wide_300k_act8_stage2_matched_z_hkd_active_days_cooldown_deduped",
         "selection_scope": "train_val_only_holdout_clean",
         "stage1_deduped": True,
+        "strict_t1_only": bool(strict_t1_only),
+        "delayed_resume_excluded_count": int(delayed_resume_cnt) if strict_t1_only else 0,
         "t_stat_method": "overlap_adjusted_complement_se_heuristic",
-        "ci_method": "paired_moving_block_bootstrap",
+        "ci_method": "paired_moving_block_bootstrap_exact_length",
+        "n_boot": int(n_boot),
         "min_train_signals": int(min_train_signals),
         "cooldown_sessions": int(cooldown_sessions),
         "train_end_date": str(train_end),
@@ -987,13 +1093,14 @@ def run_monte_carlo_search(
         "",
         f"- 数据包：`{bname}` (`{policy_ver}` / `{summary['code_commit']}`) | 耗时：**{elapsed}s** | 随机种子：`{seed}`",
         f"- 搜索规模：**{n_s:,}** 组因果入场（**第一阶段已去重**） × **{n_e}** 组障碍退出 = **{n_trials_total:,}** 组理论组合（训练集满足 `≥{min_train_signals}` 样本实际评估：**{n_trials_evaluated:,}** 组）",
+        f"- 入场口径：`strict_t1_only={bool(strict_t1_only)}`（排除延迟复牌入场：`{summary['delayed_resume_excluded_count']:,}` 行）",
         f"- 时间切分（严格净化 Purge + **仅用 Train/Val 排序选优**）：训练截止 `{train_end}` | 验证 `{val_start} ~ {val_end}` | 留出测试 `{test_start}+`",
-        f"- 启发式初筛门槛：重叠修正补集 SE + 双侧 Bonferroni (`α=0.05`) `z ≥ {mt_bar:.2f}`（**非形式化 FWER=5% 保证**；测试段另附**配对连续区块 Bootstrap 95% CI**） | Train/Val 双正且过门槛：**{n_robust}** 组（其中测试段正超额：**{n_robust_test_pos}** 组）",
-        "- 口径警示：所有收益均为**纯毛收益（不含佣金/印花税/滑点，存在退市幸存者偏差）**；10 万次搜索极易产生偶然优胜者，任何发现均需锁定参数后进入 `live_recorded` 前向验证，绝不可直接实盘重手。",
+        f"- 基准与启发式初筛：Stage 1 宽基准（`≥30万 & active≥8`）+ 重叠修正补集 SE + 双侧 Bonferroni (`α=0.05`) `z ≥ {mt_bar:.2f}`（**非形式化 FWER=5% 保证**）；Stage 2 额外报告**同 `(z_hkd, active_days_min)` 且同冷却去重**的匹配基准与**精确长度配对区块 Bootstrap 95% CI**（`n_boot={n_boot}`） | Train/Val 双正且过门槛：**{n_robust}** 组（其中测试段正超额：**{n_robust_test_pos}** 组）",
+        "- 口径警示：所有收益均为**纯毛收益（不含佣金/印花税/滑点，存在退市幸存者偏差）**；宽基准超额包含流动性/活跃度差异，请优先对照 `test_matched_excess_gross` 与 `test_matched_ci_lo/hi`；任何发现均需锁定参数后进入 `live_recorded` 前向验证。",
         "",
         "## 与锚点策略对照 & Top 稳健发现",
         "",
-        "| 标签 | 退出障碍 | 关键入场条件 | 训练n/超额 | 验证n/超额 | 测试n/超额 | 测试毛均 | 测试u/(u+l)条件比 | 过门槛 |",
+        "| 标签 | 退出障碍 | 关键入场条件 | 训练n/宽超额 | 验证n/宽超额 | 测试n/宽超额 | 匹配超额(测试) | 测试毛均 | 过门槛 |",
         "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
     if not top_df.empty:
@@ -1010,7 +1117,8 @@ def run_monte_carlo_search(
                 f"| {int(r['train_n'])}/{_fp(r['train_excess_gross'], True)} "
                 f"| {int(r['val_n'])}/{_fp(r['val_excess_gross'], True)} "
                 f"| {int(r['test_n'])}/{_fp(r['test_excess_gross'], True)} "
-                f"| {_fp(r['test_gross_mean'], True)} | {_fp(r['test_u_over_ul'])} "
+                f"| {_fp(r['test_matched_excess_gross'], True)} "
+                f"| {_fp(r['test_gross_mean'], True)} "
                 f"| {'✅' if bool(r['passes_mt_bar']) else '—'} |"
             )
     report_md = out_dir / "mc_report.md"

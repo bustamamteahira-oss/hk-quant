@@ -640,19 +640,49 @@ def test_ledger_exit_truncated_mae_mfe_and_entry_timing():
     assert abs(float(r1["mfe_until_exit"]) - 0.01) < 1e-9
     assert abs(float(r1["mfe_full_window"]) - 0.32) < 1e-9
 
-    # 2) Profit-take on day 2, then crash -40% on day 4 -> mae_until_exit MUST stay unchanged!
+    # 2) Profit-take on day 2 (H=11.8 > PT=11.5), then crash -40% on day 4 ->
+    #    mfe_until_exit MUST cap at confirmed PT (+0.15, NOT +0.18!), mae_until_exit stays -0.01, ambiguous=True!
     bars_pt_then_crash = pd.DataFrame([
         _bar(1, o=10.0, h=10.2, low=9.9, c=10.1),
-        _bar(2, o=10.2, h=11.8, low=10.1, c=11.6),  # hits +15% (11.5), low stays >= 10.0 -> NOT ambiguous!
+        _bar(2, o=10.2, h=11.8, low=10.1, c=11.6),  # hits +15% (11.5), then overshoots to 11.8
         _bar(3, o=11.0, h=11.1, low=9.0, c=9.2),
         _bar(4, o=9.0, h=9.1, low=6.0, c=6.1),      # -40% post-exit crash!
         _bar(5, o=6.1, h=6.5, low=6.0, c=6.2),
     ])
     r2 = _evaluate_ledger_row_forward(base_row, bars_pt_then_crash, date_to_sidx, dates[6])
     assert r2["tb_status"] == "complete_upper_hit"
-    assert r2["exit_day_path_ambiguous"] is False
+    assert r2["exit_day_path_ambiguous"] is True
+    assert abs(float(r2["mfe_until_exit"]) - 0.15) < 1e-9
     assert abs(float(r2["mae_until_exit"]) - (-0.01)) < 1e-9
     assert abs(float(r2["mae_full_window"]) - (-0.40)) < 1e-9
+
+    # 2b) Intraday PT bar with low=-8% and high=+22% (O=+1%, C=+16%, PT=+15%):
+    #     neither -8% nor +22% may leak into until_exit!
+    bars_pt_exit_bar_both = pd.DataFrame([
+        _bar(1, o=10.0, h=10.1, low=9.9, c=10.0),
+        _bar(2, o=10.1, h=12.2, low=9.2, c=11.6),
+    ])
+    r2b = _evaluate_ledger_row_forward(base_row, bars_pt_exit_bar_both, date_to_sidx, dates[6])
+    assert r2b["tb_status"] == "complete_upper_hit"
+    assert r2b["exit_day_path_ambiguous"] is True
+    assert abs(float(r2b["mfe_until_exit"]) - 0.15) < 1e-9
+    assert abs(float(r2b["mae_until_exit"]) - (-0.01)) < 1e-9
+    assert abs(float(r2b["mfe_full_window"]) - 0.22) < 1e-9
+    assert abs(float(r2b["mae_full_window"]) - (-0.08)) < 1e-9
+
+    # 2c) Intraday SL bar plunging to -30% and spiking to +5% (SL=-15%):
+    #     until_exit MUST cap at -15% / +1% (NOT -30% / +5%!).
+    bars_sl_exit_bar = pd.DataFrame([
+        _bar(1, o=10.0, h=10.1, low=9.9, c=10.0),
+        _bar(2, o=9.9, h=10.5, low=7.0, c=7.5),
+    ])
+    r2c = _evaluate_ledger_row_forward(base_row, bars_sl_exit_bar, date_to_sidx, dates[6])
+    assert r2c["tb_status"] == "complete_lower_hit"
+    assert r2c["exit_day_path_ambiguous"] is True
+    assert abs(float(r2c["mae_until_exit"]) - (-0.15)) < 1e-9
+    assert abs(float(r2c["mfe_until_exit"]) - 0.01) < 1e-9
+    assert abs(float(r2c["mae_full_window"]) - (-0.30)) < 1e-9
+    assert abs(float(r2c["mfe_full_window"]) - 0.05) < 1e-9
 
     # 3) Open-gap stop-loss on day 2 (open=8.0, low=6.0) -> mae_until_exit MUST be -0.20 (NOT -0.40)!
     bars_gap_sl = pd.DataFrame([
@@ -675,6 +705,14 @@ def test_ledger_exit_truncated_mae_mfe_and_entry_timing():
     ])
     r4 = _evaluate_ledger_row_forward(base_row, bars_zero_vol, date_to_sidx, dates[6])
     assert r4["tb_status"] == "suspended_or_gap_window"
+
+    # 4b) Invalid OHLC (open > high or close < low) -> MUST return invalid_future_prices!
+    bars_bad_oc = pd.DataFrame([
+        _bar(1, o=10.0, h=10.1, low=9.9, c=10.0, vol=1000.0),
+        _bar(2, o=12.0, h=11.0, low=9.9, c=10.5, vol=1000.0),
+    ])
+    r4b = _evaluate_ledger_row_forward(base_row, bars_bad_oc, date_to_sidx, dates[6])
+    assert r4b["tb_status"] == "invalid_future_prices"
 
     # 5) Delayed entry (signal day 0, first traded bar day 3 <= max_gap 5) -> entry_timing='delayed_resume_entry'.
     bars_delayed = pd.DataFrame([_bar(3, o=10.0, h=10.2, low=9.9, c=10.1)])

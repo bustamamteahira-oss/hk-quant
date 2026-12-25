@@ -49,7 +49,7 @@ def compute_features_for_security(
         min_d, max_d = min(orig_dates), max(orig_dates)
         from ..calendar import HKEXCalendar
 
-        cal_sessions = HKEXCalendar().sessions_in_range(min_d, max_d, allow_approx=True)
+        cal_sessions = HKEXCalendar().sessions_in_range(min_d, max_d, allow_approx=False)
         if not cal_sessions:
             raise RuntimeError(f"HKEXCalendar returned no sessions for [{min_d}, {max_d}]")
         grid_dates = sorted(set(cal_sessions) | orig_date_set)

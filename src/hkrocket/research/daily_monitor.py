@@ -518,7 +518,10 @@ def _load_forward_bars(
 def _bar_is_valid(row_o: float, row_h: float, row_l: float, row_c: float) -> bool:
     return (
         np.isfinite(row_o) and np.isfinite(row_h) and np.isfinite(row_l) and np.isfinite(row_c)
-        and row_o > 0 and row_h > 0 and row_l > 0 and row_c > 0 and row_h >= row_l
+        and row_o > 0 and row_h > 0 and row_l > 0 and row_c > 0
+        and row_h >= row_l
+        and row_h >= max(row_o, row_c)
+        and row_l <= min(row_o, row_c)
     )
 
 
@@ -684,16 +687,20 @@ def _evaluate_ledger_row_forward(
         if resolved:
             continue
 
+        # Seed pre-exit extremes with entry open on the first valid bar.
+        if not np.isfinite(max_h_until):
+            max_h_until = float(e_tr_o)
+        if not np.isfinite(min_l_until):
+            min_l_until = float(e_tr_o)
+
         k = int(cur_sidx - entry_sidx + 1)
         hit_up = w_h[i] >= upper
         hit_dn = w_l[i] <= lower
 
         # Open-gap exits execute instantaneously at open: NEVER include post-open high/low in until_exit!
         if k > 1 and w_o[i] >= upper:
-            if w_o[i] > max_h_until:
-                max_h_until = float(w_o[i])
-            if w_o[i] < min_l_until:
-                min_l_until = float(w_o[i])
+            max_h_until = max(max_h_until, float(w_o[i]))
+            min_l_until = min(min_l_until, float(w_o[i]))
             u_any_until = True
             exit_ambig = False
             res["tb_status"] = "complete_upper_hit"
@@ -702,46 +709,56 @@ def _evaluate_ledger_row_forward(
             res["tb_holding_sessions"] = k
             resolved = True
         elif k > 1 and w_o[i] <= lower:
-            if w_o[i] > max_h_until:
-                max_h_until = float(w_o[i])
-            if w_o[i] < min_l_until:
-                min_l_until = float(w_o[i])
+            max_h_until = max(max_h_until, float(w_o[i]))
+            min_l_until = min(min_l_until, float(w_o[i]))
             exit_ambig = False
             res["tb_status"] = "complete_lower_hit"
             res["tb_exit_date"] = w_dates[i]
             res["tb_exit_ret"] = float(w_o[i] / e_tr_o - 1.0)
             res["tb_holding_sessions"] = k
             resolved = True
+        elif hit_up and hit_dn:
+            # Intraday dual touch: conservative stop exit; DO NOT fold unprovable exit-bar H/L into until_exit!
+            prev_max_px, prev_min_px = max_h_until, min_l_until
+            max_h_until = max(prev_max_px, float(lower))
+            min_l_until = min(prev_min_px, float(lower))
+            exit_ambig = True
+            res["tb_status"] = "complete_ambiguous_same_day"
+            res["tb_exit_date"] = w_dates[i]
+            res["tb_exit_ret"] = sl
+            res["tb_holding_sessions"] = k
+            resolved = True
+        elif hit_up:
+            # Intraday profit-take: only confirmed pre-exit extremes + confirmed barrier price `upper`!
+            prev_max_px, prev_min_px = max_h_until, min_l_until
+            max_h_until = max(prev_max_px, float(upper))
+            min_l_until = min(prev_min_px, float(upper))
+            u_any_until = True
+            exit_ambig = bool(w_l[i] < min_l_until or w_h[i] > max_h_until)
+            res["tb_status"] = "complete_upper_hit"
+            res["tb_exit_date"] = w_dates[i]
+            res["tb_exit_ret"] = pt
+            res["tb_holding_sessions"] = k
+            resolved = True
+        elif hit_dn:
+            # Intraday stop-loss: only confirmed pre-exit extremes + confirmed barrier price `lower`!
+            prev_max_px, prev_min_px = max_h_until, min_l_until
+            max_h_until = max(prev_max_px, float(lower))
+            min_l_until = min(prev_min_px, float(lower))
+            exit_ambig = bool(w_h[i] > max_h_until or w_l[i] < min_l_until)
+            res["tb_status"] = "complete_lower_hit"
+            res["tb_exit_date"] = w_dates[i]
+            res["tb_exit_ret"] = sl
+            res["tb_holding_sessions"] = k
+            resolved = True
         else:
+            # Complete non-exit session: full bar H/L strictly occurred prior to exit.
             if w_h[i] > max_h_until:
                 max_h_until = float(w_h[i])
             if w_l[i] < min_l_until:
                 min_l_until = float(w_l[i])
-            if hit_up and hit_dn:
-                # Conservative: assume stop hit first; mark path ambiguous.
-                exit_ambig = True
-                res["tb_status"] = "complete_ambiguous_same_day"
-                res["tb_exit_date"] = w_dates[i]
-                res["tb_exit_ret"] = sl
-                res["tb_holding_sessions"] = k
-                resolved = True
-            elif hit_up:
-                u_any_until = True
-                exit_ambig = bool(w_l[i] < e_tr_o)
-                res["tb_status"] = "complete_upper_hit"
-                res["tb_exit_date"] = w_dates[i]
-                res["tb_exit_ret"] = pt
-                res["tb_holding_sessions"] = k
-                resolved = True
-            elif hit_dn:
-                exit_ambig = bool(w_h[i] > e_tr_o)
-                res["tb_status"] = "complete_lower_hit"
-                res["tb_exit_date"] = w_dates[i]
-                res["tb_exit_ret"] = sl
-                res["tb_holding_sessions"] = k
-                resolved = True
 
-    # Primary *_so_far fields reflect strictly until_exit (NEVER polluted by post-exit moves!).
+    # Primary *_so_far fields reflect strictly confirmed pre-exit bars + exit price (NEVER unprovable exit-bar H/L!).
     res["upper_hit_any_so_far"] = u_any_until
     res["upper_hit_any_full_window"] = u_any_full
     res["exit_day_path_ambiguous"] = exit_ambig

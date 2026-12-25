@@ -98,9 +98,18 @@ def _compute_forward_mfe_matrices(
     e_sidx = np.where(same_code_e, sidx[safe_e], -1)
     e_open = np.where(same_code_e, opens[safe_e], np.nan)
     e_vol = np.where(same_code_e, vols[safe_e], np.nan)
+    entry_gap = np.where(same_code_e, e_sidx - sidx[elig_idx], -1)
+    delayed_resume_mask = (
+        same_code_e
+        & (entry_gap > 1)
+        & (entry_gap <= max_entry_session_gap)
+        & np.isfinite(e_open) & (e_open > 0)
+        & np.isfinite(e_vol) & (e_vol > 0)
+    )
     entry_ok = (
         same_code_e
-        & ((e_sidx - sidx[elig_idx]) <= max_entry_session_gap)
+        & (entry_gap >= 1)
+        & (entry_gap <= max_entry_session_gap)
         & np.isfinite(e_open) & (e_open > 0)
         & np.isfinite(e_vol) & (e_vol > 0)
     )
@@ -158,6 +167,8 @@ def _compute_forward_mfe_matrices(
         "win_end_dates": win_end_dates,
         "entry_open": e_open,
         "entry_ok": entry_ok,
+        "entry_gap": entry_gap,
+        "delayed_resume_mask": delayed_resume_mask,
     }
 
 
@@ -291,6 +302,8 @@ def run_touch_study(
     val_frac: float = 0.20,
     ca_proximity_sessions: int = 5,
     max_entry_session_gap: int = 5,
+    strict_t1_only: bool = True,
+    n_boot: int = 2000,
     clean_stop: float = -0.15,
     _panel_override: pd.DataFrame | None = None,
     _sidx_to_date_override: dict[int, date] | None = None,
@@ -298,8 +311,9 @@ def run_touch_study(
     """Run a fast leak-free Monte Carlo study for upside touch probability ``MFE_x >= y``.
 
     Answers: *within ``x`` XHKG trading days (``x < 30``), how often does intraday high
-    (and close) touch ``+y%`` (``y > 10%``) above T+1 open, how much better is that than
-    the random baseline (Lift & excess pp), and what drawdown (MAE) does it cost?*
+    (and close) touch ``+y%`` (``y > 10%``) above strict T+1 open, how much better is that
+    than a ``(z_hkd, active_days_min)`` cooldown-deduplicated matched baseline, and what
+    drawdown (MAE) does it cost?*
     """
     t0 = time.perf_counter()
     horizons = tuple(sorted({int(h) for h in horizons}))
@@ -364,13 +378,16 @@ def run_touch_study(
     code_elig = code_id[elig_idx]
     sidx_elig = sidx[elig_idx]
     amt_elig = fc_elig["amount"]
-    # Liquidity tier matched to strategy z_hkd: 0=[300k,1M), 1=[1M,3M), 2=[3M,+inf).
-    # Build exact z_hkd-threshold matched baselines (e.g. z>=2M compares against amount>=2M, NOT [1M,3M)!).
+    act_elig = fc_elig["active_days_20"]
+
     z_thresholds = tuple(sorted({int(z) for z in SIGNAL_PARAM_SPACE["z_hkd"]}))
     z_to_idx = {z: i for i, z in enumerate(z_thresholds)}
     n_z = len(z_thresholds)
+    act_thresholds = tuple(sorted({int(a) for a in SIGNAL_PARAM_SPACE["active_days_min"]}))
+    act_to_idx = {a: i for i, a in enumerate(act_thresholds)}
+    n_act = len(act_thresholds)
 
-    # Contiguous chronological Test day ids for circular moving-block bootstrap.
+    # Contiguous chronological Test day ids for exact-length paired circular moving-block bootstrap.
     te_dates_uniq = sorted({d for d in trade_dates[raw_te].tolist() if d is not None})
     te_date_map = {d: i for i, d in enumerate(te_dates_uniq)}
     n_te_days = len(te_dates_uniq)
@@ -381,9 +398,17 @@ def run_touch_study(
     elig_te_raw = raw_te[elig_idx]
     years_elig = years_full[elig_idx]
 
-    fwd = _compute_forward_mfe_matrices(
+    # Track delayed-resume rows (1 < gap <= max_entry_session_gap) even when strict_t1_only=True.
+    fwd_wide_gap = _compute_forward_mfe_matrices(
         panel, sidx_to_date, horizons, elig_idx, max_entry_session_gap=max_entry_session_gap,
     )
+    delayed_resume_cnt = int(fwd_wide_gap["delayed_resume_mask"].sum())
+    if strict_t1_only:
+        fwd = _compute_forward_mfe_matrices(
+            panel, sidx_to_date, horizons, elig_idx, max_entry_session_gap=1,
+        )
+    else:
+        fwd = fwd_wide_gap
     mfe_h = fwd["mfe_high"]
     mfe_c = fwd["mfe_close"]
     mae_l = fwd["mae_low"]
@@ -395,22 +420,28 @@ def run_touch_study(
     n_y = len(targets)
     y_arr = np.asarray(targets, dtype="float32")
 
-    # Purged chronological split validity masks per horizon (broad + exact z_hkd matched baselines).
+    # Purged split validity masks per horizon:
+    # - Stage 1 uses un-deduped exact (z_hkd, active_days_min) pool (strict subset S <= B for overlap-adjusted SE).
+    # - Stage 2 uses cooldown-deduplicated (z_hkd, active_days_min) matched baseline (Welch SE + paired MBB CI).
     tr_ok = np.zeros((n_elig, n_h), dtype=bool)
     va_ok = np.zeros((n_elig, n_h), dtype=bool)
     te_ok = np.zeros((n_elig, n_h), dtype=bool)
     base_tr = np.full((n_h, n_y), np.nan, dtype="float64")
     base_va = np.full((n_h, n_y), np.nan, dtype="float64")
     base_te = np.full((n_h, n_y), np.nan, dtype="float64")
-    mbase_tr = np.full((n_z, n_h, n_y), np.nan, dtype="float64")
-    mbase_va = np.full((n_z, n_h, n_y), np.nan, dtype="float64")
-    mbase_te = np.full((n_z, n_h, n_y), np.nan, dtype="float64")
-    mbase_tr_n = np.zeros((n_z, n_h), dtype="int64")
+    mbase_raw_tr = np.full((n_z, n_act, n_h, n_y), np.nan, dtype="float64")
+    mbase_raw_tr_n = np.zeros((n_z, n_act, n_h), dtype="int64")
+    mbase_tr = np.full((n_z, n_act, n_h, n_y), np.nan, dtype="float64")
+    mbase_va = np.full((n_z, n_act, n_h, n_y), np.nan, dtype="float64")
+    mbase_te = np.full((n_z, n_act, n_h, n_y), np.nan, dtype="float64")
+    mbase_tr_n = np.zeros((n_z, n_act, n_h), dtype="int64")
+    mbase_va_n = np.zeros((n_z, n_act, n_h), dtype="int64")
+    mbase_te_n = np.zeros((n_z, n_act, n_h), dtype="int64")
     base_tr_n = np.zeros(n_h, dtype="int64")
     base_va_n = np.zeros(n_h, dtype="int64")
     base_te_n = np.zeros(n_h, dtype="int64")
-    te_mbase_by_day_cnt: dict[tuple[int, int], np.ndarray] = {}
-    te_mbase_by_day_sum: dict[tuple[int, int, int], np.ndarray] = {}
+    te_mbase_by_day_cnt: dict[tuple[int, int, int], np.ndarray] = {}
+    te_mbase_by_day_sum: dict[tuple[int, int, int, int], np.ndarray] = {}
 
     for h_i in range(n_h):
         iv = is_valid[:, h_i]
@@ -429,32 +460,53 @@ def run_touch_study(
         if base_te_n[h_i] > 0:
             v = mfe_h[te_ok[:, h_i], h_i]
             base_te[h_i] = (v[:, None] >= y_arr[None, :]).mean(axis=0)
-        for z_i, z_val in enumerate(z_thresholds):
-            z_mask = np.isfinite(amt_elig) & (amt_elig >= float(z_val))
-            zm_tr = tr_ok[:, h_i] & z_mask
-            zm_va = va_ok[:, h_i] & z_mask
-            zm_te = te_ok[:, h_i] & z_mask
-            mbase_tr_n[z_i, h_i] = int(zm_tr.sum())
-            if zm_tr.any():
-                mbase_tr[z_i, h_i] = (mfe_h[zm_tr, h_i][:, None] >= y_arr[None, :]).mean(axis=0)
-            if zm_va.any():
-                mbase_va[z_i, h_i] = (mfe_h[zm_va, h_i][:, None] >= y_arr[None, :]).mean(axis=0)
-            if zm_te.any():
-                mbase_te[z_i, h_i] = (mfe_h[zm_te, h_i][:, None] >= y_arr[None, :]).mean(axis=0)
-                if n_te_days >= 5:
-                    bm = zm_te & (te_day_id_elig >= 0)
-                    bd = te_day_id_elig[bm]
-                    bv = mfe_h[bm, h_i]
-                    te_mbase_by_day_cnt[(z_i, h_i)] = np.bincount(bd, minlength=n_te_days).astype("float64")
-                    for y_i in range(n_y):
-                        bh = (bv >= y_arr[y_i]).astype("float64")
-                        te_mbase_by_day_sum[(z_i, h_i, y_i)] = np.bincount(bd, weights=bh, minlength=n_te_days)
+
+    # Precompute cooldown-deduplicated masks for every (z_hkd, active_days_min) cell (~28 pairs total).
+    for z_i, z_val in enumerate(z_thresholds):
+        z_mask = np.isfinite(amt_elig) & (amt_elig >= float(z_val))
+        for a_i, a_val in enumerate(act_thresholds):
+            za_mask = z_mask & np.isfinite(act_elig) & (act_elig >= float(a_val))
+            za_dedup = np.zeros(n_elig, dtype=bool)
+            za_idx = _dedup_sorted_subset(code_elig, sidx_elig, np.flatnonzero(za_mask), cooldown_sessions)
+            za_dedup[za_idx] = True
+            for h_i in range(n_h):
+                rm_tr = tr_ok[:, h_i] & za_mask
+                mbase_raw_tr_n[z_i, a_i, h_i] = int(rm_tr.sum())
+                if rm_tr.any():
+                    mbase_raw_tr[z_i, a_i, h_i] = (mfe_h[rm_tr, h_i][:, None] >= y_arr[None, :]).mean(axis=0)
+
+                zm_tr = tr_ok[:, h_i] & za_dedup
+                zm_va = va_ok[:, h_i] & za_dedup
+                zm_te = te_ok[:, h_i] & za_dedup
+                mbase_tr_n[z_i, a_i, h_i] = int(zm_tr.sum())
+                mbase_va_n[z_i, a_i, h_i] = int(zm_va.sum())
+                mbase_te_n[z_i, a_i, h_i] = int(zm_te.sum())
+                if zm_tr.any():
+                    mbase_tr[z_i, a_i, h_i] = (mfe_h[zm_tr, h_i][:, None] >= y_arr[None, :]).mean(axis=0)
+                if zm_va.any():
+                    mbase_va[z_i, a_i, h_i] = (mfe_h[zm_va, h_i][:, None] >= y_arr[None, :]).mean(axis=0)
+                if zm_te.any():
+                    mbase_te[z_i, a_i, h_i] = (mfe_h[zm_te, h_i][:, None] >= y_arr[None, :]).mean(axis=0)
+                    if n_te_days >= 5:
+                        bm = zm_te & (te_day_id_elig >= 0)
+                        bd = te_day_id_elig[bm]
+                        bv = mfe_h[bm, h_i]
+                        te_mbase_by_day_cnt[(z_i, a_i, h_i)] = np.bincount(bd, minlength=n_te_days).astype("float64")
+                        for y_i in range(n_y):
+                            bh = (bv >= y_arr[y_i]).astype("float64")
+                            te_mbase_by_day_sum[(z_i, a_i, h_i, y_i)] = np.bincount(bd, weights=bh, minlength=n_te_days)
 
     def _z_idx_for_cfg(scfg: dict[str, Any]) -> int:
         z = int(scfg["z_hkd"])
         if z in z_to_idx:
             return z_to_idx[z]
         return max(0, sum(1 for t in z_thresholds if t <= z) - 1)
+
+    def _act_idx_for_cfg(scfg: dict[str, Any]) -> int:
+        a = int(scfg["active_days_min"])
+        if a in act_to_idx:
+            return act_to_idx[a]
+        return max(0, sum(1 for t in act_thresholds if t <= a) - 1)
 
     # Stage 1: Fast vectorized Train-only screening WITH exact causal cooldown deduplication (matches Stage 2!).
     sig_configs = sample_signal_configs(n_signals, seed=seed)
@@ -487,6 +539,7 @@ def run_touch_study(
         nv = ok_sub.sum(axis=0)
         mh_sub = mfe_h[idx]
         z_i = _z_idx_for_cfg(scfg)
+        a_i = _act_idx_for_cfg(scfg)
 
         s_exc_acc = 0.0
         s_pos_acc = 0
@@ -498,14 +551,14 @@ def run_touch_study(
             v_h = mh_sub[ok_sub[:, h_i], h_i]
             hits = (v_h[:, None] >= y_arr[None, :]).sum(axis=0).astype("float64")
             rates = hits / n_h_v
-            b_row = mbase_tr[z_i, h_i]
-            nb_v = int(mbase_tr_n[z_i, h_i])
+            # Strict subset S_dedup <= B_raw(z_hkd, active_days_min) so overlap-adjusted complement SE holds!
+            b_row = mbase_raw_tr[z_i, a_i, h_i]
+            nb_v = int(mbase_raw_tr_n[z_i, a_i, h_i])
             if not np.isfinite(b_row).all() or nb_v <= n_h_v:
                 b_row = np.where(np.isfinite(b_row), b_row, base_tr[h_i])
                 nb_v = max(nb_v, int(base_tr_n[h_i]))
             exc = rates - b_row
             lifts = np.divide(rates, b_row, out=np.full_like(rates, np.nan), where=b_row > 0)
-            # Overlap-adjusted complement SE (heuristic screening statistic; NOT formal iid FWER guarantee).
             se_row = np.full(n_y, np.nan, dtype="float64")
             if n_h_v >= 2 and nb_v > n_h_v + 1:
                 n_c = float(nb_v - n_h_v)
@@ -539,7 +592,6 @@ def run_touch_study(
                     s_pos_acc += 1
                 s_cells += 1
 
-                # Rank Stage 1 pool strictly on Train exact-z_hkd matched excess_pp, tiebreak screening z.
                 cand = (ex, zs, s_i, n_h_v, hr)
                 key = (h_i, y_i)
                 lst = top_all_by_cell.setdefault(key, [])
@@ -566,11 +618,10 @@ def run_touch_study(
                 st[1] += mean_ex
                 st[2] += pos_frac
 
-    # Heuristic two-sided Bonferroni critical z at alpha = 0.05 (correlation-aware CI uses paired moving-block bootstrap).
+    # Heuristic two-sided Bonferroni critical z at alpha = 0.05 (correlation-aware CI uses exact-length paired MBB).
     z_bar = _bonferroni_z_bar(max(n_trials_eval, 2), alpha=0.05)
 
-    # Stage 2: Exact causal cooldown deduplication (fixed arg order: code_id, sidx, full_m!),
-    # Train+Val selection ONLY, and one-shot Holdout Test evaluation with paired moving-block bootstrap CI.
+    # Stage 2: Exact causal cooldown deduplication vs (z_hkd, active_days_min) cooldown-deduplicated baseline.
     dedup_cache: dict[str, np.ndarray] = {}
 
     def _get_dedup_elig(scfg: dict[str, Any]) -> np.ndarray:
@@ -588,6 +639,7 @@ def run_touch_study(
         h = horizons[h_i]
         y = float(targets[y_i])
         z_i = _z_idx_for_cfg(scfg)
+        a_i = _act_idx_for_cfg(scfg)
         de = _get_dedup_elig(scfg)
         mh_col = mfe_h[:, h_i]
         mc_col = mfe_c[:, h_i]
@@ -601,33 +653,34 @@ def run_touch_study(
         va_s = _split_touch_metrics(va_m, mh_col, mc_col, ml_col, er_col, y, float(base_va[h_i, y_i]))
         te_s = _split_touch_metrics(te_m, mh_col, mc_col, ml_col, er_col, y, float(base_te[h_i, y_i]))
 
-        # Exact z_hkd-threshold matched baselines per split.
-        mb_tr = float(mbase_tr[z_i, h_i, y_i]) if np.isfinite(mbase_tr[z_i, h_i, y_i]) else float(base_tr[h_i, y_i])
-        mb_va = float(mbase_va[z_i, h_i, y_i]) if np.isfinite(mbase_va[z_i, h_i, y_i]) else float(base_va[h_i, y_i])
-        mb_te = float(mbase_te[z_i, h_i, y_i]) if np.isfinite(mbase_te[z_i, h_i, y_i]) else float(base_te[h_i, y_i])
+        # Exact (z_hkd, active_days_min) cooldown-deduplicated matched baselines per split.
+        mb_tr = float(mbase_tr[z_i, a_i, h_i, y_i]) if np.isfinite(mbase_tr[z_i, a_i, h_i, y_i]) else float(base_tr[h_i, y_i])
+        mb_va = float(mbase_va[z_i, a_i, h_i, y_i]) if np.isfinite(mbase_va[z_i, a_i, h_i, y_i]) else float(base_va[h_i, y_i])
+        mb_te = float(mbase_te[z_i, a_i, h_i, y_i]) if np.isfinite(mbase_te[z_i, a_i, h_i, y_i]) else float(base_te[h_i, y_i])
         tr_mexc = (tr_s["hit_rate"] - mb_tr) if np.isfinite(tr_s["hit_rate"]) and np.isfinite(mb_tr) else np.nan
         va_mexc = (va_s["hit_rate"] - mb_va) if np.isfinite(va_s["hit_rate"]) and np.isfinite(mb_va) else np.nan
         te_mexc = (te_s["hit_rate"] - mb_te) if np.isfinite(te_s["hit_rate"]) and np.isfinite(mb_te) else np.nan
         te_mlift = (te_s["hit_rate"] / mb_te) if (np.isfinite(te_s["hit_rate"]) and np.isfinite(mb_te) and mb_te > 0) else np.nan
 
-        # Paired circular moving-block bootstrap resampling BOTH strategy AND exact-z_hkd baseline across contiguous blocks!
-        if n_te_days >= 5 and (z_i, h_i) in te_mbase_by_day_cnt and (z_i, h_i, y_i) in te_mbase_by_day_sum:
+        # Exact-length paired circular moving-block bootstrap resampling BOTH strategy AND matched cooldown baseline!
+        bkey = (z_i, a_i, h_i)
+        skey = (z_i, a_i, h_i, y_i)
+        if n_te_days >= 5 and bkey in te_mbase_by_day_cnt and skey in te_mbase_by_day_sum:
             sm = te_m & (te_day_id_elig >= 0)
             sd = te_day_id_elig[sm]
             sh = (mh_col[sm] >= y).astype("float64")
             boot_se, boot_z, ci_lo, ci_hi = _paired_moving_block_bootstrap_diff(
                 np.bincount(sd, weights=sh, minlength=n_te_days),
                 np.bincount(sd, minlength=n_te_days).astype("float64"),
-                te_mbase_by_day_sum[(z_i, h_i, y_i)],
-                te_mbase_by_day_cnt[(z_i, h_i)],
+                te_mbase_by_day_sum[skey],
+                te_mbase_by_day_cnt[bkey],
                 block_len=max(5, int(h)),
-                n_boot=300,
+                n_boot=n_boot,
                 seed=seed,
             )
         else:
             boot_se = boot_z = ci_lo = ci_hi = np.nan
 
-        # Exact days-to-hit & clean-hit strictly on Holdout Test deduplicated signals.
         pq_te = _eval_path_quality(
             opens_full, highs_full, lows_full, closes_full,
             elig_idx[te_m], h, y, clean_stop=clean_stop,
@@ -645,7 +698,6 @@ def run_touch_study(
                 if float((mh_col[ym] >= y).mean()) > float((mh_col[yb] >= y).mean()):
                     tv_yr_pos += 1
 
-        # Overall yearly diagnostic across all splits (post-hoc descriptive only).
         all_ok = tr_m | va_m | te_m
         yr_pos = 0
         yr_tot = 0
@@ -658,17 +710,14 @@ def run_touch_study(
                     yr_pos += 1
 
         # STRICTLY Train+Val selection flags (ZERO Test leakage!).
-        # Overlap-adjusted complement SE for binary hit rate excess (heuristic screening bar).
-        nb_tr = int(mbase_tr_n[z_i, h_i])
+        # Stage 2 compares two separately cooldown-deduplicated series (possible phase shifts -> NOT strict subset),
+        # so use Welch two-sample binary SE as heuristic Train screening bar (Test uses exact-length paired MBB CI).
+        nb_tr = int(mbase_tr_n[z_i, a_i, h_i])
         ns_tr = int(tr_s["n"])
-        if ns_tr >= 2 and nb_tr > ns_tr + 1 and np.isfinite(tr_s["hit_rate"]) and np.isfinite(mb_tr):
-            nc_tr = float(nb_tr - ns_tr)
-            scale_tr = 1.0 - (float(ns_tr) / float(nb_tr))
-            hits_s = tr_s["hit_rate"] * float(ns_tr)
-            p_c = max(0.0, min(1.0, (mb_tr * float(nb_tr) - hits_s) / nc_tr))
+        if ns_tr >= 2 and nb_tr >= 2 and np.isfinite(tr_s["hit_rate"]) and np.isfinite(mb_tr):
             var_s = max(0.0, min(0.25, tr_s["hit_rate"] * (1.0 - tr_s["hit_rate"])))
-            var_c = max(0.0, min(0.25, p_c * (1.0 - p_c)))
-            tr_mz_denom = scale_tr * math.sqrt(var_s / float(ns_tr) + var_c / nc_tr)
+            var_b = max(0.0, min(0.25, mb_tr * (1.0 - mb_tr)))
+            tr_mz_denom = math.sqrt(var_s / float(ns_tr) + var_b / float(nb_tr))
         else:
             tr_mz_denom = np.nan
         tr_mz = float(tr_mexc / tr_mz_denom) if (np.isfinite(tr_mexc) and np.isfinite(tr_mz_denom) and tr_mz_denom > 1e-12) else np.nan
@@ -748,7 +797,6 @@ def run_touch_study(
         }
 
     stage2_rows: list[dict[str, Any]] = []
-    # Evaluate all named anchors + MC_2M across every (x, y) cell.
     anchor_list = [*ANCHOR_CONFIGS, MC_2M_ANCHOR]
     g_dual_by_xy: dict[tuple[int, int], dict[str, Any]] = {}
     for acfg in anchor_list:
@@ -759,7 +807,6 @@ def run_touch_study(
                 if acfg["anchor_name"] == "ANCHOR_G_DUAL_REGIME_RV6":
                     g_dual_by_xy[(h_i, y_i)] = row
 
-    # Select best strategy per (x, y) STRICTLY using Train + Validation (ZERO Test-set peeking!).
     def _tv_rank_key(r: dict[str, Any]) -> tuple[float, float, float]:
         ve = r["val_matched_excess_pp"]
         te = r["train_matched_excess_pp"]
@@ -806,7 +853,6 @@ def run_touch_study(
                 valid_all.sort(key=_tv_rank_key, reverse=True)
                 best_all_by_xy.append(valid_all[0])
 
-    # Build (x, y) frontier overview table.
     best_liq_map = {(r["horizon"], r["target_y"]): r for r in best_liq_by_xy}
     frontier_rows: list[dict[str, Any]] = []
     for h_i, h in enumerate(horizons):
@@ -847,7 +893,6 @@ def run_touch_study(
                 "best_liq1m_rule_desc": bl["rule_desc"] if bl else "",
             })
 
-    # Feature importance sorted by within-param spread descending (strictly Train-only!).
     fi_rows: list[dict[str, Any]] = []
     grouped_fi: dict[str, list[dict[str, Any]]] = {}
     for (pk, pv), (cnt_f, sum_ex, sum_pf) in param_stats.items():
@@ -872,7 +917,6 @@ def run_touch_study(
         for r in sorted(rows, key=lambda x: x["mean_excess_pp"], reverse=True):
             fi_rows.append({"param": r["param"], "spread_pp": sp, **{k: v for k, v in r.items() if k != "param"}})
 
-    # Sort top_df STRICTLY on Train+Val (zero Test-set leakage!).
     top_df = pd.DataFrame(stage2_rows).sort_values(
         ["train_val_pos_excess", "passes_mt_bar", "val_matched_excess_pp", "train_matched_excess_pp"],
         ascending=[False, False, False, False],
@@ -890,7 +934,6 @@ def run_touch_study(
     fi_df.to_csv(out_dir / "touch_feature_importance.csv", index=False)
 
     elapsed = round(time.perf_counter() - t0, 2)
-    # Count strictly Train/Val-selected liquid rules; separately report how many held positive on Test.
     robust_liq_rows = [
         r for r in stage2_rows
         if r["source_tag"] == "mc_discovered" and r["liquidity_tier"] == "liquid_1m+"
@@ -912,11 +955,14 @@ def run_touch_study(
         "n_trials_evaluated": int(n_trials_eval),
         "bonferroni_z_bar": round(z_bar, 4),
         "bonferroni_method": "heuristic_two_sided_bonferroni_alpha_0.05",
-        "baseline_scope": "exact_z_hkd_threshold_all_eligible_sessions",
-        "t_stat_method": "overlap_adjusted_complement_se_heuristic",
-        "ci_method": "paired_moving_block_bootstrap",
+        "baseline_scope": "exact_z_hkd_active_days_cooldown_deduped",
+        "t_stat_method": "stage1_overlap_complement_stage2_welch_heuristic",
+        "ci_method": "paired_moving_block_bootstrap_exact_length",
+        "n_boot": int(n_boot),
         "selection_scope": "train_val_only_holdout_clean",
         "stage1_deduped": True,
+        "strict_t1_only": bool(strict_t1_only),
+        "delayed_resume_excluded_count": int(delayed_resume_cnt) if strict_t1_only else 0,
         "min_train_signals": int(min_train_signals),
         "cooldown_sessions": int(cooldown_sessions),
         "clean_stop": float(clean_stop),
@@ -930,7 +976,6 @@ def run_touch_study(
     }
     (out_dir / "touch_summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    # Build readable Chinese report with x-by-y hit-rate and lift matrices!
     def _fp(v: Any) -> str:
         return f"{float(v) * 100:.1f}%" if v is not None and np.isfinite(float(v)) else "—"
 
@@ -963,8 +1008,9 @@ def run_touch_study(
         "",
         f"- 数据包：`{bname}` (`{policy_ver}` / `{summary['code_commit']}`) | 耗时：**{elapsed}s** | 种子：`{seed}`",
         f"- 规模：**{len(sig_configs):,}** 组信号 × **{n_h}** 个周期 `x` × **{n_y}** 个目标 `y` = **{n_trials_total:,}** 组（**第一阶段已去重**，训练集 ≥`{min_train_signals}` 实际评估：**{n_trials_eval:,}**）",
+        f"- 入场口径：`strict_t1_only={bool(strict_t1_only)}`（排除延迟复牌入场：`{summary['delayed_resume_excluded_count']:,}` 行）",
         f"- 时间切分（严格净化 Purge + **仅用 Train/Val 选优，Test 只跑一次**）：训练截止 `{train_end}` | 验证 `{val_start} ~ {val_end}` | **留出测试 `{test_start}+`**",
-        f"- 统计口径：精确 `z_hkd` 门槛匹配基准（全合格日未做基准冷却，因此仍标注启发式筛查）+ 重叠修正补集 SE + 双侧 Bonferroni (`α=0.05`) `z_bar = {z_bar:.2f}`（**非形式化 FWER=5% 保证**）+ 测试段**配对连续区块 Bootstrap 95% CI**（同步重抽样策略与基准）",
+        f"- 统计口径：Stage 2 采用**同 `(z_hkd, active_days_min)` 且同冷却去重**匹配基准（Welch SE 启发式筛查）+ 双侧 Bonferroni (`α=0.05`) `z_bar = {z_bar:.2f}`（**非形式化 FWER=5% 保证**）+ 测试段**精确截断配对移动区块 Bootstrap 95% CI**（`n_boot={n_boot}`）",
         f"- Train/Val 选出的高流动性策略数：**{robust_liq_cnt}**（其中留出测试段匹配超额 > 0：**{test_confirmed_cnt}**）",
         "- **重要提醒**：`曾摸到 +y%` **不是**保证能按 `+y%` 卖出的利润！结果不含佣金/印花税/滑点且存在退市幸存者偏差；请同时盯 **`匹配超额`**、**`日期分块 Bootstrap 95% CI`**、**`收盘触达`** 与 **`MAE 中位数/P10`**。",
         "",
@@ -982,7 +1028,7 @@ def run_touch_study(
         "",
         "## 4. 每格 `(x, y)` Train/Val 最优 `z≥100万` 策略留出测试详情",
         "",
-        "| 组合 | 测n | 命中率 | 同档基准 | 匹配超额 | 95%CI(分块) | 收盘触达 | clean命中 | 中位几天到 | MAE中位 | MAE P10 | 到期毛均 | 规则 |",
+        "| 组合 | 测n | 命中率 | 匹配基准 | 匹配超额 | 95%CI(分块) | 收盘触达 | clean命中 | 中位几天到 | MAE中位 | MAE P10 | 到期毛均 | 规则 |",
         "| --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
     if not best_liq_df.empty:

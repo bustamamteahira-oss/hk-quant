@@ -90,7 +90,7 @@ def backfill_bars(
     if limit is not None:
         codes = codes[:limit]
 
-    sessions = HKEXCalendar().sessions_in_range(start_date, end_date)
+    sessions = HKEXCalendar().sessions_in_range(start_date, end_date, allow_approx=False)
     expected_first = sessions[0] if sessions else start_date
     expected_last = sessions[-1] if sessions else end_date
     completed_cap = completed_hk_date()

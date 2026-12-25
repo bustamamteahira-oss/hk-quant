@@ -176,7 +176,7 @@ def sync_hkex_quotations(
 
     if start_date is None or end_date is None:
         raise ValueError("start_date and end_date are required when not using --from-dir")
-    sessions = calendar.sessions_in_range(start_date, end_date)
+    sessions = calendar.sessions_in_range(start_date, end_date, allow_approx=False)
     if dry_run:
         summary["sessions"] = len(sessions)
         summary["boards"] = list(boards)
@@ -376,12 +376,23 @@ def _is_nominal_outside_hl(row: dict, tolerance: float = OHLC_PRICE_TOLERANCE) -
     )
 
 
-def _is_hkex_nominal_only(row: dict) -> bool:
+def _is_hkex_nominal_only(row: dict, official: dict | None = None) -> bool:
     o = _safe_float(row.get("open"))
     h = _safe_float(row.get("high"))
     lo = _safe_float(row.get("low"))
     c = _safe_float(row.get("close"))
-    return o is None and h is None and lo is None and c is not None and c > 0
+    if not (o is None and h is None and lo is None and c is not None and c > 0):
+        return False
+    vol = _safe_float(row.get("volume"))
+    amt = _safe_float(row.get("amount"))
+    if vol is not None and vol == 0 and (amt is None or amt == 0.0):
+        return True
+    if official is not None:
+        off_vol = _safe_float(official.get("volume"))
+        off_odd = _safe_float(official.get("odd_lot_volume"))
+        if (off_vol is None or off_vol == 0) and (off_odd is not None and off_odd > 0):
+            return True
+    return False
 
 
 def reconcile_bars(
@@ -772,7 +783,7 @@ def reconcile_bars(
                                 primary_row = rec
                                 selection_reason = f"{norm_policy}:hkex_nominal_outside_hl"
                                 break
-                            if _is_hkex_nominal_only(rec):
+                            if _is_hkex_nominal_only(rec, official):
                                 primary_name = candidate
                                 primary_row = rec
                                 selection_reason = f"{norm_policy}:hkex_nominal_only"
@@ -799,7 +810,7 @@ def reconcile_bars(
                             primary_row = rec
                             selection_reason = f"{norm_policy}:hkex_nominal_outside_hl"
                             break
-                        if candidate == "hkex_daily_quotations" and _is_hkex_nominal_only(rec):
+                        if candidate == "hkex_daily_quotations" and _is_hkex_nominal_only(rec, official):
                             primary_name = candidate
                             primary_row = rec
                             selection_reason = f"{norm_policy}:hkex_nominal_only"

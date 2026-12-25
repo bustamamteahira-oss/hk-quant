@@ -138,8 +138,81 @@ def test_reclaim_support_break_and_exit_truncation() -> None:
     )
     assert st_cg == "cancelled_chase_gap"
 
-    # 5) Open-gap stop-loss in chase_open: bar 2 opens 8.0, lows 6.0 -> mae_until_exit=-0.20 (NOT post-open low!)
-    #    and post-exit surge on bar 3 MUST NOT pollute mfe_until_exit!
+    # 5) Post-confirm downward gap below support_floor (9.80) -> cancelled_gap_below_support!
+    opens_dn = opens.copy()
+    lows_dn = lows.copy()
+    opens_dn[4] = 9.60
+    lows_dn[4] = 9.55
+    st_dn, _ = _simulate_single_entry(
+        code_id, sidx, opens_dn, highs, lows_dn, closes, vols, amts, brk_levels, atr14, pre20,
+        0, reclaim_spec, horizon=3, profit_take=0.15, stop_loss=-0.15,
+    )
+    assert st_dn == "cancelled_gap_below_support"
+
+    # 6) Post-confirm downward open below brk_lvl (10.00) while above support_floor (9.80) -> cancelled_lost_reclaim_open!
+    opens_lr = opens.copy()
+    lows_lr = lows.copy()
+    opens_lr[4] = 9.90
+    lows_lr[4] = 9.85
+    st_lr, _ = _simulate_single_entry(
+        code_id, sidx, opens_lr, highs, lows_lr, closes, vols, amts, brk_levels, atr14, pre20,
+        0, reclaim_spec, horizon=3, profit_take=0.15, stop_loss=-0.15,
+    )
+    assert st_lr == "cancelled_lost_reclaim_open"
+
+    # 7) Missing pre_vol20, missing amount, or missing brk_lvl/ATR -> fail closed!
+    pre20_nan = pre20.copy()
+    pre20_nan[0] = np.nan
+    st_nv, _ = _simulate_single_entry(
+        code_id, sidx, opens, highs, lows, closes, vols, amts, brk_levels, atr14, pre20_nan,
+        0, reclaim_spec, horizon=3, profit_take=0.15, stop_loss=-0.15,
+    )
+    assert st_nv == "insufficient_volume_reference"
+
+    amts_nan = amts.copy()
+    amts_nan[2] = np.nan
+    st_na, _ = _simulate_single_entry(
+        code_id, sidx, opens, highs, lows, closes, vols, amts_nan, brk_levels, atr14, pre20,
+        0, reclaim_spec, horizon=3, profit_take=0.15, stop_loss=-0.15,
+    )
+    assert st_na == "insufficient_amount_data"
+
+    atr_nan = atr14.copy()
+    atr_nan[0] = np.nan
+    st_ns, _ = _simulate_single_entry(
+        code_id, sidx, opens, highs, lows, closes, vols, amts, brk_levels, atr_nan, pre20,
+        0, reclaim_spec, horizon=3, profit_take=0.15, stop_loss=-0.15,
+    )
+    assert st_ns == "insufficient_structure_reference"
+
+    # 8) Structural stop < 1% away from fill_px MUST cancel (NOT silently fall back to wide -15% SL)!
+    opens_ts = opens.copy()
+    lows_ts = lows.copy()
+    closes_ts = closes.copy()
+    highs_ts = highs.copy()
+    brk_ts = np.full(len(opens), 10.0)
+    atr_ts = np.full(len(opens), 0.10)  # support_floor = 9.95
+    lows_ts[2] = 10.00
+    closes_ts[2] = 10.02
+    highs_ts[2] = 10.10
+    opens_ts[2] = 10.05
+    # Confirm bar 3 closes 10.12 > 10.10; next open 10.02 -> struct_px = 10.00 - 0.05 = 9.95 -> struct_sl = -0.699% > -1%!
+    opens_ts[3], highs_ts[3], lows_ts[3], closes_ts[3] = 10.02, 10.15, 10.00, 10.12
+    opens_ts[4], highs_ts[4], lows_ts[4], closes_ts[4] = 10.02, 10.30, 10.00, 10.20
+    st_ts, _ = _simulate_single_entry(
+        code_id, sidx, opens_ts, highs_ts, lows_ts, closes_ts, vols, amts, brk_ts, atr_ts, pre20,
+        0, EntryModeSpec("Cs", "Cs", "dryup_reclaim", structural_stop=True, max_wait=8),
+        horizon=3, profit_take=0.15, stop_loss=-0.15,
+    )
+    assert st_ts == "cancelled_struct_stop_too_tight"
+
+    # 9) D_dryup_no_confirm executes at NEXT session open (bar 3 open=10.1, NOT bar 2 close=10.05!).
+    d_spec = EntryModeSpec("D", "D", "dryup_no_confirm", max_wait=8)
+    st_d, res_d = _simulate_single_entry(*arrs, 0, d_spec, horizon=3, profit_take=0.15, stop_loss=-0.15)
+    assert st_d == "filled" and res_d is not None
+    assert res_d["wait_sessions"] == 3.0  # signal 0 -> dryup bar 2 -> next open bar 3!
+
+    # 10) Open-gap stop-loss AND intraday exit-day PT/SL extremes MUST NOT pollute until_exit!
     opens_sl = opens.copy()
     highs_sl = highs.copy()
     lows_sl = lows.copy()
@@ -158,6 +231,23 @@ def test_reclaim_support_break_and_exit_truncation() -> None:
     assert res_sl["exit_day_path_ambiguous"] == 0.0
     assert np.isclose(res_sl["mfe_full_window"], 0.40, atol=1e-9)
 
+    opens_pt = opens.copy()
+    highs_pt = highs.copy()
+    lows_pt = lows.copy()
+    closes_pt = closes.copy()
+    opens_pt[1], highs_pt[1], lows_pt[1], closes_pt[1] = 10.0, 10.1, 9.9, 10.0
+    opens_pt[2], highs_pt[2], lows_pt[2], closes_pt[2] = 10.1, 12.2, 9.2, 11.6  # PT=+15%, H=+22%, L=-8%
+    st_pt, res_pt = _simulate_single_entry(
+        code_id, sidx, opens_pt, highs_pt, lows_pt, closes_pt, vols, amts, brk_levels, atr14, pre20,
+        0, EntryModeSpec("A", "A", "chase_open", max_wait=1), horizon=3, profit_take=0.15, stop_loss=-0.15,
+    )
+    assert st_pt == "filled" and res_pt is not None
+    assert np.isclose(res_pt["mfe_until_exit"], 0.15, atol=1e-9)
+    assert np.isclose(res_pt["mae_until_exit"], -0.01, atol=1e-9)
+    assert res_pt["exit_day_path_ambiguous"] == 1.0
+    assert np.isclose(res_pt["mfe_full_window"], 0.22, atol=1e-9)
+    assert np.isclose(res_pt["mae_full_window"], -0.08, atol=1e-9)
+
 
 def test_run_pullback_study_common_cohort_and_cli(tmp_path: Path) -> None:
     panel, sidx_to_date = _make_pullback_panel()
@@ -172,16 +262,21 @@ def test_run_pullback_study_common_cohort_and_cli(tmp_path: Path) -> None:
     assert Path(res["report_md"]).exists()
     df = pd.read_csv(res["comparison_csv"])
     assert {
-        "cohort_signal_n", "fill_rate", "filled_gross_mean", "opportunity_adjusted_mean",
-        "cancel_support_n", "cancel_chase_n", "mfe_until_exit_med", "mae_until_exit_med",
-        "mae_full_window_med", "exit_day_ambig_rate",
+        "cohort_signal_n", "valid_observation_n", "fill_rate_valid", "filled_gross_mean",
+        "opportunity_adjusted_event_mean", "cancelled_n", "cancel_support_n", "cancel_chase_n",
+        "cancel_below_support_n", "cancel_lost_reclaim_n", "cancel_struct_stop_n",
+        "insufficient_data_n", "gap_or_bad_n", "data_missing_rate",
+        "mfe_until_exit_med", "mae_until_exit_med", "mae_full_window_med",
+        "exit_day_ambig_rate", "hv_down_after_retest_rate",
     }.issubset(df.columns)
-    # Every mode MUST share the EXACT SAME cohort_signal_n inside each (rule, split)!
     for (_, _), grp in df.groupby(["rule", "split"]):
         assert grp["cohort_signal_n"].nunique() == 1
-        # Accounting identity: filled + unfilled + cancel_sup + cancel_chase + gap_or_bad == cohort_signal_n!
-        sums = grp["filled_n"] + grp["unfilled_n"] + grp["cancel_support_n"] + grp["cancel_chase_n"] + grp["gap_or_bad_n"]
-        assert (sums == grp["cohort_signal_n"]).all()
+        assert (grp["valid_observation_n"] == grp["filled_n"] + grp["unfilled_n"] + grp["cancelled_n"]).all()
+        assert (grp["valid_observation_n"] + grp["insufficient_data_n"] + grp["gap_or_bad_n"] == grp["cohort_signal_n"]).all()
+    b_rows = df[df["entry_mode"].str.startswith("B_")]
+    assert (b_rows["fill_assumption"] == "assumed_fill_sensitivity_range").all()
+    d_rows = df[df["entry_mode"] == "D_dryup_no_confirm"]
+    assert (d_rows["fill_assumption"] == "next_session_open").all()
 
     parser = build_parser()
     assert "pullback-study" in parser.format_help()

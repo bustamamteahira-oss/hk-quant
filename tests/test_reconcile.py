@@ -147,9 +147,12 @@ def test_reconcile_quarantines_invalid_ohlc_and_non_hkex_nominal_close(tmp_path)
             # Non-HKEX vendor with close outside [low, high] -> MUST NOT use HKEX nominal exception!
             {"stock_code": "00999", "trade_date": d_nom_vendor, "open": 4.0, "high": 4.1, "low": 3.9, "close": 4.8, "volume": 1000, "amount": 4800.0, "turnover_rate": None},
         ])
+        d_nom_posvol = date(2026, 2, 5)
         hk_bars = pd.DataFrame([
             # Official HKEX nominal close outside [low, high] with valid open inside [low, high] -> allowed!
             {"stock_code": "00999", "trade_date": d_nom_hkex, "open": 4.0, "high": 4.1, "low": 3.9, "close": 4.3, "volume": 1000, "amount": 4000.0, "turnover_rate": None},
+            # Official HKEX nominal-only (O/H/L=NULL) WITH positive board-lot volume -> MUST be quarantined!
+            {"stock_code": "00999", "trade_date": d_nom_posvol, "open": None, "high": None, "low": None, "close": 4.3, "volume": 50000, "amount": 215000.0, "turnover_rate": None},
         ])
         store.save_bars(tc_bars, "tencent_finance", "raw", provider_used="tencent_finance", currency="HKD")
         store.save_bars(hk_bars, "hkex_daily_quotations", "raw", provider_used="hkex_daily_quotations", currency="HKD")

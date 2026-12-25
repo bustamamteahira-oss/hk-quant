@@ -93,9 +93,9 @@ hkrocket serve --host 127.0.0.1 --port 8080 --open
 | `build-triple-barrier` | 生成三重障碍毛收益标签（开盘跳空穿障按实际开盘价结算，同日双触保守判负） |
 | `event-study --horizon N` | 统计指定 N 日标签与数据源的放量异动条件 |
 | `surge-study` | 运行 Phase 2A-5 全量研究套件（`A–J`、池内排序器、状态开关、自适应止损、真嵌套 WF） |
-| `monte-carlo` | 运行 2 阶段向量化蒙特卡洛（重叠校正补集 SE + 启发式 Bonferroni 初筛 + 配对区块 Bootstrap CI，仅用 Train/Val 排序选优） |
-| `touch-study` | 运行高速向量化 `MFE_x >= y` 触达概率蒙特卡洛（精确 `z_hkd` 匹配基准 + 配对区块 Bootstrap CI + 无泄漏 Train/Val 选优） |
-| `pullback-study` | 对比追高、假设成交回踩限价与真「突破→缩量回踩→守住支撑→收回确认→次日开盘」v2 策略，统一母队列并区分 `until_exit` 与 `full_window` 回撤 |
+| `monte-carlo` | 运行 2 阶段向量化蒙特卡洛（默认严格 `T+1`、Stage 2 同 `(z_hkd, active_days_min)` 冷却匹配基准、重叠校正补集 SE + 启发式 Bonferroni 初筛 + 精确截断配对区块 Bootstrap CI） |
+| `touch-study` | 运行高速向量化 `MFE_x >= y` 触达概率蒙特卡洛（默认严格 `T+1`、同 `(z_hkd, active_days_min)` 冷却匹配基准 + 精确截断配对区块 Bootstrap CI + 无泄漏 Train/Val 选优） |
+| `pullback-study` | 对比追高、假设成交敏感性区间与真「突破→缩量回踩→守住支撑→收回确认→次日开盘」v2.1 策略（fail-closed、有效观察分母、`until_exit` 无退出日极值污染） |
 | `daily-scan` | 秒级收盘后候选扫描（内置 `G`/`I5`/`F`/`G宽30`/`MC200万` 及 `TOUCH_*`），可选同步更新纸面台账 |
 | `paper-track` | 自动追加/回填纸面跟踪台账（记录信号与重算双版本溯源，按规则独立冷却，按障碍分档并行记账） |
 | `serve` | 启动仅绑定 `127.0.0.1` 的集成化本地网页工作台（Tab 01–08） |

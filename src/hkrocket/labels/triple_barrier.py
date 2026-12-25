@@ -13,6 +13,7 @@ TRIPLE_BARRIER_COLUMNS = [
     "profit_take",
     "stop_loss",
     "entry_date",
+    "entry_timing",
     "entry_price",
     "exit_date",
     "exit_price",
@@ -142,6 +143,7 @@ def compute_triple_barrier_for_security(
             raise ValueError("horizons must be positive integers")
 
         entry_dates: list[object] = [None] * n_rows
+        entry_timings = ["not_evaluated"] * n_rows
         entry_prices = np.full(n_rows, np.nan, dtype="float64")
         exit_dates: list[object] = [None] * n_rows
         exit_prices = np.full(n_rows, np.nan, dtype="float64")
@@ -181,13 +183,18 @@ def compute_triple_barrier_for_security(
             win_span_sessions[i] = float(horizon)
             win_coverage_status[i] = "not_evaluated"
 
-            if max_entry_session_gap is not None and (e_sidx - s_sidx) > max_entry_session_gap:
+            entry_gap = e_sidx - s_sidx
+            if max_entry_session_gap is not None and entry_gap > max_entry_session_gap:
+                entry_timings[i] = "gap_entry"
                 statuses[i] = "suspended_or_gap_entry"
                 continue
 
             if not (np.isfinite(e_price) and e_price > 0 and np.isfinite(e_vol) and e_vol > 0):
+                entry_timings[i] = "gap_entry"
                 statuses[i] = "entry_not_tradable_or_invalid"
                 continue
+
+            entry_timings[i] = "next_session_entry" if entry_gap == 1 else "delayed_resume_entry"
 
             start_p = int(np.searchsorted(sidx_arr, e_sidx, side="left"))
             end_p = int(np.searchsorted(sidx_arr, target_end_sidx, side="right"))
@@ -320,6 +327,7 @@ def compute_triple_barrier_for_security(
             "profit_take": pt,
             "stop_loss": sl,
             "entry_date": entry_dates,
+            "entry_timing": entry_timings,
             "entry_price": entry_prices,
             "exit_date": exit_dates,
             "exit_price": exit_prices,
