@@ -45,19 +45,45 @@ RULE_EXIT_PROFILES: dict[str, tuple[int, float, float]] = {
     "TOUCH_15D_P30_VR5_P4": (15, 0.30, -0.15),
     "G_DUAL_RV6_H30_P50_S20": (30, 0.50, -0.20),
     "MC_2M_BRK10_P4_H30_P50_S20": (30, 0.50, -0.20),
+    "ML_CH_ENSEMBLE_TOP5": (30, 0.30, -0.15),
+    "ML_CH_LGBM_TOP5": (30, 0.30, -0.15),
+    "ML_CH_SKLEARN_TOP5": (30, 0.30, -0.15),
+    "ML_CH_LINEAR_TOP5": (30, 0.30, -0.15),
+    "ML_TB_ENSEMBLE_TOP5": (30, 0.30, -0.15),
+    "ML_TB_LGBM_TOP5": (30, 0.30, -0.15),
+    "ML_TB_SKLEARN_TOP5": (30, 0.30, -0.15),
+    "ML_TB_LINEAR_TOP5": (30, 0.30, -0.15),
     "ML_ENSEMBLE_TOP5": (30, 0.30, -0.15),
     "ML_LGBM_TOP5": (30, 0.30, -0.15),
     "ML_SKLEARN_TOP5": (30, 0.30, -0.15),
     "ML_LINEAR_TOP5": (30, 0.30, -0.15),
 }
 
-ML_TRACKED_RULES: tuple[str, ...] = (
+ML_CH_RULES: tuple[str, ...] = (
+    "ML_CH_ENSEMBLE_TOP5",
+    "ML_CH_LGBM_TOP5",
+    "ML_CH_SKLEARN_TOP5",
+    "ML_CH_LINEAR_TOP5",
+)
+
+ML_TB_RULES: tuple[str, ...] = (
+    "ML_TB_ENSEMBLE_TOP5",
+    "ML_TB_LGBM_TOP5",
+    "ML_TB_SKLEARN_TOP5",
+    "ML_TB_LINEAR_TOP5",
+)
+
+# Legacy v3 rows used ML_* names with fixed Triple-Barrier (30, +30%/-15%) semantics.
+ML_LEGACY_RULES: tuple[str, ...] = (
     "ML_ENSEMBLE_TOP5",
     "ML_LGBM_TOP5",
     "ML_SKLEARN_TOP5",
     "ML_LINEAR_TOP5",
 )
 
+ML_TRACKED_RULES: tuple[str, ...] = ML_CH_RULES + ML_TB_RULES + ML_LEGACY_RULES
+
+# Deterministic scan rules produced by run_daily_scan() and accepted by seed/daily-scan.
 ALL_RULE_COLS: tuple[str, ...] = (
     "TOUCH_10D_P15_VR5_P3",
     "TOUCH_15D_P15_VR4_P4",
@@ -76,6 +102,19 @@ ALL_RULE_COLS: tuple[str, ...] = (
     "J_IGNITION_RANK_TOP10",
     "MC_2M_BRK10_P4_H30_P50_S20",
 )
+
+# Complete set of rules summarized in paper_track_summary.csv (deterministic + ML products).
+SUMMARY_ALL_RULES: tuple[str, ...] = ALL_RULE_COLS + ML_TRACKED_RULES
+
+CLOSED_TB_STATUSES: frozenset[str] = frozenset({
+    "complete_upper_hit",
+    "complete_lower_hit",
+    "complete_ambiguous_same_day",
+    "complete_timeout",
+    "complete_chandelier_exit",
+    "complete_ratchet_exit",
+    "complete_initial_stop",
+})
 
 LEDGER_COLUMNS: tuple[str, ...] = (
     "signal_date",
@@ -121,9 +160,15 @@ LEDGER_COLUMNS: tuple[str, ...] = (
     "mkt_breadth_above_ma20",
     "regime_on_dual",
     "hit_reason",
+    "exit_mode",
     "profit_take",
     "stop_loss",
     "horizon",
+    "ratchet_arm",
+    "ratchet_lock",
+    "trail_arm",
+    "trail_pct",
+    "entry_max_gap",
     "entry_date",
     "entry_raw_open",
     "entry_tr_open",
@@ -148,6 +193,7 @@ LEDGER_COLUMNS: tuple[str, ...] = (
     "upper_hit_any_full_window",
     "full_window_status",
     "exit_day_path_ambiguous",
+    "chandelier_reason",
     "tb_status",
     "tb_exit_date",
     "tb_exit_ret",
@@ -557,7 +603,7 @@ def _evaluate_ledger_row_forward(
     date_to_sidx: dict[date, int],
     max_data_date: date,
     *,
-    max_entry_session_gap: int = 5,
+    max_entry_session_gap: int = 1,
 ) -> dict:
     """Backfill forward realized gross outcomes matching ``triple_barrier.py`` semantics."""
     sig_date = pd.Timestamp(row["signal_date"]).date()
@@ -565,10 +611,15 @@ def _evaluate_ledger_row_forward(
     pt = float(row["profit_take"])
     sl = float(row["stop_loss"])
     horizon = int(row["horizon"])
+    row_gap = row.get("entry_max_gap")
+    eff_max_gap = int(float(row_gap)) if (row_gap is not None and pd.notna(row_gap)) else int(max_entry_session_gap)
+    eff_max_gap = max(1, eff_max_gap)
     tr_close_sig_fallback = float(row["tr_close_sig"]) if pd.notna(row["tr_close_sig"]) else np.nan
     max_data_sidx = date_to_sidx.get(max_data_date, -1)
 
     res = {
+        "exit_mode": "fixed_tb",
+        "entry_max_gap": eff_max_gap,
         "entry_date": None,
         "entry_raw_open": np.nan,
         "entry_tr_open": np.nan,
@@ -593,6 +644,7 @@ def _evaluate_ledger_row_forward(
         "upper_hit_any_full_window": False,
         "full_window_status": "not_evaluated",
         "exit_day_path_ambiguous": False,
+        "chandelier_reason": "",
         "tb_status": "pending_entry",
         "tb_exit_date": None,
         "tb_exit_ret": np.nan,
@@ -616,7 +668,7 @@ def _evaluate_ledger_row_forward(
 
     entry_sidx = int(sidxs[after_pos])
     entry_gap = entry_sidx - sig_sidx
-    if entry_gap > max_entry_session_gap:
+    if entry_gap > eff_max_gap:
         res["entry_status"] = STATUS_GAP_ENTRY
         res["entry_timing"] = "gap_entry"
         res["tb_status"] = STATUS_GAP_ENTRY
@@ -852,9 +904,9 @@ def _evaluate_ledger_row_forward(
         return res
 
     internal_gap = (
-        (len(w_sidx) > 1 and bool((np.diff(w_sidx) > max_entry_session_gap).any()))
-        or ((int(w_sidx[0]) - entry_sidx) > max_entry_session_gap)
-        or ((target_end_sidx - int(w_sidx[-1])) > max_entry_session_gap)
+        (len(w_sidx) > 1 and bool((np.diff(w_sidx) > eff_max_gap).any()))
+        or ((int(w_sidx[0]) - entry_sidx) > eff_max_gap)
+        or ((target_end_sidx - int(w_sidx[-1])) > eff_max_gap)
     )
     if internal_gap:
         res["tb_status"] = STATUS_GAP_WINDOW
@@ -870,11 +922,317 @@ def _evaluate_ledger_row_forward(
     return res
 
 
+def _evaluate_ledger_row_chandelier(
+    row: dict,
+    stock_bars: pd.DataFrame | None,
+    date_to_sidx: dict[date, int],
+    max_data_date: date,
+    *,
+    max_entry_session_gap: int = 1,
+) -> dict:
+    """Backfill forward outcomes using the exact v4 daily-OHLC-honest Ratchet/Chandelier state machine."""
+    sig_date = pd.Timestamp(row["signal_date"]).date()
+    sig_sidx = date_to_sidx.get(sig_date)
+    horizon = int(row["horizon"]) if pd.notna(row.get("horizon")) else 30
+    initial_sl = float(row["stop_loss"]) if pd.notna(row.get("stop_loss")) else -0.15
+    ratchet_arm = float(row["ratchet_arm"]) if pd.notna(row.get("ratchet_arm")) else 0.20
+    ratchet_lock = float(row["ratchet_lock"]) if pd.notna(row.get("ratchet_lock")) else 0.05
+    trail_arm = float(row["trail_arm"]) if pd.notna(row.get("trail_arm")) else 0.30
+    trail_pct = float(row["trail_pct"]) if pd.notna(row.get("trail_pct")) else 0.12
+    row_gap = row.get("entry_max_gap")
+    eff_max_gap = int(float(row_gap)) if (row_gap is not None and pd.notna(row_gap)) else int(max_entry_session_gap)
+    eff_max_gap = max(1, eff_max_gap)
+    tr_close_sig_fallback = float(row["tr_close_sig"]) if pd.notna(row.get("tr_close_sig")) else np.nan
+    max_data_sidx = date_to_sidx.get(max_data_date, -1)
+
+    res = {
+        "exit_mode": "ratchet_chandelier",
+        "ratchet_arm": ratchet_arm,
+        "ratchet_lock": ratchet_lock,
+        "trail_arm": trail_arm,
+        "trail_pct": trail_pct,
+        "entry_max_gap": eff_max_gap,
+        "entry_date": None,
+        "entry_raw_open": np.nan,
+        "entry_tr_open": np.nan,
+        "entry_gap_pct": np.nan,
+        "entry_status": "pending_next_session",
+        "entry_timing": "pending",
+        "elapsed_sessions": 0,
+        "ret_3d_fwd": np.nan,
+        "ret_5d_fwd": np.nan,
+        "ret_10d_fwd": np.nan,
+        "ret_20d_fwd": np.nan,
+        "ret_30d_fwd": np.nan,
+        "latest_date": None,
+        "latest_ret": np.nan,
+        "mfe_so_far": np.nan,
+        "mae_so_far": np.nan,
+        "upper_hit_any_so_far": False,
+        "mfe_until_exit": np.nan,
+        "mae_until_exit": np.nan,
+        "mfe_full_window": np.nan,
+        "mae_full_window": np.nan,
+        "upper_hit_any_full_window": False,
+        "full_window_status": "not_evaluated",
+        "exit_day_path_ambiguous": False,
+        "chandelier_reason": "pending_entry",
+        "tb_status": "pending_entry",
+        "tb_exit_date": None,
+        "tb_exit_ret": np.nan,
+        "tb_holding_sessions": np.nan,
+    }
+    if sig_sidx is None or stock_bars is None or stock_bars.empty:
+        return res
+
+    sidxs = stock_bars["session_index"].to_numpy(dtype="int64")
+    after_pos = int(np.searchsorted(sidxs, sig_sidx, side="right"))
+    if after_pos >= len(sidxs):
+        return res
+
+    sig_pos = int(np.searchsorted(sidxs, sig_sidx, side="left"))
+    tr_close_sig = tr_close_sig_fallback
+    if sig_pos < len(sidxs) and int(sidxs[sig_pos]) == sig_sidx:
+        sb_c = stock_bars.iloc[sig_pos]["tr_close"]
+        if pd.notna(sb_c) and np.isfinite(float(sb_c)) and float(sb_c) > 0:
+            tr_close_sig = float(sb_c)
+
+    entry_sidx = int(sidxs[after_pos])
+    entry_gap = entry_sidx - sig_sidx
+    if entry_gap > eff_max_gap:
+        res["entry_status"] = STATUS_GAP_ENTRY
+        res["entry_timing"] = "gap_entry"
+        res["chandelier_reason"] = "gap_entry"
+        res["tb_status"] = STATUS_GAP_ENTRY
+        return res
+
+    e_bar = stock_bars.iloc[after_pos]
+    e_raw_o = float(e_bar["raw_open"]) if pd.notna(e_bar["raw_open"]) else np.nan
+    e_raw_v = float(e_bar["raw_volume"]) if pd.notna(e_bar["raw_volume"]) else np.nan
+    e_tr_o = float(e_bar["tr_open"]) if pd.notna(e_bar["tr_open"]) else np.nan
+    e_tr_h = float(e_bar["tr_high"]) if pd.notna(e_bar["tr_high"]) else np.nan
+    e_tr_l = float(e_bar["tr_low"]) if pd.notna(e_bar["tr_low"]) else np.nan
+    e_tr_c = float(e_bar["tr_close"]) if pd.notna(e_bar["tr_close"]) else np.nan
+    res["entry_date"] = e_bar["trade_date"]
+    res["entry_raw_open"] = e_raw_o
+    res["entry_tr_open"] = e_tr_o
+    if not (_bar_is_valid(e_tr_o, e_tr_h, e_tr_l, e_tr_c) and np.isfinite(e_raw_v) and e_raw_v > 0):
+        res["entry_status"] = STATUS_BAD_ENTRY
+        res["entry_timing"] = "invalid_entry_data"
+        res["chandelier_reason"] = "invalid_entry_data"
+        res["tb_status"] = STATUS_BAD_ENTRY
+        return res
+
+    res["entry_status"] = "entered"
+    res["entry_timing"] = "next_session_entry" if entry_gap == 1 else "delayed_resume_entry"
+    if np.isfinite(tr_close_sig) and tr_close_sig > 0:
+        res["entry_gap_pct"] = e_tr_o / tr_close_sig - 1.0
+
+    target_end_sidx = entry_sidx + horizon - 1
+    end_pos = int(np.searchsorted(sidxs, target_end_sidx, side="right"))
+    win = stock_bars.iloc[after_pos:end_pos]
+    if win.empty:
+        return res
+
+    w_sidx = win["session_index"].to_numpy(dtype="int64")
+    w_dates = win["trade_date"].tolist()
+    w_o = win["tr_open"].to_numpy(dtype="float64")
+    w_h = win["tr_high"].to_numpy(dtype="float64")
+    w_l = win["tr_low"].to_numpy(dtype="float64")
+    w_c = win["tr_close"].to_numpy(dtype="float64")
+    w_v = win["raw_volume"].to_numpy(dtype="float64")
+
+    res["elapsed_sessions"] = int(min(max_data_sidx, target_end_sidx) - entry_sidx + 1) if max_data_sidx >= entry_sidx else 0
+
+    contig_prefix_len = 0
+    for j in range(len(w_sidx)):
+        prev_sj = entry_sidx if j == 0 else int(w_sidx[j - 1])
+        if (int(w_sidx[j]) - prev_sj) > 1:
+            break
+        if not (_bar_is_valid(w_o[j], w_h[j], w_l[j], w_c[j]) and np.isfinite(w_v[j]) and w_v[j] > 0.0):
+            break
+        contig_prefix_len += 1
+    if contig_prefix_len > 0:
+        last_j = contig_prefix_len - 1
+        res["latest_date"] = w_dates[last_j]
+        res["latest_ret"] = float(w_c[last_j] / e_tr_o - 1.0)
+        sidx_pos_map = {int(s): i for i, s in enumerate(w_sidx[:contig_prefix_len])}
+        for k_days, col in ((3, "ret_3d_fwd"), (5, "ret_5d_fwd"), (10, "ret_10d_fwd"), (20, "ret_20d_fwd"), (30, "ret_30d_fwd")):
+            if k_days <= horizon:
+                p = sidx_pos_map.get(entry_sidx + k_days - 1)
+                if p is not None and np.isfinite(w_c[p]) and w_c[p] > 0:
+                    res[col] = float(w_c[p] / e_tr_o - 1.0)
+
+    stop_px = e_tr_o * (1.0 + initial_sl)
+    floor_px = e_tr_o * (1.0 + ratchet_lock)
+    arm_ratchet_px = e_tr_o * (1.0 + ratchet_arm)
+    arm_trail_px = e_tr_o * (1.0 + trail_arm)
+    upper_20_px = e_tr_o * 1.20
+    peak_high = e_tr_o
+    max_h_until = e_tr_o
+    min_l_until = e_tr_o
+    max_h_full = -np.inf
+    min_l_full = np.inf
+    u_any_until = False
+    u_any_full = False
+    full_contiguous = True
+    pre_res_gap = False
+    pre_res_bad = False
+    fw_gap_after_exit = False
+    fw_bad_after_exit = False
+    fw_obs_ok = 0
+    resolved = False
+
+    for i in range(len(w_sidx)):
+        cur_sidx = int(w_sidx[i])
+        prev_sidx = entry_sidx if i == 0 else int(w_sidx[i - 1])
+        is_gap = (cur_sidx - prev_sidx) > 1
+        if is_gap:
+            full_contiguous = False
+            if not resolved:
+                pre_res_gap = True
+                break
+            fw_gap_after_exit = True
+            continue
+        ok = _bar_is_valid(w_o[i], w_h[i], w_l[i], w_c[i])
+        tradable = np.isfinite(w_v[i]) and w_v[i] > 0.0
+        if not ok:
+            full_contiguous = False
+            if not resolved:
+                pre_res_bad = True
+                break
+            fw_bad_after_exit = True
+            continue
+        if not tradable:
+            full_contiguous = False
+            if not resolved:
+                pre_res_gap = True
+                break
+            fw_bad_after_exit = True
+            continue
+
+        if full_contiguous:
+            max_h_full = max(max_h_full, float(w_h[i]))
+            min_l_full = min(min_l_full, float(w_l[i]))
+            if w_h[i] >= upper_20_px:
+                u_any_full = True
+            fw_obs_ok += 1
+
+        if resolved:
+            continue
+
+        k = int(cur_sidx - entry_sidx + 1)
+        if k == 1:
+            active_stop = stop_px
+            mode = 0
+        else:
+            active_stop = stop_px
+            mode = 0
+            if peak_high >= arm_ratchet_px:
+                active_stop = max(active_stop, floor_px)
+                mode = 1
+            if peak_high >= arm_trail_px:
+                tr_stop = peak_high * (1.0 - trail_pct)
+                if tr_stop > active_stop:
+                    active_stop = tr_stop
+                    mode = 2
+
+        if k > 1 and w_o[i] <= active_stop:
+            px_ex = float(w_o[i])
+            max_h_until = max(max_h_until, px_ex)
+            min_l_until = min(min_l_until, px_ex)
+            rsn = "chandelier_gap" if mode == 2 else ("ratchet_gap" if mode == 1 else "stop_gap")
+            res["chandelier_reason"] = rsn
+            res["tb_status"] = "complete_chandelier_exit" if mode == 2 else ("complete_ratchet_exit" if mode == 1 else "complete_initial_stop")
+            res["tb_exit_date"] = w_dates[i]
+            res["tb_exit_ret"] = float(px_ex / e_tr_o - 1.0)
+            res["tb_holding_sessions"] = k
+            resolved = True
+        elif w_l[i] <= active_stop:
+            px_ex = float(active_stop)
+            max_h_until = max(max_h_until, px_ex)
+            min_l_until = min(min_l_until, px_ex)
+            rsn = "chandelier_stop" if mode == 2 else ("ratchet_stop" if mode == 1 else "initial_stop")
+            res["chandelier_reason"] = rsn
+            res["tb_status"] = "complete_chandelier_exit" if mode == 2 else ("complete_ratchet_exit" if mode == 1 else "complete_initial_stop")
+            res["tb_exit_date"] = w_dates[i]
+            res["tb_exit_ret"] = float(px_ex / e_tr_o - 1.0)
+            res["tb_holding_sessions"] = k
+            resolved = True
+        else:
+            max_h_until = max(max_h_until, float(w_h[i]))
+            min_l_until = min(min_l_until, float(w_l[i]))
+            peak_high = max(peak_high, float(w_h[i]))
+            if w_h[i] >= upper_20_px:
+                u_any_until = True
+
+    if fw_gap_after_exit or pre_res_gap:
+        fw_status = "gap_after_exit" if resolved else "gap_in_window"
+    elif fw_bad_after_exit or pre_res_bad:
+        fw_status = "bad_bar_after_exit" if resolved else "bad_bar_in_window"
+    elif max_data_sidx < target_end_sidx:
+        fw_status = "partial_after_exit" if resolved else "open_partial"
+    elif fw_obs_ok < horizon:
+        fw_status = "partial_after_exit" if resolved else "incomplete"
+    else:
+        fw_status = "complete"
+    res["full_window_status"] = fw_status
+    res["upper_hit_any_so_far"] = u_any_until
+    res["upper_hit_any_full_window"] = u_any_full
+    res["mfe_until_exit"] = float(max_h_until / e_tr_o - 1.0)
+    res["mae_until_exit"] = float(min_l_until / e_tr_o - 1.0)
+    res["mfe_so_far"] = res["mfe_until_exit"]
+    res["mae_so_far"] = res["mae_until_exit"]
+    if np.isfinite(max_h_full):
+        res["mfe_full_window"] = float(max_h_full / e_tr_o - 1.0)
+    if np.isfinite(min_l_full):
+        res["mae_full_window"] = float(min_l_full / e_tr_o - 1.0)
+
+    if resolved:
+        return res
+    if pre_res_gap:
+        res["chandelier_reason"] = "suspended_or_gap_window"
+        res["tb_status"] = STATUS_GAP_WINDOW
+        return res
+    if pre_res_bad:
+        res["chandelier_reason"] = "bad_future_bar"
+        res["tb_status"] = STATUS_BAD_FUTURE
+        return res
+    if max_data_sidx < target_end_sidx:
+        res["chandelier_reason"] = "open"
+        res["tb_status"] = "open"
+        return res
+    if fw_obs_ok < horizon:
+        res["chandelier_reason"] = "incomplete"
+        res["tb_status"] = STATUS_INCOMPLETE
+        return res
+    res["chandelier_reason"] = "timeout"
+    res["tb_status"] = "complete_timeout"
+    res["tb_exit_date"] = w_dates[-1]
+    res["tb_exit_ret"] = float(w_c[-1] / e_tr_o - 1.0)
+    res["tb_holding_sessions"] = horizon
+    return res
+
+
+def _infer_slice_exit_mode(df: pd.DataFrame) -> str:
+    if df.empty or "exit_mode" not in df.columns:
+        return "fixed_tb"
+    modes = {
+        str(x).strip()
+        for x in df["exit_mode"].dropna().tolist()
+        if str(x).strip() and str(x).strip() != "nan"
+    }
+    if not modes:
+        return "fixed_tb"
+    return next(iter(modes)) if len(modes) == 1 else "mixed"
+
+
 def _summarize_paper_ledger(ledger: pd.DataFrame, rules: tuple[str, ...]) -> pd.DataFrame:
     if ledger.empty:
         return pd.DataFrame()
     has_fresh_rules = "fresh_rules" in ledger.columns
     has_mode = "record_mode" in ledger.columns
+    has_exit_mode = "exit_mode" in ledger.columns
     fresh_all = ledger[~ledger["in_cooldown_10s"].map(_parse_bool)]
     slices: list[tuple[str, pd.DataFrame]] = [
         ("ALL_TRACKED_FRESH", fresh_all),
@@ -890,8 +1248,24 @@ def _summarize_paper_ledger(ledger: pd.DataFrame, rules: tuple[str, ...]) -> pd.
             ("SEEDED_REPLAY_FRESH", replay_df[~replay_df["in_cooldown_10s"].map(_parse_bool)] if not replay_df.empty else replay_df),
             ("SEEDED_REPLAY_INCL_COOLDOWN", replay_df),
         ])
-    for rn in rules:
+    if has_exit_mode:
+        em = ledger["exit_mode"].fillna("fixed_tb").astype(str)
+        ch_df = ledger[em == "ratchet_chandelier"]
+        if not ch_df.empty:
+            slices.append(("ML_CH_FORWARD_FRESH", ch_df[~ch_df["in_cooldown_10s"].map(_parse_bool)]))
+        ml_tb_mask = ledger["rules_triggered"].fillna("").astype(str).apply(
+            lambda s: any(p in s.split("|") for p in ML_TB_RULES + ML_LEGACY_RULES)
+        )
+        tb_df = ledger[ml_tb_mask & (em != "ratchet_chandelier")]
+        if not tb_df.empty:
+            slices.append(("ML_TB_FORWARD_FRESH", tb_df[~tb_df["in_cooldown_10s"].map(_parse_bool)]))
+
+    # Always summarize requested deterministic rules PLUS any ML rule present in the ledger.
+    all_rules_to_sum = list(dict.fromkeys([*rules, *ML_TRACKED_RULES]))
+    for rn in all_rules_to_sum:
         sub = ledger[ledger["rules_triggered"].fillna("").astype(str).apply(lambda s: rn in s.split("|"))]
+        if sub.empty:
+            continue
         if has_fresh_rules:
             sub_fresh = sub[sub["fresh_rules"].fillna("").astype(str).apply(lambda s: rn in s.split("|"))]
         else:
@@ -908,9 +1282,9 @@ def _summarize_paper_ledger(ledger: pd.DataFrame, rules: tuple[str, ...]) -> pd.
         if df.empty:
             continue
         tb = df["tb_status"].fillna("").astype(str)
-        closed = tb.isin(["complete_upper_hit", "complete_lower_hit", "complete_ambiguous_same_day", "complete_timeout"])
-        u = int((tb == "complete_upper_hit").sum())
-        dn = int((tb == "complete_lower_hit").sum())
+        closed = tb.isin(CLOSED_TB_STATUSES)
+        u = int(tb.isin(["complete_upper_hit", "complete_chandelier_exit", "complete_ratchet_exit"]).sum())
+        dn = int(tb.isin(["complete_lower_hit", "complete_initial_stop"]).sum())
         amb = int((tb == "complete_ambiguous_same_day").sum())
         tout = int((tb == "complete_timeout").sum())
         c_n = int(closed.sum())
@@ -919,6 +1293,7 @@ def _summarize_paper_ledger(ledger: pd.DataFrame, rules: tuple[str, ...]) -> pd.
         open_r = pd.to_numeric(df.loc[tb == "open", "latest_ret"], errors="coerce")
         rows.append({
             "slice": label,
+            "exit_mode": _infer_slice_exit_mode(df),
             "total_rows": int(len(df)),
             "pending_entry": int((tb == "pending_entry").sum()),
             "open_count": int((tb == "open").sum()),
@@ -937,6 +1312,55 @@ def _summarize_paper_ledger(ledger: pd.DataFrame, rules: tuple[str, ...]) -> pd.
     return pd.DataFrame(rows)
 
 
+def _write_paper_summary_files(
+    out_df: pd.DataFrame,
+    out_dir: Path,
+    lpath: Path,
+    target_date: date,
+    dataset_version: str,
+    policy_version: str,
+    code_commit: str,
+    added_rows: int,
+    valid_rules: tuple[str, ...],
+    max_entry_session_gap: int,
+) -> tuple[pd.DataFrame, Path, Path]:
+    sum_df = _summarize_paper_ledger(out_df, valid_rules)
+    sum_csv = out_dir / "paper_track_summary.csv"
+    _atomic_write_csv(sum_df, sum_csv)
+
+    def _fmt_pct(v: object, signed: bool = False) -> str:
+        if v is None or pd.isna(v):
+            return "—"
+        return f"{float(v)*100:+.2f}%" if signed else f"{float(v)*100:.2f}%"
+
+    gap_desc = "严格 T+1 开盘入场" if int(max_entry_session_gap) == 1 else f"信号后最多容许 {int(max_entry_session_gap)} 个 XHKG 交易日延迟开盘入场"
+    md_lines = [
+        f"# 模拟盘前向跟踪台账汇总（截至 `{target_date}`）",
+        "",
+        f"- 台账文件：`{lpath.name}` | 总记录：**{len(out_df):,}** | 本次新增：**{added_rows:,}** | 当前数据包：`{dataset_version}` (`{policy_version}` / `{code_commit}`)",
+        f"- 口径说明：{gap_desc}（可按每行 `entry_max_gap` 覆盖），纯毛收益（不含佣金/印花税/滑点），开盘跳空穿障按实际开盘价结算。",
+        "- 双轨 ML 前向产品：`ML_CH_*` 使用与 `ml_alpha` 完全一致的 **棘轮/吊灯移动止盈状态机**（`exit_mode=ratchet_chandelier`）；`ML_TB_*` 与旧版 `ML_*` 使用 **30日 +30%/-15% 固定障碍**（`exit_mode=fixed_tb`）。",
+        "- 平行退出规则：`G`/`I5`/`F` 默认 `20日 +30%/-15%`；`TOUCH_10D_P15_VR5_P3` 为 `10日 +15%/-15%`；`TOUCH_15D_P15_VR4_P4` 为 `15日 +15%/-15%`；`TOUCH_15D_P30_VR5_P4` 为 `15日 +30%/-15%`；`G_DUAL_RV6_H30_P50_S20` 与 `MC_2M_BRK10_P4_H30_P50_S20` 为 `30日 +50%/-20%`。**比较表现请看各规则独立行，不要混看 `ALL_TRACKED`。**",
+        "- 指标提示：`u/(u+l)` 在固定障碍下为上下障碍条件比，在移动止盈下为（锁定止盈/移动止盈退出）占（非超时退出）比例；判断总体期望请优先看**完结毛均**。",
+        "- 验证提示：`seeded_replay` 为历史回放预热，仅用于校验口径一致性，不能视为前向跟踪；真正前向验证只看 `live_recorded`。",
+        "- 冷却规则：各策略分别维护独立 10 个交易日冷却状态（`fresh_rules`），互不遮挡。",
+        "",
+        "| 分组 | 退出模式 | 总数 | 待入场 | 持仓中 | 已完结 | 止盈/锁定 | 止损 | 超时 | u/(u+l)条件比 | 完结毛均 | 完结中位 | 在仓浮盈 | 平均开盘跳空 |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for _, sr in sum_df.iterrows():
+        md_lines.append(
+            f"| `{sr['slice']}` | `{sr.get('exit_mode', 'fixed_tb')}` | {int(sr['total_rows'])} | {int(sr['pending_entry'])} | {int(sr['open_count'])} "
+            f"| {int(sr['closed_complete_count'])} | {int(sr['upper_hit_count'])} | {int(sr['lower_hit_count'])} "
+            f"| {int(sr['timeout_count'])} | {_fmt_pct(sr['closed_u_over_ul'])} "
+            f"| {_fmt_pct(sr['closed_gross_ret_mean'], True)} | {_fmt_pct(sr['closed_gross_ret_median'], True)} "
+            f"| {_fmt_pct(sr['open_unrealized_ret_mean'], True)} | {_fmt_pct(sr['avg_entry_gap_pct'], True)} |"
+        )
+    sum_md = out_dir / "paper_track_summary.md"
+    sum_md.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+    return sum_df, sum_csv, sum_md
+
+
 def update_paper_track(
     bundle_dir: str | Path,
     *,
@@ -949,7 +1373,7 @@ def update_paper_track(
     stop_loss: float = -0.15,
     horizon: int = 20,
     cooldown_sessions: int = 10,
-    max_entry_session_gap: int = 5,
+    max_entry_session_gap: int = 1,
     record_mode: str = "live_recorded",
     _precomputed_panel: pd.DataFrame | None = None,
 ) -> dict:
@@ -998,10 +1422,13 @@ def update_paper_track(
         eff_sl = round(float(sl_val), 4) if pd.notna(sl_val) else round(float(stop_loss), 4)
         return (eff_h, eff_pt, eff_sl)
 
-    # Build lookup of existing row indices (signal_date, stock_code, horizon, pt, sl) preserving live_recorded rows.
+    # Build lookup of existing fixed_tb row indices preserving live_recorded & ratchet_chandelier rows separately.
     existing_idx_by_key: dict[tuple[date, str, int, float, float], int] = {}
     if not existing.empty:
         for e_pos, er in existing.iterrows():
+            em_v = str(er.get("exit_mode") or "fixed_tb").strip()
+            if em_v == "ratchet_chandelier":
+                continue
             eh, ept, esl = _row_exit_key(er)
             existing_idx_by_key[(er["signal_date"], er["stock_code"], eh, ept, esl)] = int(e_pos)
 
@@ -1231,10 +1658,16 @@ def update_paper_track(
             updated_records.append(rec)
             continue
 
-        fwd = _evaluate_ledger_row_forward(
-            rec, bars_by_code.get(str(rec["stock_code"]).zfill(5)),
-            d_to_s, eff_max_date, max_entry_session_gap=max_entry_session_gap,
-        )
+        if str(rec.get("exit_mode") or "").strip() == "ratchet_chandelier":
+            fwd = _evaluate_ledger_row_chandelier(
+                rec, bars_by_code.get(str(rec["stock_code"]).zfill(5)),
+                d_to_s, eff_max_date, max_entry_session_gap=max_entry_session_gap,
+            )
+        else:
+            fwd = _evaluate_ledger_row_forward(
+                rec, bars_by_code.get(str(rec["stock_code"]).zfill(5)),
+                d_to_s, eff_max_date, max_entry_session_gap=max_entry_session_gap,
+            )
         rec.update(fwd)
         # Preserve original signal-time provenance; always stamp latest evaluation provenance.
         if not rec.get("dataset_version") or pd.isna(rec.get("dataset_version")):
@@ -1256,41 +1689,18 @@ def update_paper_track(
     for c in LEDGER_COLUMNS:
         if c not in out_df.columns:
             out_df[c] = np.nan
-    out_df = out_df[list(LEDGER_COLUMNS)].sort_values(["signal_date", "stock_code", "horizon"], ascending=[False, True, True]).reset_index(drop=True)
+    out_df["exit_mode"] = out_df["exit_mode"].fillna("fixed_tb").astype(str)
+    out_df = out_df[list(LEDGER_COLUMNS)].sort_values(
+        ["signal_date", "stock_code", "horizon", "exit_mode"],
+        ascending=[False, True, True, True],
+    ).reset_index(drop=True)
     _atomic_write_csv(out_df, lpath)
 
-    sum_df = _summarize_paper_ledger(out_df, valid_rules)
-    sum_csv = out_dir / "paper_track_summary.csv"
-    _atomic_write_csv(sum_df, sum_csv)
-
-    def _fmt_pct(v: object, signed: bool = False) -> str:
-        if v is None or pd.isna(v):
-            return "—"
-        return f"{float(v)*100:+.2f}%" if signed else f"{float(v)*100:.2f}%"
-
-    md_lines = [
-        f"# 模拟盘前向跟踪台账汇总（截至 `{target_date}`）",
-        "",
-        f"- 台账文件：`{lpath.name}` | 总记录：**{len(out_df):,}** | 本次新增：**{len(new_rows):,}** | 当前数据包：`{dataset_version}` (`{policy_version}` / `{code_commit}`)",
-        "- 口径说明：信号后下一条有效日线开盘入场（数据缺失时最多容许 5 个 XHKG 交易日延迟），纯毛收益（不含佣金/印花税/滑点），开盘跳空穿障按实际开盘价结算。",
-        "- 平行退出规则：`G`/`I5`/`F` 默认 `20日 +30%/-15%`；`TOUCH_10D_P15_VR5_P3` 为 `10日 +15%/-15%`；`TOUCH_15D_P15_VR4_P4` 为 `15日 +15%/-15%`；`TOUCH_15D_P30_VR5_P4` 为 `15日 +30%/-15%`；`G_DUAL_RV6_H30_P50_S20` 与 `MC_2M_BRK10_P4_H30_P50_S20` 为 `30日 +50%/-20%`。**比较表现请看各规则独立行，不要混看 `ALL_TRACKED`。**",
-        "- 指标提示：`u/(u+l)` 为**上下障碍条件比例**（不含超时与同日双向歧义单），不是总体胜率；判断总体期望请优先看**完结毛均**。",
-        "- 验证提示：`seeded_replay` 为历史回放预热，仅用于校验口径一致性，不能视为前向跟踪；真正前向验证只看 `live_recorded`。",
-        "- 冷却规则：各策略分别维护独立 10 个交易日冷却状态（`fresh_rules`），互不遮挡。",
-        "",
-        "| 分组 | 总数 | 待入场 | 持仓中 | 已完结 | 暴涨 | 止损 | 超时 | u/(u+l)条件比 | 完结毛均 | 完结中位 | 在仓浮盈 | 平均开盘跳空 |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
-    ]
-    for _, sr in sum_df.iterrows():
-        md_lines.append(
-            f"| `{sr['slice']}` | {int(sr['total_rows'])} | {int(sr['pending_entry'])} | {int(sr['open_count'])} "
-            f"| {int(sr['closed_complete_count'])} | {int(sr['upper_hit_count'])} | {int(sr['lower_hit_count'])} "
-            f"| {int(sr['timeout_count'])} | {_fmt_pct(sr['closed_u_over_ul'])} "
-            f"| {_fmt_pct(sr['closed_gross_ret_mean'], True)} | {_fmt_pct(sr['closed_gross_ret_median'], True)} "
-            f"| {_fmt_pct(sr['open_unrealized_ret_mean'], True)} | {_fmt_pct(sr['avg_entry_gap_pct'], True)} |"
-        )
-    sum_md = out_dir / "paper_track_summary.md"
-    sum_md.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+    _, sum_csv, sum_md = _write_paper_summary_files(
+        out_df, out_dir, lpath, target_date,
+        dataset_version, policy_version, code_commit,
+        len(new_rows), valid_rules, max_entry_session_gap,
+    )
 
     tb_s = out_df["tb_status"].astype(str)
     return {
@@ -1301,7 +1711,7 @@ def update_paper_track(
         "added_rows": len(new_rows),
         "total_rows": int(len(out_df)),
         "open_rows": int((tb_s == "open").sum()),
-        "closed_rows": int(tb_s.isin(["complete_upper_hit", "complete_lower_hit", "complete_ambiguous_same_day", "complete_timeout"]).sum()),
+        "closed_rows": int(tb_s.isin(CLOSED_TB_STATUSES).sum()),
     }
 
 
@@ -1662,11 +2072,26 @@ def record_ml_signals_to_ledger(
     horizon: int = 30,
     profit_take: float = 0.30,
     stop_loss: float = -0.15,
+    initial_sl: float | None = None,
+    ratchet_arm: float = 0.20,
+    ratchet_lock: float = 0.05,
+    trail_arm: float = 0.30,
+    trail_pct: float = 0.12,
+    max_entry_session_gap: int = 1,
+    include_fixed_tb: bool = True,
+    refresh_summary: bool = True,
 ) -> int:
     """Append latest day's ML Top-K picks into ``paper_track_ledger.csv`` as ``live_recorded``.
 
-    Idempotent on ``(signal_date, stock_code, horizon, profit_take, stop_loss)`` — merges ML rule
-    tags into ``rules_triggered`` if an entry already exists so existing rule-track rows are preserved.
+    Writes TWO explicit, non-colliding forward tracking products:
+    1. ``ML_CH_*`` (``exit_mode="ratchet_chandelier"``): exact forward validation of the
+       v4 daily-OHLC-honest Ratchet + Uncapped Chandelier trailing exit strategy.
+    2. ``ML_TB_*`` (``exit_mode="fixed_tb"``): fixed ``(horizon, profit_take, stop_loss)``
+       barrier comparator when ``include_fixed_tb=True``.
+
+    Idempotent on ``(signal_date, stock_code, exit_mode, horizon, profit_take, stop_loss, record_mode)``
+    so ``live_recorded`` rows NEVER merge into ``seeded_replay`` rows, and Chandelier rows NEVER
+    merge into Fixed-TB rows.
     """
     if latest_signals_df.empty:
         return 0
@@ -1691,101 +2116,148 @@ def record_ml_signals_to_ledger(
     for col in LEDGER_COLUMNS:
         if col not in existing.columns:
             existing[col] = np.nan
+    existing["exit_mode"] = existing["exit_mode"].fillna("fixed_tb").astype(str)
+    existing["record_mode"] = existing["record_mode"].fillna("live_recorded").astype(str)
 
-    existing_idx: dict[tuple[date, str, int, float, float], int] = {}
+    existing_idx: dict[tuple[date, str, str, int, float, float, str], int] = {}
     for idx_i, rec in existing.iterrows():
         h_v = int(float(rec["horizon"])) if pd.notna(rec.get("horizon")) else int(horizon)
         pt_v = round(float(rec["profit_take"]), 4) if pd.notna(rec.get("profit_take")) else round(float(profit_take), 4)
         sl_v = round(float(rec["stop_loss"]), 4) if pd.notna(rec.get("stop_loss")) else round(float(stop_loss), 4)
-        existing_idx[(rec["signal_date"], str(rec["stock_code"]).zfill(5), h_v, pt_v, sl_v)] = int(idx_i)
+        em_v = str(rec.get("exit_mode") or "fixed_tb").strip()
+        rm_v = str(rec.get("record_mode") or "live_recorded").strip()
+        existing_idx[(rec["signal_date"], str(rec["stock_code"]).zfill(5), em_v, h_v, pt_v, sl_v, rm_v)] = int(idx_i)
 
-    # Collect (rule_name -> set of stock_codes) for ensemble + each individual backend that ran.
-    rule_picks: dict[str, set[str]] = {}
     work = latest_signals_df.copy()
     work["stock_code"] = work["stock_code"].astype(str).str.zfill(5)
+    if "ml_alpha_score" in work.columns:
+        work["_sort_sc"] = pd.to_numeric(work["ml_alpha_score"], errors="coerce")
+        work = work.sort_values("_sort_sc", ascending=False, na_position="last")
     sig_d_val = pd.to_datetime(work["signal_date"].iloc[0]).date()
-    top_pri = work.head(max(1, int(top_k)))
-    rule_picks["ML_ENSEMBLE_TOP5"] = set(top_pri["stock_code"].tolist())
-    col_to_rule = (
-        ("rank_lightgbm", "ML_LGBM_TOP5"),
-        ("rank_sklearn", "ML_SKLEARN_TOP5"),
-        ("rank_numpy_linear", "ML_LINEAR_TOP5"),
-    )
-    for rcol, rname in col_to_rule:
-        if rcol in work.columns:
-            sub_r = work[pd.to_numeric(work[rcol], errors="coerce") <= max(1, int(top_k))]
-            if not sub_r.empty:
-                rule_picks[rname] = set(sub_r["stock_code"].tolist())
+    k_n = max(1, int(top_k))
 
-    code_to_rules: dict[str, list[str]] = {}
-    for rname, codes_set in rule_picks.items():
-        for sc in sorted(codes_set):
-            code_to_rules.setdefault(sc, []).append(rname)
+    # Build per-backend Top-K sets across the FULL provided candidate union frame.
+    base_picks: dict[str, set[str]] = {
+        "ENSEMBLE": set(work.head(k_n)["stock_code"].tolist()),
+    }
+    col_to_tag = (
+        ("rank_lightgbm", "LGBM"),
+        ("rank_sklearn", "SKLEARN"),
+        ("rank_numpy_linear", "LINEAR"),
+    )
+    for rcol, tag in col_to_tag:
+        if rcol in work.columns:
+            sub_r = work[pd.to_numeric(work[rcol], errors="coerce") <= k_n]
+            if not sub_r.empty:
+                base_picks[tag] = set(sub_r["stock_code"].tolist())
 
     row_by_code = {str(r["stock_code"]).zfill(5): r for r in work.to_dict("records")}
-    p_h, p_pt, p_sl = int(horizon), round(float(profit_take), 4), round(float(stop_loss), 4)
+    ch_sl = float(stop_loss if initial_sl is None else initial_sl)
+    p_h = int(horizon)
+    p_gap = max(1, int(max_entry_session_gap))
+    products: list[tuple[str, str, float, float, dict[str, float | str]]] = [
+        (
+            "ratchet_chandelier",
+            "ML_CH_",
+            round(float(profit_take), 4),
+            round(ch_sl, 4),
+            {
+                "ratchet_arm": float(ratchet_arm),
+                "ratchet_lock": float(ratchet_lock),
+                "trail_arm": float(trail_arm),
+                "trail_pct": float(trail_pct),
+                "chandelier_reason": "pending_entry",
+            },
+        ),
+    ]
+    if include_fixed_tb:
+        products.append(
+            (
+                "fixed_tb",
+                "ML_TB_",
+                round(float(profit_take), 4),
+                round(float(stop_loss), 4),
+                {"chandelier_reason": ""},
+            )
+        )
+
     added_or_merged = 0
     new_rows: list[dict] = []
+    for exit_mode, prefix, p_pt, p_sl, extra_fields in products:
+        code_to_rules: dict[str, list[str]] = {}
+        for tag, codes_set in base_picks.items():
+            rname = f"{prefix}{tag}_TOP5"
+            for sc in sorted(codes_set):
+                code_to_rules.setdefault(sc, []).append(rname)
 
-    for sc, rlist in sorted(code_to_rules.items()):
-        key = (sig_d_val, sc, p_h, p_pt, p_sl)
-        src = row_by_code.get(sc, {})
-        if key in existing_idx:
-            ei = existing_idx[key]
-            old_t = [x for x in str(existing.at[ei, "rules_triggered"] or "").split("|") if x and x != "nan"]
-            new_t = [rn for rn in rlist if rn not in old_t]
-            if new_t:
-                merged = old_t + new_t
-                existing.at[ei, "rules_triggered"] = "|".join(merged)
-                old_f = [x for x in str(existing.at[ei, "fresh_rules"] or "").split("|") if x and x != "nan"]
-                existing.at[ei, "fresh_rules"] = "|".join(old_f + [rn for rn in new_t if rn not in old_f])
-                existing.at[ei, "in_cooldown_10s"] = False
-                added_or_merged += 1
-            continue
+        for sc, rlist in sorted(code_to_rules.items()):
+            key = (sig_d_val, sc, exit_mode, p_h, p_pt, p_sl, "live_recorded")
+            src = row_by_code.get(sc, {})
+            if key in existing_idx:
+                ei = existing_idx[key]
+                old_t = [x for x in str(existing.at[ei, "rules_triggered"] or "").split("|") if x and x != "nan"]
+                new_t = [rn for rn in rlist if rn not in old_t]
+                if new_t:
+                    existing.at[ei, "rules_triggered"] = "|".join(old_t + new_t)
+                    old_f = [x for x in str(existing.at[ei, "fresh_rules"] or "").split("|") if x and x != "nan"]
+                    existing.at[ei, "fresh_rules"] = "|".join(old_f + [rn for rn in new_t if rn not in old_f])
+                    existing.at[ei, "in_cooldown_10s"] = False
+                    added_or_merged += 1
+                continue
 
-        row = {col: np.nan for col in LEDGER_COLUMNS}
-        row.update({
-            "signal_date": sig_d_val,
-            "stock_code": sc,
-            "board": src.get("board"),
-            "record_mode": "live_recorded",
-            "rules_triggered": "|".join(rlist),
-            "fresh_rules": "|".join(rlist),
-            "in_cooldown_10s": False,
-            "dataset_version": dataset_version,
-            "policy_version": policy_version,
-            "code_commit": code_commit,
-            "data_as_of_date": str(eff_max_date),
-            "calculated_at": now_iso,
-            "evaluation_dataset_version": dataset_version,
-            "evaluation_policy_version": policy_version,
-            "evaluation_code_commit": code_commit,
-            "evaluation_as_of_date": str(eff_max_date),
-            "ignition_rank": src.get("ml_rank"),
-            "ignition_rank_score": src.get("ml_alpha_score"),
-            "raw_close_sig": src.get("raw_close"),
-            "amount_sig": src.get("amount"),
-            "vr20_mean": src.get("vr20_mean"),
-            "ret_5d_sig": src.get("ret_5d"),
-            "range_20_prev": src.get("range_20_prev"),
-            "persist_amt_5d": src.get("persist_amt_5d"),
-            "hit_reason": f"ML前瞻记录({src.get('ml_backend', 'ensemble')} #{src.get('ml_rank', '?')}, 路由:{src.get('entry_route', '')})",
-            "profit_take": p_pt,
-            "stop_loss": p_sl,
-            "horizon": p_h,
-            "entry_status": "pending_future_entry",
-            "tb_status": "insufficient_future_window",
-        })
-        new_rows.append(row)
-        added_or_merged += 1
+            mode_lbl = "移动止盈Chandelier" if exit_mode == "ratchet_chandelier" else f"固定障碍{p_h}d+{int(p_pt*100)}%/{int(p_sl*100)}%"
+            row = {col: np.nan for col in LEDGER_COLUMNS}
+            row.update({
+                "signal_date": sig_d_val,
+                "stock_code": sc,
+                "board": src.get("board"),
+                "record_mode": "live_recorded",
+                "rules_triggered": "|".join(rlist),
+                "fresh_rules": "|".join(rlist),
+                "in_cooldown_10s": False,
+                "dataset_version": dataset_version,
+                "policy_version": policy_version,
+                "code_commit": code_commit,
+                "data_as_of_date": str(eff_max_date),
+                "calculated_at": now_iso,
+                "evaluation_dataset_version": dataset_version,
+                "evaluation_policy_version": policy_version,
+                "evaluation_code_commit": code_commit,
+                "evaluation_as_of_date": str(eff_max_date),
+                "ignition_rank": src.get("ml_rank"),
+                "ignition_rank_score": src.get("ml_alpha_score"),
+                "raw_close_sig": src.get("raw_close"),
+                "amount_sig": src.get("amount"),
+                "vr20_mean": src.get("vr20_mean"),
+                "ret_5d_sig": src.get("ret_5d"),
+                "range_20_prev": src.get("range_20_prev"),
+                "persist_amt_5d": src.get("persist_amt_5d"),
+                "hit_reason": f"ML前瞻[{mode_lbl}]({src.get('ml_backend', 'ensemble')} #{src.get('ml_rank', '?')}, T+{p_gap}, 路由:{src.get('entry_route', '')})",
+                "exit_mode": exit_mode,
+                "profit_take": p_pt,
+                "stop_loss": p_sl,
+                "horizon": p_h,
+                "entry_max_gap": p_gap,
+                "entry_status": "pending_next_session",
+                "tb_status": "pending_entry",
+            })
+            row.update(extra_fields)
+            new_rows.append(row)
+            added_or_merged += 1
 
     if new_rows:
         combined = pd.concat([existing, pd.DataFrame(new_rows)], ignore_index=True)
     else:
         combined = existing
     combined = combined[list(LEDGER_COLUMNS)]
-    tmp_path = lpath.with_suffix(".csv.tmp")
-    combined.to_csv(tmp_path, index=False)
-    tmp_path.replace(lpath)
+    _atomic_write_csv(combined, lpath)
+
+    if refresh_summary:
+        _write_paper_summary_files(
+            combined, out_dir, lpath, eff_max_date,
+            dataset_version, policy_version, code_commit,
+            len(new_rows), DEFAULT_TRACKED_RULES, p_gap,
+        )
     return added_or_merged
+
 

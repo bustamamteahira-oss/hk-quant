@@ -228,17 +228,17 @@
 - **`ratchet_arm` / `ratchet_lock`（保本棘轮，默认 `+20% / +5%`）**：前日收盘前历史最高触及 `+20%` 后，止损线上移锁住 **`+5%`** 利润。
 - **`trail_arm` / `trail_pct`（吊灯追踪止盈，默认 `+30% / 12%`）**：前日历史最高触及 `+30%` 后，止损线动态跟随 `peak_high × (1 - 12%)` 只上不下。
 
-### 8.2 多头模型 v3 核心指标（经外部深度审计升级）
+### 8.2 多头模型 v4 核心指标（经双轮外部审计升级）
 | 指标 / 缩写 | 白话解释 |
 | --- | --- |
 | **`backend`（默认 `all`）** | 运行当前环境全部可用后端（`lightgbm`、`sklearn` `HistGradientBoosting`、`numpy_linear`）并生成等权按日 z-score **`ensemble`**；macOS 若跳过 LightGBM 通常为缺 `libomp`（`brew install libomp`） |
-| **严格 `T+1` & 提前退出保留** | 默认 `max_entry_session_gap=1` 排除延迟复牌入场；若交易已提前退出而之后停牌/坏 K，**保留已成交收益**并标 `full_window_status`，仅在完整 30 日窗口计算分类标签与全窗极值 |
-| **日均横截面 `Rank IC`** | 每天独立计算截面 Spearman 相关再取均值（另附正 IC 日占比、95% 区块 CI 及 `rank_ic_pooled_spearman` 参考），替代旧版跨日期 pooled IC |
-| **Top-1% 捕获率拆分** | 区分 **`top1pct_potential_mfe_capture_rate`**（全窗口潜在最高点 MFE，非实际收益）与 **`top1pct_realized_capture_rate`**（实际 Chandelier 退出收益） |
-| **公平随机 Top-K MTM 基准** | 所有组合曲线（含 `Pool_Random_TopK_Chandelier` 5 种子随机基准）统一采用 **逐日盯市 MTM**，消除旧版顺序依赖与无 MTM 偏差 |
-| **`xs_importance`（统一置换）** | 三大后端统一采用 OOS Spearman **置换重要性**（`oos_permutation_spearman`），剥离全市场择时因子后归一化，跨模型严格可比 |
-| **`ml_daily_attribution.csv`** | 记录每日净值变化、当日平仓数与**头号贡献股票**（含未实现 MTM 波动），直接核查共同跳升日真相 |
-| **Brier 概率校准与前向台账** | 报告 `p_crash15` / `p_surge20` Brier 技能分；「启发式回踩提示」尚未自动执行 Pullback C；加 `--record-paper`（或 `RECORD_PAPER=1`）可将最新 Top-5 记入 `paper_track_ledger.csv`（`live_recorded`） |
+| **严格 `T+1` & 剔尾部右删失** | 默认 `max_entry_session_gap=1` 排除延迟复牌；真实历史退出后停牌/坏 K **保留成交**（分拆计数），但数据包末尾 `partial_after_exit`（仅快止损可见、超时不可见）**从训练/评估中剔除**；完整标签不足 30 条时分类头禁用/仅用完整样本先验 |
+| **`ml_data_exclusion_audit.csv`** | 按成交额/股价/板块分层报告退前停牌、断档、坏 K 排除率，以及「停牌复牌按开盘价结算敏感性均值」vs「严格连续交易条件均值」 |
+| **日均横截面 `Rank IC`** | 每天独立计算截面 Spearman 相关再取均值；默认采用 **`block=30` 保守 95% 区块 CI**（同步输出 `b=5/10/20/30` 敏感性及 `pooled_spearman` 参考） |
+| **组合 Top-1% 捕获 vs 候选召回** | **`portfolio_top1pct_realized_capture_rate`** 为真实 10 槽组合执行后命中最肥 1% 收益占比；**`top10_daily_*_tail_recall`** 为每日 Top-10 候选池召回率（两者严格区分） |
+| **200 种子随机 MTM 基准** | 200 个固定种子随机 Top-K 等权组合全部统一逐日盯市 MTM，报告 95% 经验区间并用中位种子作代表曲线；规则 G 同日排序固定为 `vr20_mean_desc_code_asc` |
+| **`xs_importance`（日内置换）** | 在同一交易日内部打乱个股特征测日均 Rank IC 下降量（`within_date_xs_permutation_spearman`），剥离市场择时干扰，跨三大后端严格可比 |
+| **完整 NAV 桥与双轨纸面台账** | `ml_daily_position_pnl.csv` 记录每持仓每日估值与 PnL 贡献（加总等于 `daily_ret`）；`--record-paper` 按全模型 Top-K **并集**双轨写入 `live_recorded`：**`ML_CH_*`**（真实 Chandelier 移动止盈）与 **`ML_TB_*`**（30日 +30%/-15% 固定障碍），严禁与 `seeded_replay` 混合 |
 
 ### 8.3 v3.0 交互效率升级
 - **滑出式 K 线抽屉**：在 **Tab 07 候选盯盘 / 纸面台账** 或 **Tab 09 AI 信号 / 审计交易** 点击任意股票代码，即可从右侧滑出交互式 K 线图（`MA5 / MA20 / MA60` + 成交量 + 信号/入场/退出标记 + 十字准星 HUD + 快捷备注保存），数据由 `GET /api/bars` 从本地 Parquet 实时读取。

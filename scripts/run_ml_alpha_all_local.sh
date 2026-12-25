@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# AI 多头暴涨预测 v3 全模型 + 融合一键运行脚本（含实时进度条、心跳提示与可选 live_recorded 台账登记）
+# AI 多头暴涨预测 v4 全模型 + 双轨前向台账一键运行脚本（含实时进度条与心跳提示）
 # 兼容 macOS bash 3.2 与 Linux bash
 #
 # 用法：
 #   ./scripts/run_ml_alpha_all_local.sh                  # 自动选最新数据包，运行全部可用模型 + 融合
-#   RECORD_PAPER=1 ./scripts/run_ml_alpha_all_local.sh   # 额外将当日 Top-5 记入 paper_track_ledger.csv (live_recorded)
+#   RECORD_PAPER=1 ./scripts/run_ml_alpha_all_local.sh   # 额外将各模型 Top-5 并集双轨记入 paper_track_ledger.csv (ML_CH_* / ML_TB_*)
 #   RUN_PULLBACK=1 ./scripts/run_ml_alpha_all_local.sh   # 同步运行回踩确认对比研究 (v2.4)
 #   MAX_ENTRY_GAP=1 ./scripts/run_ml_alpha_all_local.sh  # 默认严格 T+1 开盘入场
 
@@ -36,7 +36,7 @@ fi
 mkdir -p reports
 STAMP="$(TZ=Asia/Hong_Kong date +%Y%m%d)"
 LOG_TS="$(TZ=Asia/Hong_Kong date +%Y%m%dT%H%M%S)"
-DEFAULT_OUT="reports/ml_alpha_v3_${STAMP}"
+DEFAULT_OUT="reports/ml_alpha_v4_${STAMP}"
 BASE_OUT="${OUTPUT_DIR:-${DEFAULT_OUT}}"
 OUT_DIR="${BASE_OUT}"
 if [ -d "${OUT_DIR}" ] && [ "${OVERWRITE:-0}" != "1" ]; then
@@ -134,11 +134,11 @@ if [ "${RECORD_PAPER}" = "1" ]; then
   RUN_CMD+=(--record-paper --paper-dir "${PAPER_DIR}")
 fi
 
-hkq_step 2 "${TOTAL_STEPS}" "运行 ML Alpha v3 全模型融合 + MTM 审计 + 置换重要性"
+hkq_step 2 "${TOTAL_STEPS}" "运行 ML Alpha v4 全模型融合 + 200种子MTM基准 + 排除审计"
 if command -v caffeinate >/dev/null 2>&1; then
-  hkq_run_heartbeat "ML Alpha v3" caffeinate -i "${RUN_CMD[@]}"
+  hkq_run_heartbeat "ML Alpha v4" caffeinate -i "${RUN_CMD[@]}"
 else
-  hkq_run_heartbeat "ML Alpha v3" "${RUN_CMD[@]}"
+  hkq_run_heartbeat "ML Alpha v4" "${RUN_CMD[@]}"
 fi
 
 if [ "${RUN_PULLBACK}" = "1" ]; then
@@ -162,8 +162,11 @@ fi
 echo "[$(date '+%Y-%m-%d %H:%M:%S')] $(hkq_progress_bar "${TOTAL_STEPS}" "${TOTAL_STEPS}") 全部完成！核心报告:"
 echo "  - ${OUT_DIR}/ml_alpha_report.md"
 echo "  - ${OUT_DIR}/ml_model_comparison.csv"
+echo "  - ${OUT_DIR}/ml_data_exclusion_audit.csv"
 echo "  - ${OUT_DIR}/ml_daily_attribution.csv"
+echo "  - ${OUT_DIR}/ml_daily_position_pnl.csv"
 echo "  - ${OUT_DIR}/ml_liquidity_tiers.csv"
 echo "  - ${OUT_DIR}/ml_oos_trades.csv"
 echo "  - ${OUT_DIR}/ml_latest_signals.csv"
+echo "  - 双轨台账（若开启 RECORD_PAPER=1）: ${PAPER_DIR}/paper_track_summary.md"
 echo "  - 可在 ./start_workbench.command 打开工作台 Tab 09 交互查看。"

@@ -64,7 +64,7 @@ hkrocket export-data-product --output-dir dist/hk_market_data --version v2026122
 # 回调挂单 vs 次日开盘追高对照（v2.4 无收盘前视，含机会调整均益）
 hkrocket pullback-study --bundle dist/hk_market_data/v20261224_p2 --output-dir reports/pullback_study_latest
 
-# AI 多头暴涨预测 v3（严格 T+1、保留提前退出、公平随机 MTM 基准、日均横截面 IC、统一 OOS 置换重要性、实时进度条）
+# AI 多头暴涨预测 v4（严格 T+1、剔尾部右删失、200 种子 MTM 基准、日内置换重要性、排除审计、双轨台账）
 ./scripts/run_ml_alpha_all_local.sh
 # 加 RECORD_PAPER=1 可将最新 Top-5 以 live_recorded 写入 paper_track_ledger.csv 累计真实前向跟踪
 # RECORD_PAPER=1 ./scripts/run_ml_alpha_all_local.sh
@@ -103,7 +103,7 @@ hkrocket serve --host 127.0.0.1 --port 8080 --open
 | `monte-carlo` | 运行 2 阶段向量化蒙特卡洛（默认严格 `T+1`、Stage 2 同 `(z_hkd, active_days_min)` 冷却匹配基准、重叠校正补集 SE + 启发式 Bonferroni 初筛 + 精确截断配对区块 Bootstrap CI，含进度条） |
 | `touch-study` | 运行高速向量化 `MFE_x >= y` 触达概率蒙特卡洛（默认严格 `T+1`、同 `(z_hkd, active_days_min)` 冷却匹配基准 + 精确截断配对区块 Bootstrap CI + 无泄漏 Train/Val 选优，含进度条） |
 | `pullback-study` | 对比追高、无收盘前视限价回踩敏感性区间与真「突破→缩量回踩→守住支撑→收回确认→次日开盘」v2.4 策略（fail-closed、有效观察分母、`until_exit` 无退出日极值污染，含进度条） |
-| `ml-alpha` | 运行多头 ML Alpha **v3**（严格 `T+1`、保留提前退出交易、5 种子公平随机 MTM 基准、日均横截面 Rank IC、统一 OOS 置换重要性、`ml_daily_attribution.csv` 归因、Brier 校准诊断、可选 `--record-paper` 入账） |
+| `ml-alpha` | 运行多头 ML Alpha **v4**（严格 `T+1`、剔尾部右删失、200 种子公平随机 MTM 基准、日内横截面置换重要性、多区块 Rank IC CI、`ml_daily_position_pnl.csv` 完整 PnL 桥、`ml_data_exclusion_audit.csv` 排除审计、`--record-paper` 双轨写入 `ML_CH_*` / `ML_TB_*`） |
 | `daily-scan` | 秒级收盘后候选扫描（内置 `G`/`I5`/`F`/`G宽30`/`MC200万` 及 `TOUCH_*`），可选同步更新纸面台账 |
 | `paper-track` | 自动追加/回填纸面跟踪台账（记录信号与重算双版本溯源，按规则独立冷却，按障碍分档并行记账） |
 | `serve` | 启动仅绑定 `127.0.0.1` 的 Quant Terminal v3.0 网页工作台（Tab 01–09 + K 线抽屉 + `⌘K` 命令面板） |

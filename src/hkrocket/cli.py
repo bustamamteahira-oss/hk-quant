@@ -286,6 +286,7 @@ def build_parser() -> argparse.ArgumentParser:
     ptrack.add_argument("--profit-take", type=float, default=0.30, help="Gross upside barrier (e.g. 0.30 for +30%%)")
     ptrack.add_argument("--stop-loss", type=float, default=-0.15, help="Gross downside barrier (e.g. -0.15 for -15%%)")
     ptrack.add_argument("--horizon", type=int, default=20, help="Forward XHKG session window (default: 20)")
+    ptrack.add_argument("--max-entry-gap", type=int, default=1, help="Max XHKG session gap for entry (default: 1 = strict T+1)")
 
     srv = sub.add_parser(
         "serve",
@@ -1074,6 +1075,7 @@ def _run(args: argparse.Namespace) -> int:
             profit_take=args.profit_take,
             stop_loss=args.stop_loss,
             horizon=args.horizon,
+            max_entry_session_gap=args.max_entry_gap,
         )
         print(summary)
         return 0
@@ -1210,11 +1212,13 @@ def _run(args: argparse.Namespace) -> int:
         models_run = s.get("models_run") or [s["backend"]]
         unavail = s.get("unavailable_backends") or {}
         print(
-            f"ML Alpha v3 finished in {s['elapsed_seconds']}s: primary={s['backend']}, "
+            f"ML Alpha v4 finished in {s['elapsed_seconds']}s: primary={s['backend']}, "
             f"models_run={','.join(models_run)}, ensemble={bool(s.get('ensemble_included'))}, "
             f"mtm={s.get('mtm_mode', 'legacy')}, entry=T+{s.get('max_entry_session_gap', 1)}, "
             f"delayed_excl={s.get('delayed_resume_excluded_count', 0)}, "
-            f"early_exit_retained={s.get('early_exit_post_bad_retained_count', 0)}, "
+            f"tail_censored_excl={s.get('tail_right_censored_excluded_count', 0)}, "
+            f"post_halt_ret={s.get('early_exit_post_halt_or_gap_retained_count', 0)}, "
+            f"post_bad_ret={s.get('early_exit_post_bad_bar_retained_count', 0)}, "
             f"daily_rank_ic={ic_s}, audit_trades={s.get('oos_audit_trade_count', 0)}, "
             f"paper_live={s.get('paper_live_recorded_count', 0)}"
         )
@@ -1223,6 +1227,8 @@ def _run(args: argparse.Namespace) -> int:
         print(f"Report: {res['report_md']}")
         print(f"Trades: {res.get('oos_trades_csv', '')}")
         print(f"Attribution: {res.get('daily_attribution_csv', '')}")
+        print(f"PositionPnL: {res.get('daily_position_pnl_csv', '')}")
+        print(f"ExclusionAudit: {res.get('data_exclusion_audit_csv', '')}")
         print(f"Liquidity: {res.get('liquidity_tiers_csv', '')}")
         return 0
 

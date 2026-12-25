@@ -391,12 +391,16 @@ def test_run_ml_alpha_study_backend_all_produces_v2_audit_files(tmp_path: Path) 
         _sidx_to_date_override=sidx_to_date,
     )
     summary = res["summary"]
-    assert summary["schema_version"] == "ml_alpha_v3_causal_honest_audited"
+    assert summary["schema_version"] == "ml_alpha_v4_audited_dual_track"
     assert summary["mtm_mode"] == "daily_close_tr_verified"
-    assert summary["importance_method"] == "oos_permutation_spearman"
+    assert summary["importance_method"] == "within_date_xs_permutation_spearman"
+    assert summary["rule_g_sort_policy"] == "vr20_mean_desc_code_asc"
     assert summary["max_entry_session_gap"] == 1
     assert "numpy_linear" in summary["models_run"]
-    assert "random_baseline_5seed" in summary and summary["random_baseline_5seed"]["seeds"] == 5
+    assert "random_baseline_200seed" in summary and summary["random_baseline_200seed"]["seeds"] == 200
+    assert "ci95_by_block" in summary["daily_ic_summary"]
+    assert "missing_features" in summary
+    assert "tail_right_censored_excluded_count" in summary
     assert "calibration" in summary
     assert "daily_ic_summary" in summary
     assert summary["oos_audit_trade_count"] > 0
@@ -439,14 +443,30 @@ def test_run_ml_alpha_study_backend_all_produces_v2_audit_files(tmp_path: Path) 
     assert not attr.empty
     assert {"trade_date", "daily_ret", "top_contrib_code", "top_contrib_pnl", "strategy"}.issubset(attr.columns)
 
+    # Full NAV bridge check: sum(pnl_contrib_ret) across positions equals daily_ret for every trading day!
+    pos_pnl = pd.read_csv(out_dir / "ml_daily_position_pnl.csv")
+    assert not pos_pnl.empty
+    pri_attr = attr[attr["strategy"] == "ML_TopK_Chandelier"].set_index("trade_date")
+    bridge = pos_pnl.groupby("trade_date")["pnl_contrib_ret"].sum()
+    for td, d_ret in pri_attr["daily_ret"].items():
+        if td in bridge.index:
+            assert bridge.loc[td] == pytest.approx(float(d_ret), abs=1e-9)
+
+    excl = pd.read_csv(out_dir / "ml_data_exclusion_audit.csv")
+    assert not excl.empty
+    assert "overall" in set(excl["dimension"])
+    assert {"pre_exit_gap_n", "tail_right_censored_n", "strict_cond_gross_mean", "combined_sensitivity_gross_mean"}.issubset(excl.columns)
+
     liq = pd.read_csv(out_dir / "ml_liquidity_tiers.csv")
     assert {"liq_1m", "liq_3m", "liq_10m"}.issubset(set(liq["liquidity_tier"].unique()))
+    assert {"portfolio_total_gross_ret", "portfolio_max_dd"}.issubset(liq.columns)
 
     report_txt = (out_dir / "ml_alpha_report.md").read_text(encoding="utf-8")
     assert "流动性分层稳健性" in report_txt
+    assert "排除审计" in report_txt
     assert "单日净值跳升归因" in report_txt
     assert "概率校准诊断" in report_txt
-    assert "统一 OOS 置换横截面选股特征" in report_txt
+    assert "日内横截面置换选股特征" in report_txt
 
 
 def test_daily_rank_ic_and_progress_bar(tmp_path: Path) -> None:
@@ -463,6 +483,7 @@ def test_daily_rank_ic_and_progress_bar(tmp_path: Path) -> None:
     assert stats["daily_ic_days_n"] == 2.0
     assert stats["daily_ic_mean"] == pytest.approx(0.0, abs=1e-9)
     assert stats["daily_ic_pos_rate"] == pytest.approx(0.5)
+    assert "ci95_by_block" in stats
 
     buf = io.StringIO()
     pb = ProgressBar(3, "测试进度", stream=buf, min_interval=0.0)
@@ -471,6 +492,33 @@ def test_daily_rank_ic_and_progress_bar(tmp_path: Path) -> None:
     pb.finish("完成")
     out = buf.getvalue()
     assert "0%" in out and "33%" in out and "100%" in out and "完成" in out
+
+
+def test_classifier_complete_label_guard_0_1_29() -> None:
+    from hkrocket.research.ml_alpha import _fit_predict_heads
+
+    rng = np.random.default_rng(7)
+    X_tr = rng.normal(size=(40, 4))
+    X_ev = rng.normal(size=(5, 4))
+    y_ret = rng.normal(0.01, 0.05, size=40)
+    w_tr = np.ones(40, dtype="float64")
+    # Set incomplete rows to 0 and complete rows to 1 so any fallback leak becomes immediately obvious!
+    for n_comp in (0, 1, 29):
+        cls_mask = np.zeros(40, dtype=bool)
+        if n_comp > 0:
+            cls_mask[:n_comp] = True
+        y_s = np.zeros(40, dtype="int8")
+        y_c = np.zeros(40, dtype="int8")
+        y_s[cls_mask] = 1
+        y_c[cls_mask] = 1
+        _, p_s, p_c, _ = _fit_predict_heads(
+            "numpy_linear", X_tr, y_ret, y_s, y_c, w_tr, X_ev, seed=1, cls_mask_tr=cls_mask
+        )
+        if n_comp == 0:
+            assert np.isnan(p_s).all() and np.isnan(p_c).all()
+        else:
+            # Must equal 1.0 (prior strictly from complete rows), NOT polluted by incomplete 0 rows!
+            assert np.allclose(p_s, 1.0) and np.allclose(p_c, 1.0)
 
 
 def test_record_ml_signals_to_ledger_idempotent(tmp_path: Path) -> None:
@@ -531,15 +579,21 @@ def test_record_ml_signals_to_ledger_idempotent(tmp_path: Path) -> None:
     ])
     pdir = tmp_path / "daily_monitor"
     n1 = record_ml_signals_to_ledger(latest, bundle_dir=bdir, output_dir=pdir, top_k=1)
-    assert n1 == 2  # 00807 (ensemble + all 3 ranks<=1? lgbm=1), 02039 (sklearn=1)
+    assert n1 == 4  # 2 codes * 2 explicit execution products (ratchet_chandelier + fixed_tb)
     led = pd.read_csv(pdir / "paper_track_ledger.csv", dtype={"stock_code": str})
     assert set(led["record_mode"]) == {"live_recorded"}
-    r807 = led[led["stock_code"] == "00807"].iloc[0]
-    assert "ML_ENSEMBLE_TOP5" in str(r807["rules_triggered"])
-    assert "ML_LGBM_TOP5" in str(r807["rules_triggered"])
-    r2039 = led[led["stock_code"] == "02039"].iloc[0]
-    assert "ML_SKLEARN_TOP5" in str(r2039["rules_triggered"])
+    assert set(led["exit_mode"]) == {"ratchet_chandelier", "fixed_tb"}
+    assert set(led["tb_status"]) == {"pending_entry"}
+    r807_ch = led[(led["stock_code"] == "00807") & (led["exit_mode"] == "ratchet_chandelier")].iloc[0]
+    assert "ML_CH_ENSEMBLE_TOP5" in str(r807_ch["rules_triggered"])
+    assert "ML_CH_LGBM_TOP5" in str(r807_ch["rules_triggered"])
+    r2039_tb = led[(led["stock_code"] == "02039") & (led["exit_mode"] == "fixed_tb")].iloc[0]
+    assert "ML_TB_SKLEARN_TOP5" in str(r2039_tb["rules_triggered"])
+    sum_df = pd.read_csv(pdir / "paper_track_summary.csv")
+    assert "ML_CH_ENSEMBLE_TOP5_FRESH" in set(sum_df["slice"])
+    assert "ML_TB_SKLEARN_TOP5_FRESH" in set(sum_df["slice"])
     # Second identical call is completely idempotent (0 new rows/merges).
     n2 = record_ml_signals_to_ledger(latest, bundle_dir=bdir, output_dir=pdir, top_k=1)
     assert n2 == 0
+
 

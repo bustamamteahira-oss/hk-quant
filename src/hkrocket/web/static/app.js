@@ -81,6 +81,7 @@
     "ml_equity_curve.csv",
     "ml_oos_trades.csv",
     "ml_daily_attribution.csv",
+    "ml_data_exclusion_audit.csv",
     "ml_liquidity_tiers.csv",
   ];
 
@@ -914,7 +915,7 @@
     ["daily_scan_latest.csv", "paper_track_ledger.csv", "paper_track_summary.csv"].forEach((k) => {
       if (!state.dailyData[k] && state.data[k]) state.dailyData[k] = state.data[k];
     });
-    ["ml_model_comparison.csv", "ml_fold_metrics.csv", "ml_feature_importance.csv", "ml_latest_signals.csv", "ml_equity_curve.csv", "ml_oos_trades.csv", "ml_daily_attribution.csv", "ml_liquidity_tiers.csv"].forEach((k) => {
+    ["ml_model_comparison.csv", "ml_fold_metrics.csv", "ml_feature_importance.csv", "ml_latest_signals.csv", "ml_equity_curve.csv", "ml_oos_trades.csv", "ml_daily_attribution.csv", "ml_data_exclusion_audit.csv", "ml_liquidity_tiers.csv"].forEach((k) => {
       if (state.data[k] && !hasRows(state.mlData[k])) state.mlData[k] = state.data[k];
     });
     if (state.data["pullback_comparison.csv"] && !hasRows(state.pbData["pullback_comparison.csv"])) {
@@ -1218,7 +1219,7 @@
       if ($("mlDirSelect")) $("mlDirSelect").value = bundle.dir;
       const files = bundle.files || {};
       state.mlData = {};
-      ["ml_model_comparison.csv", "ml_fold_metrics.csv", "ml_feature_importance.csv", "ml_latest_signals.csv", "ml_equity_curve.csv", "ml_oos_trades.csv", "ml_daily_attribution.csv", "ml_liquidity_tiers.csv"].forEach((k) => {
+      ["ml_model_comparison.csv", "ml_fold_metrics.csv", "ml_feature_importance.csv", "ml_latest_signals.csv", "ml_equity_curve.csv", "ml_oos_trades.csv", "ml_daily_attribution.csv", "ml_data_exclusion_audit.csv", "ml_liquidity_tiers.csv"].forEach((k) => {
         if (files[k]) state.mlData[k] = parseCsv(files[k]);
       });
       try {
@@ -3526,7 +3527,7 @@
     });
   }
 
-  // Tab 09 AI Alpha v3 & Pullback
+  // Tab 09 AI Alpha v4 & Pullback
   function renderAiTab() {
     const s = state.mlSummary;
     const comp = state.mlData["ml_model_comparison.csv"] || state.data["ml_model_comparison.csv"] || [];
@@ -3537,6 +3538,7 @@
     const liq = state.mlData["ml_liquidity_tiers.csv"] || state.data["ml_liquidity_tiers.csv"] || [];
     const trades = state.mlData["ml_oos_trades.csv"] || state.data["ml_oos_trades.csv"] || [];
     const attrs = state.mlData["ml_daily_attribution.csv"] || state.data["ml_daily_attribution.csv"] || [];
+    const exclAudit = state.mlData["ml_data_exclusion_audit.csv"] || state.data["ml_data_exclusion_audit.csv"] || [];
 
     const chRow = comp.find((r) => r.strategy === "ML_TopK_Chandelier");
     const gRow = comp.find((r) => r.strategy === "Rule_G_FixedTB");
@@ -3544,7 +3546,10 @@
     const unavailKeys = s?.unavailable_backends ? Object.keys(s.unavailable_backends) : [];
     const mtmTag = s?.mtm_mode ? "MTM 统一盯市" : "平仓结算";
     const icPos = s?.daily_ic_summary?.daily_ic_pos_rate;
+    const icBl = s?.daily_ic_summary?.daily_ic_block_len_primary || 30;
     const entryTag = s?.max_entry_session_gap ? `严格T+${s.max_entry_session_gap}` : "T+1";
+    const portRealCap = isFiniteNum(s?.portfolio_top1pct_realized_capture_rate) ? s.portfolio_top1pct_realized_capture_rate : s?.top1pct_realized_capture_rate;
+    const t10MfeRec = isFiniteNum(s?.top10_daily_potential_mfe_tail_recall) ? s.top10_daily_potential_mfe_tail_recall : s?.top1pct_surge_capture_rate;
     renderKpis("aiKpis", [
       {
         label: "模型阵容 / 入场与净值口径",
@@ -3554,7 +3559,7 @@
           : "在右上角点击「运行全模型融合」",
       },
       {
-        label: s?.daily_ic_summary ? "日均横截面 Rank IC" : "样本外 Rank IC 均值",
+        label: s?.daily_ic_summary ? `日均横截面 Rank IC (b=${icBl})` : "样本外 Rank IC 均值",
         val: s && isFiniteNum(s.mean_rank_ic) ? s.mean_rank_ic.toFixed(4) : "—",
         cls: s && isFiniteNum(s.mean_rank_ic) ? (s.mean_rank_ic > 0 ? "pos" : "neg") : "",
         sub: s
@@ -3562,12 +3567,12 @@
           : "Spearman 截面排序相关性",
       },
       {
-        label: "Top-1% 捕获 (潜在MFE / 实际退出)",
-        val: s && isFiniteNum(s.top1pct_surge_capture_rate) ? fmtPct(s.top1pct_surge_capture_rate, 1) : "—",
-        cls: s && isFiniteNum(s.top1pct_surge_capture_rate) && s.top1pct_surge_capture_rate > 0.05 ? "pos" : "",
-        sub: s && isFiniteNum(s.top1pct_realized_capture_rate)
-          ? `实际退出Top1%: ${fmtPct(s.top1pct_realized_capture_rate, 1)} · 审计 ${fmtInt(s.oos_audit_trade_count || 0)} 笔`
-          : (s?.oos_audit_trade_count ? `审计交易 ${fmtInt(s.oos_audit_trade_count)} 笔` : "每日 Top-10 命中最肥 1% 标的占比"),
+        label: "组合 Top-1% 实际捕获 / Top-10 候选召回",
+        val: isFiniteNum(portRealCap) ? fmtPct(portRealCap, 1) : "—",
+        cls: isFiniteNum(portRealCap) && portRealCap > 0.03 ? "pos" : "",
+        sub: isFiniteNum(t10MfeRec)
+          ? `Top10潜在MFE召回: ${fmtPct(t10MfeRec, 1)} · 审计 ${fmtInt(s?.oos_audit_trade_count || 0)} 笔`
+          : (s?.oos_audit_trade_count ? `审计交易 ${fmtInt(s.oos_audit_trade_count)} 笔` : "真实 10 槽组合命中全池前 1% 收益占比"),
       },
       {
         label: "主模型移动止盈 / 剔1%极值",
@@ -3588,7 +3593,7 @@
       { key: "numpy_linear_TopK_Chandelier", label: "Ridge 线性 + 移动止盈", color: pal[5], width: 1.4, dashed: true },
       { key: "Rule_G_Chandelier", label: "规则 G + 移动止盈", color: pal[3], width: 1.8 },
       { key: "Rule_G_FixedTB", label: "规则 G + 固定障碍", color: cssVar("--amber", "#f59e0b"), width: 1.3, dashed: true },
-      { key: "Pool_Random_TopK_Chandelier", label: "随机等权 Top-K 基准(MTM)", color: cssVar("--muted2", "#637792"), width: 1.4, dashed: true },
+      { key: "Pool_Random_TopK_Chandelier", label: "随机 Top-K 中位代表(200种子MTM)", color: cssVar("--muted2", "#637792"), width: 1.4, dashed: true },
       { key: "Pool_Baseline_Chandelier", label: "旧版全流动池基准", color: cssVar("--muted2", "#637792"), width: 1.2, dashed: true },
     ];
     const eqSeries = stratDefs
@@ -3604,7 +3609,7 @@
     const xsImp = imp.filter((r) => String(r.feature_scope || "") === "cross_sectional" && isFiniteNum(r.xs_importance));
     if (xsImp.length > 0) {
       const sortedXs = [...xsImp].sort((a, b) => Number(b.xs_importance) - Number(a.xs_importance));
-      drawHorizontalImportanceBars($("mlImpChart"), $("mlImpEmpty"), sortedXs, "xs_importance", "选股归一化权重");
+      drawHorizontalImportanceBars($("mlImpChart"), $("mlImpEmpty"), sortedXs, "xs_importance", "日内选股归一化权重");
     } else {
       drawHorizontalImportanceBars($("mlImpChart"), $("mlImpEmpty"), imp, "importance", "归一化权重");
     }
@@ -3672,6 +3677,7 @@
     });
 
     if ($("mlLiqTable")) {
+      const hasLiqPort = liq.some((r) => isFiniteNum(r.portfolio_total_gross_ret));
       $("mlLiqTable").innerHTML = tableHtml(liq, [
         { key: "liquidity_tier", label: "流动性档" },
         { key: "model_zh", label: "模型/规则" },
@@ -3679,8 +3685,11 @@
         { key: "chandelier_mean", label: "移动毛均", type: "spct", cls: (v) => isFiniteNum(v) ? (v >= 0 ? "pos" : "neg") : "neutral" },
         { key: "chandelier_trim1_mean", label: "剔1%极值", type: "spct", cls: (v) => isFiniteNum(v) ? (v >= 0 ? "pos" : "neg") : "neutral" },
         { key: "fixed_tb_mean", label: "固定毛均", type: "spct" },
-        { key: "surge_30_rate", label: "冲+30%率", type: "pct" },
-      ], "等待 ml_liquidity_tiers.csv（运行 v2/v3 生成）");
+        ...(hasLiqPort ? [
+          { key: "portfolio_total_gross_ret", label: "组合累计", type: "spct", cls: (v) => isFiniteNum(v) ? (v >= 0 ? "pos" : "neg") : "neutral" },
+          { key: "portfolio_max_dd", label: "组合回撤", type: "spct" },
+        ] : [{ key: "surge_30_rate", label: "冲+30%率", type: "pct" }]),
+      ], "等待 ml_liquidity_tiers.csv（运行 v4 生成）");
     }
 
     if ($("mlAuditTradesTable")) {
@@ -3704,7 +3713,7 @@
         { key: "gross_return", label: "单笔毛利", type: "spct", cls: (v) => isFiniteNum(v) ? (v >= 0 ? "pos" : "neg") : "neutral" },
         ...(hasMaeExit ? [{ key: "mae_until_exit", label: "退出前MAE", type: "spct" }] : []),
         { key: "portfolio_pnl_contrib", label: "组合贡献", type: "spct", cls: (v) => isFiniteNum(v) ? (v >= 0 ? "pos" : "neg") : "neutral" },
-      ], "等待 ml_oos_trades.csv（运行 v2/v3 生成）");
+      ], "等待 ml_oos_trades.csv（运行 v4 生成）");
       $("mlAuditTradesTable").querySelectorAll("[data-ml-audit-kline]").forEach((btn) => {
         btn.addEventListener("click", () => {
           const code = btn.dataset.mlAuditKline;
@@ -3712,6 +3721,24 @@
           openKlineDrawer(code, row);
         });
       });
+    }
+
+    if ($("mlExclAuditTable")) {
+      $("mlExclAuditTable").innerHTML = tableHtml(exclAudit, [
+        { key: "dimension", label: "维度" },
+        { key: "segment", label: "分层" },
+        { key: "pool_rows", label: "池总行", type: "int" },
+        { key: "included_rows", label: "纳入行", type: "int" },
+        { key: "pre_exit_gap_n", label: "退前断档", type: "int" },
+        { key: "pre_exit_bad_bar_n", label: "退前坏K", type: "int" },
+        { key: "tail_right_censored_n", label: "尾部删失", type: "int" },
+        { key: "pre_exit_data_excl_rate", label: "退前排除率", type: "pct" },
+        { key: "post_gap_retained_n", label: "退后停牌保留", type: "int" },
+        { key: "post_bad_retained_n", label: "退后坏K保留", type: "int" },
+        { key: "resumed_halt_sensitivity_n", label: "复牌敏感性n", type: "int" },
+        { key: "strict_cond_gross_mean", label: "严格条件均值", type: "spct" },
+        { key: "combined_sensitivity_gross_mean", label: "复牌合并均值", type: "spct" },
+      ], "等待 ml_data_exclusion_audit.csv（运行 v4 生成）");
     }
 
     if ($("mlAttrTable")) {
@@ -3725,7 +3752,7 @@
         { key: "realized_exits_n", label: "当日平仓", type: "int" },
         { key: "top_contrib_code", label: "头号贡献股", render: (v) => v ? `<button class="mini-btn" data-ml-attr-kline="${esc(v)}">${esc(v)}</button>` : "—" },
         { key: "top_contrib_pnl", label: "头号贡献度", type: "spct", cls: (v) => isFiniteNum(v) ? (v >= 0 ? "pos" : "neg") : "neutral" },
-      ], "等待 ml_daily_attribution.csv（运行 v3 生成）");
+      ], "等待 ml_daily_attribution.csv（运行 v4 生成）");
       $("mlAttrTable").querySelectorAll("[data-ml-attr-kline]").forEach((btn) => {
         btn.addEventListener("click", () => {
           const code = btn.dataset.mlAttrKline;

@@ -5,6 +5,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from hkrocket.calendar import HKEXCalendar
 from hkrocket.cli import _run, build_parser
@@ -714,9 +715,11 @@ def test_ledger_exit_truncated_mae_mfe_and_entry_timing():
     r4b = _evaluate_ledger_row_forward(base_row, bars_bad_oc, date_to_sidx, dates[6])
     assert r4b["tb_status"] == "invalid_future_prices"
 
-    # 5) Delayed entry (signal day 0, first traded bar day 3 <= max_gap 5) -> entry_timing='delayed_resume_entry'.
+    # 5) Default strict T+1 rejects day-3 delayed entry as gap_entry; explicit max_entry_session_gap=5 allows delayed_resume_entry.
     bars_delayed = pd.DataFrame([_bar(3, o=10.0, h=10.2, low=9.9, c=10.1)])
-    r5 = _evaluate_ledger_row_forward(base_row, bars_delayed, date_to_sidx, dates[9])
+    r5_strict = _evaluate_ledger_row_forward(base_row, bars_delayed, date_to_sidx, dates[9])
+    assert r5_strict["entry_timing"] == "gap_entry"
+    r5 = _evaluate_ledger_row_forward(base_row, bars_delayed, date_to_sidx, dates[9], max_entry_session_gap=5)
     assert r5["entry_timing"] == "delayed_resume_entry"
     assert r1["full_window_status"] == "complete"
 
@@ -740,7 +743,7 @@ def test_ledger_exit_truncated_mae_mfe_and_entry_timing():
     assert r6b["tb_status"] == "complete_upper_hit"
     assert r6b["full_window_status"] == "gap_after_exit"
 
-    # 7) Split invalid_entry_data (zero-vol / bad open on entry bar) vs gap_entry (entry_gap > 5).
+    # 7) Split invalid_entry_data (zero-vol / bad open on entry bar) vs gap_entry (entry_gap > max_gap).
     bars_bad_entry = pd.DataFrame([_bar(1, o=10.0, h=10.2, low=9.9, c=10.1, vol=0.0)])
     r7a = _evaluate_ledger_row_forward(base_row, bars_bad_entry, date_to_sidx, dates[6])
     assert r7a["entry_timing"] == "invalid_entry_data"
@@ -748,6 +751,82 @@ def test_ledger_exit_truncated_mae_mfe_and_entry_timing():
     bars_gap_entry = pd.DataFrame([_bar(7, o=10.0, h=10.2, low=9.9, c=10.1)])
     r7b = _evaluate_ledger_row_forward(base_row, bars_gap_entry, date_to_sidx, dates[10])
     assert r7b["entry_timing"] == "gap_entry"
+
+
+def test_chandelier_ledger_evaluator_and_provenance_isolation(tmp_path):
+    from hkrocket.research.daily_monitor import _evaluate_ledger_row_chandelier, _summarize_paper_ledger, record_ml_signals_to_ledger
+
+    dates = [date(2026, 3, d) for d in (2, 3, 4, 5, 6, 9, 10, 11, 12)]
+    date_to_sidx = {d: i for i, d in enumerate(dates)}
+
+    def _b(i: int, o: float, h: float, low: float, c: float, vol: float = 1000.0) -> dict:
+        return {
+            "stock_code": "00517", "trade_date": dates[i], "session_index": i,
+            "raw_open": o, "raw_volume": vol, "tr_open": o, "tr_high": h, "tr_low": low, "tr_close": c,
+        }
+
+    ch_row = {
+        "signal_date": dates[0], "stock_code": "00517", "horizon": 5, "stop_loss": -0.15,
+        "ratchet_arm": 0.20, "ratchet_lock": 0.05, "trail_arm": 0.30, "trail_pct": 0.12,
+        "entry_max_gap": 1, "tr_close_sig": 10.0, "exit_mode": "ratchet_chandelier",
+    }
+    # Day 1 arms trail (+40% peak=14.0 -> stop=14*0.88=12.32 on Day 2); Day 2 gaps below stop at 11.8 -> gap exit at 11.8!
+    # Day 3 has zero-vol bad bar AFTER exit -> realized exit retained, full_window_status=bad_bar_after_exit.
+    bars_trail = pd.DataFrame([
+        _b(1, 10.0, 14.0, 9.8, 13.5),
+        _b(2, 11.8, 12.6, 11.5, 12.2),
+        _b(3, 12.2, 12.4, 12.0, 12.1, vol=0.0),
+    ])
+    r_ch = _evaluate_ledger_row_chandelier(ch_row, bars_trail, date_to_sidx, dates[6])
+    assert r_ch["tb_status"] == "complete_chandelier_exit"
+    assert r_ch["chandelier_reason"] == "chandelier_gap"
+    assert r_ch["tb_exit_ret"] == pytest.approx(0.18)
+    assert r_ch["full_window_status"] == "bad_bar_after_exit"
+    assert r_ch["mfe_until_exit"] == pytest.approx(0.40)
+
+    # Pre-exit gap aborts without settling past the missing day.
+    bars_pre_gap = pd.DataFrame([_b(1, 10.0, 10.2, 9.9, 10.1), _b(3, 8.0, 8.2, 7.8, 8.0)])
+    r_gap = _evaluate_ledger_row_chandelier(ch_row, bars_pre_gap, date_to_sidx, dates[6])
+    assert r_gap["tb_status"] == "suspended_or_gap_window"
+    assert pd.isna(r_gap["tb_exit_ret"])
+
+    # Provenance isolation: existing seeded_replay row MUST NOT swallow a live_recorded ML row!
+    import json
+    bdir = tmp_path / "v20261226_p2"
+    bdir.mkdir()
+    (bdir / "manifest.json").write_text(json.dumps({"policy_version": "policy_v2"}), encoding="utf-8")
+    pd.DataFrame([{"exchange": "XHKG", "session_index": 0, "trade_date": dates[0]}]).to_parquet(bdir / "trading_calendar.parquet", index=False)
+    bdf = pd.DataFrame([{"stock_code": "00517", "trade_date": dates[0], "raw_close": 10.0}])
+    bdf.to_parquet(bdir / "daily_bars_tr_verified.parquet", index=False)
+    bdf.to_parquet(bdir / "daily_bars_raw.parquet", index=False)
+    pd.DataFrame([{"stock_code": "00517", "board": "Main Board"}]).to_parquet(bdir / "securities.parquet", index=False)
+    pd.DataFrame(columns=["stock_code", "ex_date"]).to_parquet(bdir / "corporate_actions.parquet", index=False)
+
+    pdir = tmp_path / "pmon"
+    pdir.mkdir()
+    pd.DataFrame([{
+        "signal_date": str(dates[0]), "stock_code": "00517", "record_mode": "seeded_replay",
+        "rules_triggered": "G_HYBRID_FRESH_IGNITION", "fresh_rules": "G_HYBRID_FRESH_IGNITION",
+        "in_cooldown_10s": False, "exit_mode": "fixed_tb", "horizon": 30, "profit_take": 0.30, "stop_loss": -0.15,
+        "tb_status": "pending_entry",
+    }]).to_csv(pdir / "paper_track_ledger.csv", index=False)
+
+    latest = pd.DataFrame([{
+        "signal_date": dates[0], "stock_code": "00517", "board": "Main Board", "ml_rank": 1,
+        "ml_backend": "ensemble", "ml_alpha_score": 2.0, "raw_close": 10.0, "amount": 5e6,
+        "vr20_mean": 2.0, "ret_5d": 0.05, "range_20_prev": 0.15, "persist_amt_5d": 3,
+        "entry_route": "T+1开盘+移动止盈", "rank_lightgbm": 1,
+    }])
+    added = record_ml_signals_to_ledger(latest, bundle_dir=bdir, output_dir=pdir, top_k=1)
+    assert added == 2  # separate live_recorded ML_CH_* + ML_TB_* rows!
+    led = pd.read_csv(pdir / "paper_track_ledger.csv", dtype={"stock_code": str})
+    assert len(led) == 3
+    assert set(led["record_mode"]) == {"seeded_replay", "live_recorded"}
+    assert set(led["exit_mode"]) == {"fixed_tb", "ratchet_chandelier"}
+    sd = _summarize_paper_ledger(led, ("G_HYBRID_FRESH_IGNITION",))
+    assert "ML_CH_FORWARD_FRESH" in set(sd["slice"])
+    assert "ML_CH_ENSEMBLE_TOP5_FRESH" in set(sd["slice"])
+    assert "ML_TB_ENSEMBLE_TOP5_FRESH" in set(sd["slice"])
 
 
 def test_paper_track_causal_backfill_cooldown_and_as_of_replay_guard(tmp_path):
