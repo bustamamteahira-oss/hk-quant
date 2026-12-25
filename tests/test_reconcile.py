@@ -126,6 +126,44 @@ def test_reconcile_blocks_zero_volume_non_positive_ohlc_fallback_placeholder(tmp
         assert canon.iloc[1]["primary_provider"] == "akshare_sina"
 
 
+def test_reconcile_quarantines_invalid_ohlc_and_non_hkex_nominal_close(tmp_path):
+    settings = _settings(tmp_path)
+    d_bad_hl = date(2026, 2, 2)
+    d_nom_vendor = date(2026, 2, 3)
+    d_nom_hkex = date(2026, 2, 4)
+
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        store.save_universe(
+            pd.DataFrame({
+                "stock_code": ["00999"], "name": ["STRICT TEST"], "board": ["Main Board"],
+                "instrument_type": ["ordinary_candidate"], "board_lot": pd.Series([1000], dtype="Int64"),
+                "currency": ["HKD"],
+            }),
+            date(2026, 12, 21), "hkex_securities_list", "current_survivors_backfill",
+        )
+        tc_bars = pd.DataFrame([
+            # Broken OHLC (open > high, high < low) -> MUST be quarantined, NOT admitted via lenient fallback!
+            {"stock_code": "00999", "trade_date": d_bad_hl, "open": 5.0, "high": 3.0, "low": 4.0, "close": 3.5, "volume": 1000, "amount": 3500.0, "turnover_rate": None},
+            # Non-HKEX vendor with close outside [low, high] -> MUST NOT use HKEX nominal exception!
+            {"stock_code": "00999", "trade_date": d_nom_vendor, "open": 4.0, "high": 4.1, "low": 3.9, "close": 4.8, "volume": 1000, "amount": 4800.0, "turnover_rate": None},
+        ])
+        hk_bars = pd.DataFrame([
+            # Official HKEX nominal close outside [low, high] with valid open inside [low, high] -> allowed!
+            {"stock_code": "00999", "trade_date": d_nom_hkex, "open": 4.0, "high": 4.1, "low": 3.9, "close": 4.3, "volume": 1000, "amount": 4000.0, "turnover_rate": None},
+        ])
+        store.save_bars(tc_bars, "tencent_finance", "raw", provider_used="tencent_finance", currency="HKD")
+        store.save_bars(hk_bars, "hkex_daily_quotations", "raw", provider_used="hkex_daily_quotations", currency="HKD")
+
+    reconcile_bars(settings, stock_codes=["00999"], policy_version="policy_v2", build_canonical=True, report_tag="strict")
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        canon = store.query_df(
+            "SELECT trade_date, primary_provider, selection_reason FROM canonical_daily_bars WHERE policy_version='policy_v2' ORDER BY trade_date"
+        )
+        canon["trade_date"] = pd.to_datetime(canon["trade_date"]).dt.date
+        assert canon["trade_date"].tolist() == [d_nom_hkex]
+        assert canon.iloc[0]["primary_provider"] == "hkex_daily_quotations"
+
+
 def test_provider_daily_bars_are_immutable_across_providers_and_reconcile_conflicts(tmp_path):
     settings = _settings(tmp_path)
     with DuckDBStore(settings.db_path, settings.raw_dir) as store:
@@ -706,8 +744,9 @@ def test_policy_v2_prefers_tencent_on_price_mismatch_and_preserves_policy_v1(tmp
         def pick(pv, code, td):
             return c[(c["policy_version"] == pv) & (c["stock_code"] == code) & (c["trade_date"] == td)].iloc[0]
 
-        # policy_v1 remains unchanged (still selects akshare_sina).
-        assert pick("policy_v1", "08191", d_shifted)["primary_provider"] == "akshare_sina"
+        # Strict OHLC validation rejects Sina's stale price_mismatch close=0.167 outside [0.199, 0.199] even in policy_v1;
+        # d_inrange (where both providers satisfy low <= O/C <= high) stays akshare_sina in policy_v1.
+        assert pick("policy_v1", "08191", d_shifted)["primary_provider"] == "tencent_finance"
         assert pick("policy_v1", "08402", d_inrange)["primary_provider"] == "akshare_sina"
 
         # policy_v2 selects valid Tencent OHLC on both price_mismatch rows.

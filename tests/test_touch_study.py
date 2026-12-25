@@ -197,7 +197,10 @@ def test_touch_study_zero_test_leakage_and_dedup_parity(tmp_path: Path) -> None:
     sum_a = json.loads((out_a / "touch_summary.json").read_text(encoding="utf-8"))
     assert sum_a["selection_scope"] == "train_val_only_holdout_clean"
     assert sum_a["stage1_deduped"] is True
-    assert sum_a["bonferroni_method"] == "exact_two_sided_alpha_0.05"
+    assert sum_a["bonferroni_method"] == "heuristic_two_sided_bonferroni_alpha_0.05"
+    assert sum_a["baseline_scope"] == "exact_z_hkd_threshold_all_eligible_sessions"
+    assert sum_a["t_stat_method"] == "overlap_adjusted_complement_se_heuristic"
+    assert sum_a["ci_method"] == "paired_moving_block_bootstrap"
     assert "robust_liquid_test_positive_count" in sum_a
 
     # Mutating Test labels MUST NOT change which rules are selected or their ranking!

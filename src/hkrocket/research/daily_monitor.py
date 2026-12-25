@@ -117,6 +117,7 @@ LEDGER_COLUMNS: tuple[str, ...] = (
     "entry_tr_open",
     "entry_gap_pct",
     "entry_status",
+    "entry_timing",
     "elapsed_sessions",
     "ret_3d_fwd",
     "ret_5d_fwd",
@@ -128,6 +129,12 @@ LEDGER_COLUMNS: tuple[str, ...] = (
     "mfe_so_far",
     "mae_so_far",
     "upper_hit_any_so_far",
+    "mfe_until_exit",
+    "mae_until_exit",
+    "mfe_full_window",
+    "mae_full_window",
+    "upper_hit_any_full_window",
+    "exit_day_path_ambiguous",
     "tb_status",
     "tb_exit_date",
     "tb_exit_ret",
@@ -538,6 +545,7 @@ def _evaluate_ledger_row_forward(
         "entry_tr_open": np.nan,
         "entry_gap_pct": np.nan,
         "entry_status": "pending_next_session",
+        "entry_timing": "pending",
         "elapsed_sessions": 0,
         "ret_3d_fwd": np.nan,
         "ret_5d_fwd": np.nan,
@@ -549,6 +557,12 @@ def _evaluate_ledger_row_forward(
         "mfe_so_far": np.nan,
         "mae_so_far": np.nan,
         "upper_hit_any_so_far": False,
+        "mfe_until_exit": np.nan,
+        "mae_until_exit": np.nan,
+        "mfe_full_window": np.nan,
+        "mae_full_window": np.nan,
+        "upper_hit_any_full_window": False,
+        "exit_day_path_ambiguous": False,
         "tb_status": "pending_entry",
         "tb_exit_date": None,
         "tb_exit_ret": np.nan,
@@ -563,8 +577,10 @@ def _evaluate_ledger_row_forward(
         return res
 
     entry_sidx = int(sidxs[after_pos])
-    if (entry_sidx - sig_sidx) > max_entry_session_gap:
+    entry_gap = entry_sidx - sig_sidx
+    if entry_gap > max_entry_session_gap:
         res["entry_status"] = STATUS_GAP_ENTRY
+        res["entry_timing"] = "gap_entry"
         res["tb_status"] = STATUS_GAP_ENTRY
         return res
 
@@ -578,10 +594,12 @@ def _evaluate_ledger_row_forward(
 
     if not (np.isfinite(e_tr_o) and e_tr_o > 0 and np.isfinite(e_raw_v) and e_raw_v > 0):
         res["entry_status"] = STATUS_BAD_ENTRY
+        res["entry_timing"] = "gap_entry"
         res["tb_status"] = STATUS_BAD_ENTRY
         return res
 
     res["entry_status"] = "entered"
+    res["entry_timing"] = "next_session_entry" if entry_gap == 1 else "delayed_resume_entry"
     if np.isfinite(tr_close_sig) and tr_close_sig > 0:
         res["entry_gap_pct"] = e_tr_o / tr_close_sig - 1.0
 
@@ -597,6 +615,7 @@ def _evaluate_ledger_row_forward(
     w_h = win["tr_high"].to_numpy(dtype="float64")
     w_l = win["tr_low"].to_numpy(dtype="float64")
     w_c = win["tr_close"].to_numpy(dtype="float64")
+    w_v = win["raw_volume"].to_numpy(dtype="float64")
 
     upper = e_tr_o * (1.0 + pt)
     lower = e_tr_o * (1.0 + sl)
@@ -614,76 +633,130 @@ def _evaluate_ledger_row_forward(
             if p is not None and np.isfinite(w_c[p]) and w_c[p] > 0:
                 res[col] = float(w_c[p] / e_tr_o - 1.0)
 
-    max_h = -np.inf
-    min_l = np.inf
-    u_any = False
+    max_h_until = -np.inf
+    min_l_until = np.inf
+    u_any_until = False
+    max_h_full = -np.inf
+    min_l_full = np.inf
+    u_any_full = False
+    exit_ambig = False
     bad_bar_seen = False
     pre_res_gap = False
     pre_res_bad = False
     resolved = False
+    full_contiguous = True
+
     for i in range(len(w_sidx)):
         cur_sidx = int(w_sidx[i])
         prev_sidx = entry_sidx if i == 0 else int(w_sidx[i - 1])
-        if (cur_sidx - prev_sidx) > 1:
+        is_gap = (cur_sidx - prev_sidx) > 1
+        if is_gap:
+            full_contiguous = False
             if not resolved:
                 pre_res_gap = True
                 break
-            # Barrier was already cleanly settled on an earlier contiguous bar.
             continue
+
         ok = _bar_is_valid(w_o[i], w_h[i], w_l[i], w_c[i])
+        tradable = np.isfinite(w_v[i]) and w_v[i] > 0.0
         if not ok:
             bad_bar_seen = True
             if not resolved:
                 pre_res_bad = True
                 break
             continue
+        if not tradable:
+            # Zero-volume bars are non-executable; do not let them trigger barrier exits.
+            if not resolved:
+                pre_res_gap = True
+                break
+            continue
+
+        # Track full-window diagnostics separately (never contaminates until_exit!).
+        if full_contiguous:
+            if w_h[i] > max_h_full:
+                max_h_full = float(w_h[i])
+            if w_l[i] < min_l_full:
+                min_l_full = float(w_l[i])
+            if w_h[i] >= upper:
+                u_any_full = True
+
+        if resolved:
+            continue
+
         k = int(cur_sidx - entry_sidx + 1)
-        if w_h[i] > max_h:
-            max_h = float(w_h[i])
-        if w_l[i] < min_l:
-            min_l = float(w_l[i])
         hit_up = w_h[i] >= upper
         hit_dn = w_l[i] <= lower
-        if hit_up:
-            u_any = True
 
-        if not resolved:
-            if k > 1 and w_o[i] >= upper:
-                res["tb_status"] = "complete_upper_hit"
-                res["tb_exit_date"] = w_dates[i]
-                res["tb_exit_ret"] = float(w_o[i] / e_tr_o - 1.0)
-                res["tb_holding_sessions"] = k
-                resolved = True
-            elif k > 1 and w_o[i] <= lower:
-                res["tb_status"] = "complete_lower_hit"
-                res["tb_exit_date"] = w_dates[i]
-                res["tb_exit_ret"] = float(w_o[i] / e_tr_o - 1.0)
-                res["tb_holding_sessions"] = k
-                resolved = True
-            elif hit_up and hit_dn:
+        # Open-gap exits execute instantaneously at open: NEVER include post-open high/low in until_exit!
+        if k > 1 and w_o[i] >= upper:
+            if w_o[i] > max_h_until:
+                max_h_until = float(w_o[i])
+            if w_o[i] < min_l_until:
+                min_l_until = float(w_o[i])
+            u_any_until = True
+            exit_ambig = False
+            res["tb_status"] = "complete_upper_hit"
+            res["tb_exit_date"] = w_dates[i]
+            res["tb_exit_ret"] = float(w_o[i] / e_tr_o - 1.0)
+            res["tb_holding_sessions"] = k
+            resolved = True
+        elif k > 1 and w_o[i] <= lower:
+            if w_o[i] > max_h_until:
+                max_h_until = float(w_o[i])
+            if w_o[i] < min_l_until:
+                min_l_until = float(w_o[i])
+            exit_ambig = False
+            res["tb_status"] = "complete_lower_hit"
+            res["tb_exit_date"] = w_dates[i]
+            res["tb_exit_ret"] = float(w_o[i] / e_tr_o - 1.0)
+            res["tb_holding_sessions"] = k
+            resolved = True
+        else:
+            if w_h[i] > max_h_until:
+                max_h_until = float(w_h[i])
+            if w_l[i] < min_l_until:
+                min_l_until = float(w_l[i])
+            if hit_up and hit_dn:
+                # Conservative: assume stop hit first; mark path ambiguous.
+                exit_ambig = True
                 res["tb_status"] = "complete_ambiguous_same_day"
                 res["tb_exit_date"] = w_dates[i]
                 res["tb_exit_ret"] = sl
                 res["tb_holding_sessions"] = k
                 resolved = True
             elif hit_up:
+                u_any_until = True
+                exit_ambig = bool(w_l[i] < e_tr_o)
                 res["tb_status"] = "complete_upper_hit"
                 res["tb_exit_date"] = w_dates[i]
                 res["tb_exit_ret"] = pt
                 res["tb_holding_sessions"] = k
                 resolved = True
             elif hit_dn:
+                exit_ambig = bool(w_h[i] > e_tr_o)
                 res["tb_status"] = "complete_lower_hit"
                 res["tb_exit_date"] = w_dates[i]
                 res["tb_exit_ret"] = sl
                 res["tb_holding_sessions"] = k
                 resolved = True
 
-    res["upper_hit_any_so_far"] = u_any
-    if np.isfinite(max_h):
-        res["mfe_so_far"] = float(max_h / e_tr_o - 1.0)
-    if np.isfinite(min_l):
-        res["mae_so_far"] = float(min_l / e_tr_o - 1.0)
+    # Primary *_so_far fields reflect strictly until_exit (NEVER polluted by post-exit moves!).
+    res["upper_hit_any_so_far"] = u_any_until
+    res["upper_hit_any_full_window"] = u_any_full
+    res["exit_day_path_ambiguous"] = exit_ambig
+    if np.isfinite(max_h_until):
+        mfe_u = float(max_h_until / e_tr_o - 1.0)
+        res["mfe_until_exit"] = mfe_u
+        res["mfe_so_far"] = mfe_u
+    if np.isfinite(min_l_until):
+        mae_u = float(min_l_until / e_tr_o - 1.0)
+        res["mae_until_exit"] = mae_u
+        res["mae_so_far"] = mae_u
+    if np.isfinite(max_h_full):
+        res["mfe_full_window"] = float(max_h_full / e_tr_o - 1.0)
+    if np.isfinite(min_l_full):
+        res["mae_full_window"] = float(min_l_full / e_tr_o - 1.0)
 
     if resolved:
         return res

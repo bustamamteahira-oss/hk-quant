@@ -103,6 +103,7 @@
     "regime_breadth_40", "regime_breadth_50", "regime_ew_ma60", "regime_on_dual",
     "clean_only", "passes_mt_bar", "all_pos_splits", "all_pos_excess_splits",
     "embargo_applied", "is_adaptive", "in_cooldown_10s", "upper_hit_any_so_far",
+    "upper_hit_any_full_window", "exit_day_path_ambiguous",
     ...RULE_ORDER,
   ]);
 
@@ -112,7 +113,7 @@
     "board", "win_cov_20_status", "rule", "scope", "scope_note", "tier", "rv20_tier",
     "tr_status", "slice", "evaluation_scope", "score_version", "filter", "vr_mode",
     "config", "selector", "regime_filter", "regime_state", "pool_scope", "record_mode",
-    "rules_triggered", "fresh_rules", "hit_reason", "entry_status", "tb_status",
+    "rules_triggered", "fresh_rules", "hit_reason", "entry_status", "entry_timing", "tb_status",
     "source_tag", "exit_label", "breakout_mode", "regime_filter", "param", "value", "params_json",
     "xy_label", "liquidity_tier", "rule_desc", "best_liq1m_rule_desc",
   ]);
@@ -1909,7 +1910,7 @@
 
     renderKpis("mcSummaryKpis", [
       { label: "理论 / 实际评估组合", val: s ? `${fmtInt(s.n_trials_total)} / ${fmtInt(s.n_trials_evaluated)}` : "—", sub: s ? `${fmtInt(s.n_signals)} 信号 × ${fmtInt(s.n_exits)} 退出` : "点击 Tab 08 启动挖掘" },
-      { label: "精确 Bonferroni z 门槛", val: s && isFiniteNum(s.bonferroni_z_bar) ? s.bonferroni_z_bar.toFixed(2) : "—", sub: "双侧 α=0.05 + Welch SE" },
+      { label: "启发式 Bonferroni 门槛", val: s && isFiniteNum(s.bonferroni_z_bar) ? s.bonferroni_z_bar.toFixed(2) : "—", sub: "补集 SE 初筛 + 区块 Bootstrap" },
       { label: "Train/Val 双正且过门槛", val: s ? String(s.robust_discovered_count ?? 0) : "—", sub: s ? `测段正超额 ${s.robust_test_positive_count ?? "—"} · 耗时 ${s.elapsed_seconds}s` : "仅用 Train/Val 排序选优" },
       { label: "测试留出段起点", val: s?.test_start_date || "—", sub: s ? `训练至 ${s.train_end_date}` : "严格净化 Purge" },
     ]);
@@ -2822,13 +2823,18 @@
       { key: "ret_10d_fwd", label: "10日涨跌", type: "spct" },
       { key: "ret_20d_fwd", label: "20日涨跌", type: "spct" },
       { key: "ret_30d_fwd", label: "30日涨跌", type: "spct" },
-      { key: "mfe_so_far", label: "期间最高涨", type: "spct", title: "入场以来盘中最大涨幅（MFE）" },
-      { key: "mae_so_far", label: "期间最大跌", type: "spct", title: "入场以来盘中最大回撤（MAE）" },
+      { key: "mfe_so_far", label: "持仓最高涨", type: "spct", title: "退出前最大涨幅（mfe_until_exit；开盘跳空退出不含当日盘后极值）" },
+      { key: "mae_so_far", label: "持仓最大跌", type: "spct", title: "退出前最大回撤（mae_until_exit；退出后波动不计入持仓风险）" },
       {
         key: "upper_hit_any_so_far",
-        label: "曾摸目标",
-        title: "持有期内盘中是否曾经触及过目标涨幅（即使此前先跌破过止损）",
-        render: (v) => v === true ? `<span class="badge badge-good">是</span>` : `<span class="muted">否</span>`,
+        label: "持仓曾摸",
+        title: "仅统计退出前是否触及目标（止损后反弹不算；退出日模糊单另见标示）",
+        render: (v, r) => {
+          const base = v === true ? `<span class="badge badge-good">是</span>` : `<span class="muted">否</span>`;
+          return r.exit_day_path_ambiguous === true
+            ? `${base} <span class="badge badge-warning" title="退出当日日内高低同时跨越盈亏两侧且非开盘跳空，盘中先后顺序不确定">日内模糊</span>`
+            : base;
+        },
       },
       { key: "tb_status", label: "结算状态", render: (v) => formatTbStatus(v) },
       { key: "tb_exit_date", label: "结算日" },

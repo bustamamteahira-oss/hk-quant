@@ -114,7 +114,7 @@ def test_cli_build_triple_barrier_and_export_data_product(tmp_path, monkeypatch)
     cal = HKEXCalendar()
     sessions = cal.sessions_in_range(date(2026, 11, 2), date(2026, 11, 25))
     rows = [
-        {"stock_code": "00005", "trade_date": d, "open": 1.0, "high": 1.35 if i == 3 else 1.05, "low": 0.98, "close": 1.1, "volume": 10000, "amount": 11000.0, "turnover_rate": 0.1}
+        {"stock_code": "00005", "trade_date": d, "open": 1.0, "high": 1.35 if i == 3 else 1.10, "low": 0.98, "close": 1.1, "volume": 10000, "amount": 11000.0, "turnover_rate": 0.1}
         for i, d in enumerate(sessions[:10])
     ]
     db_path = tmp_path / "research.duckdb"

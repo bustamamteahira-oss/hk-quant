@@ -225,16 +225,21 @@ def compute_triple_barrier_for_security(
                     statuses[i] = "suspended_or_gap_window"
                     continue
 
+            win_vols = volumes[start_p:end_p]
             prices_valid = (
                 np.isfinite(win_opens).all()
                 and np.isfinite(win_highs).all()
                 and np.isfinite(win_lows).all()
                 and np.isfinite(win_closes).all()
+                and np.isfinite(win_vols).all()
                 and (win_opens > 0).all()
                 and (win_highs > 0).all()
                 and (win_lows > 0).all()
                 and (win_closes > 0).all()
+                and (win_vols > 0).all()
                 and (win_highs >= win_lows).all()
+                and (win_highs >= np.maximum(win_opens, win_closes)).all()
+                and (win_lows <= np.minimum(win_opens, win_closes)).all()
             )
             if not prices_valid:
                 statuses[i] = "invalid_future_prices"

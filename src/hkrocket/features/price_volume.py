@@ -47,12 +47,11 @@ def compute_features_for_security(
     else:
         df = df.drop_duplicates(subset=["_orig_date"], keep="last").sort_values("_orig_date").reset_index(drop=True)
         min_d, max_d = min(orig_dates), max(orig_dates)
-        try:
-            from ..calendar import HKEXCalendar
+        from ..calendar import HKEXCalendar
 
-            cal_sessions = HKEXCalendar().sessions_in_range(min_d, max_d, allow_approx=True)
-        except Exception:
-            cal_sessions = []
+        cal_sessions = HKEXCalendar().sessions_in_range(min_d, max_d, allow_approx=True)
+        if not cal_sessions:
+            raise RuntimeError(f"HKEXCalendar returned no sessions for [{min_d}, {max_d}]")
         grid_dates = sorted(set(cal_sessions) | orig_date_set)
         work = df.set_index("_orig_date").reindex(grid_dates)
         work.index.name = "_grid_date"

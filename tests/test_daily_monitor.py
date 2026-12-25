@@ -600,3 +600,84 @@ def test_paper_track_records_evaluation_provenance_columns(tmp_path):
         assert df[col].notna().all()
     assert (df["evaluation_as_of_date"].astype(str) == str(sessions[75])).all()
     assert (df["data_as_of_date"].astype(str) == str(sessions[70])).all()
+
+
+def test_ledger_exit_truncated_mae_mfe_and_entry_timing():
+    from datetime import timedelta
+
+    from hkrocket.research.daily_monitor import _evaluate_ledger_row_forward
+
+    dates = [date(2025, 4, 1) + timedelta(days=i) for i in range(12)]
+    date_to_sidx = {d: i for i, d in enumerate(dates)}
+    base_row = {
+        "signal_date": dates[0],
+        "profit_take": 0.15,
+        "stop_loss": -0.15,
+        "horizon": 5,
+        "tr_close_sig": 10.0,
+    }
+
+    def _bar(i: int, o=10.0, h=10.2, low=9.9, c=10.1, vol=1000.0):
+        return {
+            "session_index": i, "trade_date": dates[i],
+            "raw_open": o, "raw_volume": vol,
+            "tr_open": o, "tr_high": h, "tr_low": low, "tr_close": c,
+        }
+
+    # 1) Stop-loss on day 2, then massive rally +30% on day 4 -> upper_hit_any_so_far MUST stay False!
+    bars_sl_then_rally = pd.DataFrame([
+        _bar(1, o=10.0, h=10.1, low=9.8, c=9.9),
+        _bar(2, o=9.9, h=10.0, low=8.3, c=8.5),   # hits -15% (8.5)
+        _bar(3, o=8.6, h=9.5, low=8.5, c=9.4),
+        _bar(4, o=9.5, h=13.0, low=9.4, c=12.8),  # +30% post-exit rally!
+        _bar(5, o=12.8, h=13.2, low=12.5, c=13.0),
+    ])
+    r1 = _evaluate_ledger_row_forward(base_row, bars_sl_then_rally, date_to_sidx, dates[6])
+    assert r1["tb_status"] == "complete_lower_hit"
+    assert r1["entry_timing"] == "next_session_entry"
+    assert r1["upper_hit_any_so_far"] is False
+    assert r1["upper_hit_any_full_window"] is True
+    assert abs(float(r1["mfe_until_exit"]) - 0.01) < 1e-9
+    assert abs(float(r1["mfe_full_window"]) - 0.32) < 1e-9
+
+    # 2) Profit-take on day 2, then crash -40% on day 4 -> mae_until_exit MUST stay unchanged!
+    bars_pt_then_crash = pd.DataFrame([
+        _bar(1, o=10.0, h=10.2, low=9.9, c=10.1),
+        _bar(2, o=10.2, h=11.8, low=10.1, c=11.6),  # hits +15% (11.5), low stays >= 10.0 -> NOT ambiguous!
+        _bar(3, o=11.0, h=11.1, low=9.0, c=9.2),
+        _bar(4, o=9.0, h=9.1, low=6.0, c=6.1),      # -40% post-exit crash!
+        _bar(5, o=6.1, h=6.5, low=6.0, c=6.2),
+    ])
+    r2 = _evaluate_ledger_row_forward(base_row, bars_pt_then_crash, date_to_sidx, dates[6])
+    assert r2["tb_status"] == "complete_upper_hit"
+    assert r2["exit_day_path_ambiguous"] is False
+    assert abs(float(r2["mae_until_exit"]) - (-0.01)) < 1e-9
+    assert abs(float(r2["mae_full_window"]) - (-0.40)) < 1e-9
+
+    # 3) Open-gap stop-loss on day 2 (open=8.0, low=6.0) -> mae_until_exit MUST be -0.20 (NOT -0.40)!
+    bars_gap_sl = pd.DataFrame([
+        _bar(1, o=10.0, h=10.1, low=9.9, c=10.0),
+        _bar(2, o=8.0, h=8.5, low=6.0, c=6.5),
+        _bar(3, o=6.5, h=7.0, low=6.2, c=6.8),
+    ])
+    r3 = _evaluate_ledger_row_forward(base_row, bars_gap_sl, date_to_sidx, dates[6])
+    assert r3["tb_status"] == "complete_lower_hit"
+    assert r3["exit_day_path_ambiguous"] is False
+    assert abs(float(r3["tb_exit_ret"]) - (-0.20)) < 1e-9
+    assert abs(float(r3["mae_until_exit"]) - (-0.20)) < 1e-9
+    assert abs(float(r3["mae_full_window"]) - (-0.40)) < 1e-9
+
+    # 4) Zero-volume future bar before exit -> MUST return suspended_or_gap_window!
+    bars_zero_vol = pd.DataFrame([
+        _bar(1, o=10.0, h=10.1, low=9.9, c=10.0, vol=1000.0),
+        _bar(2, o=10.0, h=12.0, low=9.9, c=11.9, vol=0.0),
+        _bar(3, o=11.9, h=12.1, low=11.5, c=12.0, vol=1000.0),
+    ])
+    r4 = _evaluate_ledger_row_forward(base_row, bars_zero_vol, date_to_sidx, dates[6])
+    assert r4["tb_status"] == "suspended_or_gap_window"
+
+    # 5) Delayed entry (signal day 0, first traded bar day 3 <= max_gap 5) -> entry_timing='delayed_resume_entry'.
+    bars_delayed = pd.DataFrame([_bar(3, o=10.0, h=10.2, low=9.9, c=10.1)])
+    r5 = _evaluate_ledger_row_forward(base_row, bars_delayed, date_to_sidx, dates[9])
+    assert r5["entry_timing"] == "delayed_resume_entry"
+

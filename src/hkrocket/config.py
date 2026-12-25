@@ -50,16 +50,13 @@ def completed_hk_date(
     if ts.tzinfo is not None:
         ts = ts.astimezone(ZoneInfo("Asia/Hong_Kong"))
     cap = ts.date() - timedelta(days=1) if (ts.hour, ts.minute) < (cutoff_hour, cutoff_minute) else ts.date()
-    try:
-        from .calendar import HKEXCalendar
+    from .calendar import HKEXCalendar
 
-        cal = HKEXCalendar()
-        sessions = cal.sessions_in_range(cap - timedelta(days=30), cap)
-        if sessions:
-            return sessions[-1]
-    except Exception:
-        pass
-    return cap
+    cal = HKEXCalendar()
+    sessions = cal.sessions_in_range(cap - timedelta(days=30), cap)
+    if not sessions:
+        raise RuntimeError(f"No authoritative XHKG trading sessions found in range [{cap - timedelta(days=30)}, {cap}]")
+    return sessions[-1]
 
 
 def load_settings(path: str | Path | None = None) -> Settings:

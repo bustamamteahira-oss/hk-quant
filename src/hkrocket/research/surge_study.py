@@ -458,9 +458,11 @@ def compute_vectorized_triple_barrier_and_speed(
     next_vol[:-1] = np.where(has_next[:-1], vols[1:], np.nan)
 
     bar_valid = (
-        np.isfinite(opens) & np.isfinite(highs) & np.isfinite(lows) & np.isfinite(closes)
-        & (opens > 0) & (highs > 0) & (lows > 0) & (closes > 0)
+        np.isfinite(opens) & np.isfinite(highs) & np.isfinite(lows) & np.isfinite(closes) & np.isfinite(vols)
+        & (opens > 0) & (highs > 0) & (lows > 0) & (closes > 0) & (vols > 0)
         & (highs >= lows)
+        & (highs >= np.maximum(opens, closes))
+        & (lows <= np.minimum(opens, closes))
     )
 
     results: dict[int, dict[str, np.ndarray]] = {}

@@ -376,6 +376,14 @@ def _is_nominal_outside_hl(row: dict, tolerance: float = OHLC_PRICE_TOLERANCE) -
     )
 
 
+def _is_hkex_nominal_only(row: dict) -> bool:
+    o = _safe_float(row.get("open"))
+    h = _safe_float(row.get("high"))
+    lo = _safe_float(row.get("low"))
+    c = _safe_float(row.get("close"))
+    return o is None and h is None and lo is None and c is not None and c > 0
+
+
 def reconcile_bars(
     settings: Settings,
     *,
@@ -747,43 +755,60 @@ def reconcile_bars(
                         primary_row = tc_rec
                         selection_reason = f"{norm_policy}:price_mismatch_prefer_tencent_finance"
 
+                confirmed_nominal_vs_range = conflict_type == "nominal_close_vs_trade_range"
                 if primary_row is None:
                     for candidate in _CANONICAL_PRIMARY_ORDER:
                         rec = by_provider.get(candidate)
                         if rec is None:
                             continue
                         if candidate == "hkex_daily_quotations":
-                            # Only pick HKEX as OHLC primary when true open/high/low exist
-                            if _is_valid_ohlc_row(rec) or _is_nominal_outside_hl(rec):
+                            if _is_valid_ohlc_row(rec):
                                 primary_name = candidate
                                 primary_row = rec
                                 selection_reason = f"{norm_policy}:hkex_official_complete_ohlc"
                                 break
+                            if _is_nominal_outside_hl(rec):
+                                primary_name = candidate
+                                primary_row = rec
+                                selection_reason = f"{norm_policy}:hkex_nominal_outside_hl"
+                                break
+                            if _is_hkex_nominal_only(rec):
+                                primary_name = candidate
+                                primary_row = rec
+                                selection_reason = f"{norm_policy}:hkex_nominal_only"
+                                break
                             continue
-                        if _is_valid_ohlc_row(rec) or _is_nominal_outside_hl(rec):
+                        if _is_valid_ohlc_row(rec):
                             primary_name = candidate
                             primary_row = rec
                             selection_reason = f"{norm_policy}:priority_{candidate}"
                             break
+                        if confirmed_nominal_vs_range and _is_nominal_outside_hl(rec):
+                            primary_name = candidate
+                            primary_row = rec
+                            selection_reason = f"{norm_policy}:confirmed_nominal_vs_trade_range_{candidate}"
+                            break
 
                 if primary_row is None:
-                    # Fallback to any remaining provider with a positive close,
-                    # excluding rows with explicitly present non-positive O/H/L
-                    # (e.g. akshare_sina O=H=L=0, close>0 regardless of volume).
+                    # Fail closed: quarantine rows where no provider passes strict OHLC validation
+                    # (only official HKEX nominal rows or >=2-provider-confirmed nominal_close_vs_trade_range are excepted).
                     for candidate in providers:
                         rec = by_provider[candidate]
-                        if (_safe_float(rec.get("close")) or 0) <= 0:
-                            continue
-                        has_non_positive_ohl = any(
-                            (val := _safe_float(rec.get(col))) is not None and val <= 0
-                            for col in ("open", "high", "low")
-                        )
-                        if has_non_positive_ohl:
-                            continue
-                        primary_name = candidate
-                        primary_row = rec
-                        selection_reason = f"{norm_policy}:fallback_{candidate}"
-                        break
+                        if candidate == "hkex_daily_quotations" and _is_nominal_outside_hl(rec):
+                            primary_name = candidate
+                            primary_row = rec
+                            selection_reason = f"{norm_policy}:hkex_nominal_outside_hl"
+                            break
+                        if candidate == "hkex_daily_quotations" and _is_hkex_nominal_only(rec):
+                            primary_name = candidate
+                            primary_row = rec
+                            selection_reason = f"{norm_policy}:hkex_nominal_only"
+                            break
+                        if _is_valid_ohlc_row(rec) or (confirmed_nominal_vs_range and _is_nominal_outside_hl(rec)):
+                            primary_name = candidate
+                            primary_row = rec
+                            selection_reason = f"{norm_policy}:strict_fallback_{candidate}"
+                            break
 
                 if primary_row is None:
                     continue

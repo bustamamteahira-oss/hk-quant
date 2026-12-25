@@ -121,10 +121,11 @@ def test_run_monte_carlo_search_end_to_end(tmp_path: Path) -> None:
     tail = max(min(0.05 / (2.0 * max(2, res["n_trials_evaluated"])), 0.24), 1e-12)
     expected_z = NormalDist().inv_cdf(1.0 - tail)
     assert res["bonferroni_z_bar"] == pytest.approx(round(expected_z, 4), abs=1e-3)
-    assert res["bonferroni_method"] == "exact_two_sided_alpha_0.05"
+    assert res["bonferroni_method"] == "heuristic_two_sided_bonferroni_alpha_0.05"
     assert res["selection_scope"] == "train_val_only_holdout_clean"
     assert res["stage1_deduped"] is True
-    assert res["t_stat_method"] == "welch_two_sample_vs_baseline"
+    assert res["t_stat_method"] == "overlap_adjusted_complement_se_heuristic"
+    assert res["ci_method"] == "paired_moving_block_bootstrap"
     assert res["train_end_date"] < res["val_start_date"] <= res["val_end_date"] < res["test_start_date"]
 
     for fn in ("mc_top_strategies.csv", "mc_exit_frontier.csv", "mc_feature_importance.csv", "mc_summary.json", "mc_report.md"):
@@ -132,7 +133,7 @@ def test_run_monte_carlo_search_end_to_end(tmp_path: Path) -> None:
 
     top_df = pd.read_csv(out_dir / "mc_top_strategies.csv")
     assert not top_df.empty
-    assert "train_val_pos_splits" in top_df.columns
+    assert {"train_val_pos_splits", "test_boot_se", "test_ci_lo", "test_ci_hi"}.issubset(top_df.columns)
     tags = set(top_df["source_tag"])
     for a in ANCHOR_CONFIGS:
         assert a["anchor_name"] in tags
