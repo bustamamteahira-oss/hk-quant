@@ -391,13 +391,20 @@ def test_run_ml_alpha_study_backend_all_produces_v2_audit_files(tmp_path: Path) 
         _sidx_to_date_override=sidx_to_date,
     )
     summary = res["summary"]
-    assert summary["schema_version"] == "ml_alpha_v4_audited_dual_track"
+    assert summary["schema_version"] == "ml_alpha_v4_1_parity_audited"
     assert summary["mtm_mode"] == "daily_close_tr_verified"
     assert summary["importance_method"] == "within_date_xs_permutation_spearman"
     assert summary["rule_g_sort_policy"] == "vr20_mean_desc_code_asc"
     assert summary["max_entry_session_gap"] == 1
     assert "numpy_linear" in summary["models_run"]
-    assert "random_baseline_200seed" in summary and summary["random_baseline_200seed"]["seeds"] == 200
+    rb = summary["random_baseline_200seed"]
+    assert rb["seeds"] == 200
+    assert rb["distribution_scope"] == "historical_oos_random_selection_not_ci"
+    assert rb["rep_seed_replay_exact"] is True
+    assert rb["rep_seed_replay_abs_diff"] < 1e-8
+    assert summary["nav_bridge_all_passed"] is True
+    assert "portfolio_block_bootstrap" in summary
+    assert "market_regime_comparison" in summary
     assert "ci95_by_block" in summary["daily_ic_summary"]
     assert "missing_features" in summary
     assert "tail_right_censored_excluded_count" in summary
@@ -407,6 +414,7 @@ def test_run_ml_alpha_study_backend_all_produces_v2_audit_files(tmp_path: Path) 
     if len(summary["models_run"]) >= 2:
         assert summary["ensemble_included"] is True
         assert summary["backend"] == "ensemble"
+        assert "leave_one_out_mtm" in summary["ensemble_diagnostics"]
 
     comp = pd.read_csv(out_dir / "ml_model_comparison.csv")
     assert "event_gross_trim1_mean" in comp.columns
@@ -416,6 +424,8 @@ def test_run_ml_alpha_study_backend_all_produces_v2_audit_files(tmp_path: Path) 
     assert not port_rows.empty and bool(port_rows["mtm_applied"].all()) is True
     assert "Pool_Random_TopK_Chandelier" in set(comp["strategy"])
     assert "Pool_All_Event_Stats" in set(comp["strategy"])
+    rep_tot = float(comp.loc[comp["strategy"] == "Pool_Random_TopK_Chandelier", "portfolio_total_gross_ret"].iloc[0])
+    assert rep_tot == pytest.approx(float(rb["total_gross_ret_median_seed"]), abs=1e-6)
 
     folds = pd.read_csv(out_dir / "ml_fold_metrics.csv")
     assert {"rank_ic_daily_mean", "rank_ic_daily_median", "rank_ic_pos_rate", "rank_ic_pooled_spearman"}.issubset(folds.columns)
@@ -434,7 +444,7 @@ def test_run_ml_alpha_study_backend_all_produces_v2_audit_files(tmp_path: Path) 
     trades = pd.read_csv(out_dir / "ml_oos_trades.csv")
     assert len(trades) == summary["oos_audit_trade_count"]
     assert {
-        "fold", "stock_code", "signal_date", "exit_date", "exit_reason",
+        "fold", "stock_code", "signal_date", "exit_date", "exit_price", "exit_reason",
         "full_window_status", "gross_return", "mfe_until_exit", "mae_until_exit",
         "mfe_full_horizon", "mae_full_horizon", "portfolio_pnl_contrib",
     }.issubset(trades.columns)
@@ -443,14 +453,30 @@ def test_run_ml_alpha_study_backend_all_produces_v2_audit_files(tmp_path: Path) 
     assert not attr.empty
     assert {"trade_date", "daily_ret", "top_contrib_code", "top_contrib_pnl", "strategy"}.issubset(attr.columns)
 
-    # Full NAV bridge check: sum(pnl_contrib_ret) across positions equals daily_ret for every trading day!
+    # Full NAV bridge check across ALL formal strategies (value & return identities + end state!).
     pos_pnl = pd.read_csv(out_dir / "ml_daily_position_pnl.csv")
+    eq_df = pd.read_csv(out_dir / "ml_equity_curve.csv")
     assert not pos_pnl.empty
-    pri_attr = attr[attr["strategy"] == "ML_TopK_Chandelier"].set_index("trade_date")
-    bridge = pos_pnl.groupby("trade_date")["pnl_contrib_ret"].sum()
-    for td, d_ret in pri_attr["daily_ret"].items():
-        if td in bridge.index:
-            assert bridge.loc[td] == pytest.approx(float(d_ret), abs=1e-9)
+    assert {
+        "signal_date", "entry_date", "exit_date", "model_source", "entry_open",
+        "exit_price", "exit_reason", "portfolio_cash_end", "portfolio_open_val_end",
+        "portfolio_nav_end", "cost_model",
+    }.issubset(pos_pnl.columns)
+    assert set(pos_pnl["cost_model"].unique()) == {"gross_no_cost"}
+    for st_name in port_rows["strategy"].tolist():
+        st_eq = eq_df[eq_df["strategy"] == st_name].sort_values("trade_date")
+        st_pos = pos_pnl[pos_pnl["strategy"] == st_name]
+        assert not st_pos.empty, f"missing position PnL rows for {st_name}"
+        b_ret = st_pos.groupby("trade_date")["pnl_contrib_ret"].sum()
+        b_val = st_pos.groupby("trade_date")["pnl_delta_val"].sum()
+        eq_vals = st_eq["equity"].to_numpy(dtype="float64")
+        tds = st_eq["trade_date"].tolist()
+        for j, td in enumerate(tds):
+            prev_e = 1.0 if j == 0 else float(eq_vals[j - 1])
+            d_val = float(eq_vals[j]) - prev_e
+            d_ret = d_val / max(prev_e, 1e-12)
+            assert float(b_val.get(td, 0.0)) == pytest.approx(d_val, abs=1e-8)
+            assert float(b_ret.get(td, 0.0)) == pytest.approx(d_ret, abs=1e-8)
 
     excl = pd.read_csv(out_dir / "ml_data_exclusion_audit.csv")
     assert not excl.empty
@@ -467,6 +493,7 @@ def test_run_ml_alpha_study_backend_all_produces_v2_audit_files(tmp_path: Path) 
     assert "单日净值跳升归因" in report_txt
     assert "概率校准诊断" in report_txt
     assert "日内横截面置换选股特征" in report_txt
+    assert "精确重放误差" in report_txt
 
 
 def test_daily_rank_ic_and_progress_bar(tmp_path: Path) -> None:

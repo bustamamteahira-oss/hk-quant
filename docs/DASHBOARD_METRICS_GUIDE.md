@@ -238,7 +238,7 @@
 | **组合 Top-1% 捕获 vs 候选召回** | **`portfolio_top1pct_realized_capture_rate`** 为真实 10 槽组合执行后命中最肥 1% 收益占比；**`top10_daily_*_tail_recall`** 为每日 Top-10 候选池召回率（两者严格区分） |
 | **200 种子随机 MTM 基准** | 200 个固定种子随机 Top-K 等权组合全部统一逐日盯市 MTM，报告 95% 经验区间并用中位种子作代表曲线；规则 G 同日排序固定为 `vr20_mean_desc_code_asc` |
 | **`xs_importance`（日内置换）** | 在同一交易日内部打乱个股特征测日均 Rank IC 下降量（`within_date_xs_permutation_spearman`），剥离市场择时干扰，跨三大后端严格可比 |
-| **完整 NAV 桥与双轨纸面台账** | `ml_daily_position_pnl.csv` 记录每持仓每日估值与 PnL 贡献（加总等于 `daily_ret`）；`--record-paper` 按全模型 Top-K **并集**双轨写入 `live_recorded`：**`ML_CH_*`**（真实 Chandelier 移动止盈）与 **`ML_TB_*`**（30日 +30%/-15% 固定障碍），严禁与 `seeded_replay` 混合 |
+| **全策略 NAV 桥与双轨纸面台账** | `ml_daily_position_pnl.csv` 覆盖全部对比策略每日逐持仓估值与 PnL 贡献（加总精确等于 `NAV_t - NAV_{t-1}`，纯毛收益 `gross_no_cost`）；`--record-paper` 按全模型 Top-K **并集**双轨写入 `live_recorded` 并各自维护独立 10 个 XHKG 交易日因果冷却：汇总拆分为 `ML_CH_LIVE_FORWARD`、`ML_CH_REPLAY`、`ML_TB_LIVE_FORWARD`、`ML_TB_REPLAY` 与独立 `ML_LEGACY_FIXED_TB_*` |
 
 ### 8.3 v3.0 交互效率升级
 - **滑出式 K 线抽屉**：在 **Tab 07 候选盯盘 / 纸面台账** 或 **Tab 09 AI 信号 / 审计交易** 点击任意股票代码，即可从右侧滑出交互式 K 线图（`MA5 / MA20 / MA60` + 成交量 + 信号/入场/退出标记 + 十字准星 HUD + 快捷备注保存），数据由 `GET /api/bars` 从本地 Parquet 实时读取。

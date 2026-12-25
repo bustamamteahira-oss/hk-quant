@@ -795,7 +795,7 @@ def test_chandelier_ledger_evaluator_and_provenance_isolation(tmp_path):
     bdir = tmp_path / "v20261226_p2"
     bdir.mkdir()
     (bdir / "manifest.json").write_text(json.dumps({"policy_version": "policy_v2"}), encoding="utf-8")
-    pd.DataFrame([{"exchange": "XHKG", "session_index": 0, "trade_date": dates[0]}]).to_parquet(bdir / "trading_calendar.parquet", index=False)
+    pd.DataFrame([{"exchange": "XHKG", "session_index": i, "trade_date": d} for i, d in enumerate(dates)]).to_parquet(bdir / "trading_calendar.parquet", index=False)
     bdf = pd.DataFrame([{"stock_code": "00517", "trade_date": dates[0], "raw_close": 10.0}])
     bdf.to_parquet(bdir / "daily_bars_tr_verified.parquet", index=False)
     bdf.to_parquet(bdir / "daily_bars_raw.parquet", index=False)
@@ -804,12 +804,20 @@ def test_chandelier_ledger_evaluator_and_provenance_isolation(tmp_path):
 
     pdir = tmp_path / "pmon"
     pdir.mkdir()
-    pd.DataFrame([{
-        "signal_date": str(dates[0]), "stock_code": "00517", "record_mode": "seeded_replay",
-        "rules_triggered": "G_HYBRID_FRESH_IGNITION", "fresh_rules": "G_HYBRID_FRESH_IGNITION",
-        "in_cooldown_10s": False, "exit_mode": "fixed_tb", "horizon": 30, "profit_take": 0.30, "stop_loss": -0.15,
-        "tb_status": "pending_entry",
-    }]).to_csv(pdir / "paper_track_ledger.csv", index=False)
+    pd.DataFrame([
+        {
+            "signal_date": str(dates[0]), "stock_code": "00517", "record_mode": "seeded_replay",
+            "rules_triggered": "G_HYBRID_FRESH_IGNITION", "fresh_rules": "G_HYBRID_FRESH_IGNITION",
+            "in_cooldown_10s": False, "exit_mode": "fixed_tb", "horizon": 30, "profit_take": 0.30, "stop_loss": -0.15,
+            "tb_status": "pending_entry",
+        },
+        {
+            "signal_date": str(dates[0]), "stock_code": "00939", "record_mode": "live_recorded",
+            "rules_triggered": "ML_ENSEMBLE_TOP5", "fresh_rules": "ML_ENSEMBLE_TOP5",
+            "in_cooldown_10s": False, "exit_mode": "fixed_tb", "horizon": 30, "profit_take": 0.30, "stop_loss": -0.15,
+            "tb_status": "pending_entry",
+        },
+    ]).to_csv(pdir / "paper_track_ledger.csv", index=False)
 
     latest = pd.DataFrame([{
         "signal_date": dates[0], "stock_code": "00517", "board": "Main Board", "ml_rank": 1,
@@ -819,14 +827,36 @@ def test_chandelier_ledger_evaluator_and_provenance_isolation(tmp_path):
     }])
     added = record_ml_signals_to_ledger(latest, bundle_dir=bdir, output_dir=pdir, top_k=1)
     assert added == 2  # separate live_recorded ML_CH_* + ML_TB_* rows!
+
+    # Repeat pick 2 sessions later MUST trigger independent 10-session cooldown on BOTH ML_CH_* and ML_TB_*!
+    latest_d2 = latest.copy()
+    latest_d2["signal_date"] = dates[2]
+    added_d2 = record_ml_signals_to_ledger(latest_d2, bundle_dir=bdir, output_dir=pdir, top_k=1)
+    assert added_d2 == 2
+
     led = pd.read_csv(pdir / "paper_track_ledger.csv", dtype={"stock_code": str})
-    assert len(led) == 3
+    assert len(led) == 6
     assert set(led["record_mode"]) == {"seeded_replay", "live_recorded"}
     assert set(led["exit_mode"]) == {"fixed_tb", "ratchet_chandelier"}
+    d2_ml = led[(led["signal_date"].astype(str) == str(dates[2])) & (led["stock_code"] == "00517")]
+    assert len(d2_ml) == 2
+    assert bool(d2_ml["in_cooldown_10s"].all()) is True
+    assert d2_ml["fresh_rules"].fillna("").astype(str).eq("").all()
+
     sd = _summarize_paper_ledger(led, ("G_HYBRID_FRESH_IGNITION",))
-    assert "ML_CH_FORWARD_FRESH" in set(sd["slice"])
-    assert "ML_CH_ENSEMBLE_TOP5_FRESH" in set(sd["slice"])
-    assert "ML_TB_ENSEMBLE_TOP5_FRESH" in set(sd["slice"])
+    slices = set(sd["slice"])
+    assert "ML_CH_LIVE_FORWARD" in slices
+    assert "ML_CH_LIVE_ALL" in slices
+    assert "ML_TB_LIVE_FORWARD" in slices
+    assert "ML_LEGACY_FIXED_TB_LIVE" in slices
+    assert "ML_CH_ENSEMBLE_TOP5_FRESH" in slices
+    assert "ML_TB_ENSEMBLE_TOP5_FRESH" in slices
+    assert int(sd.loc[sd["slice"] == "ML_CH_LIVE_FORWARD", "total_rows"].iloc[0]) == 1
+    assert int(sd.loc[sd["slice"] == "ML_CH_LIVE_ALL", "total_rows"].iloc[0]) == 2
+    assert int(sd.loc[sd["slice"] == "ML_TB_LIVE_FORWARD", "total_rows"].iloc[0]) == 1
+    assert int(sd.loc[sd["slice"] == "ML_LEGACY_FIXED_TB_LIVE", "total_rows"].iloc[0]) == 1
+    assert float(sd.loc[sd["slice"] == "ML_CH_LIVE_ALL", "repeat_10s_rate"].iloc[0]) == pytest.approx(0.5)
+    assert int(sd.loc[sd["slice"] == "ML_CH_LIVE_ALL", "unique_stocks"].iloc[0]) == 1
 
 
 def test_paper_track_causal_backfill_cooldown_and_as_of_replay_guard(tmp_path):

@@ -36,7 +36,7 @@ fi
 mkdir -p reports
 STAMP="$(TZ=Asia/Hong_Kong date +%Y%m%d)"
 LOG_TS="$(TZ=Asia/Hong_Kong date +%Y%m%dT%H%M%S)"
-DEFAULT_OUT="reports/ml_alpha_v4_${STAMP}"
+DEFAULT_OUT="reports/ml_alpha_v4_1_${STAMP}"
 BASE_OUT="${OUTPUT_DIR:-${DEFAULT_OUT}}"
 OUT_DIR="${BASE_OUT}"
 if [ -d "${OUT_DIR}" ] && [ "${OVERWRITE:-0}" != "1" ]; then
@@ -134,11 +134,11 @@ if [ "${RECORD_PAPER}" = "1" ]; then
   RUN_CMD+=(--record-paper --paper-dir "${PAPER_DIR}")
 fi
 
-hkq_step 2 "${TOTAL_STEPS}" "运行 ML Alpha v4 全模型融合 + 200种子MTM基准 + 排除审计"
+hkq_step 2 "${TOTAL_STEPS}" "运行 ML Alpha v4.1 全模型融合 + 精确200种子MTM基准 + 全策略NAV桥"
 if command -v caffeinate >/dev/null 2>&1; then
-  hkq_run_heartbeat "ML Alpha v4" caffeinate -i "${RUN_CMD[@]}"
+  hkq_run_heartbeat "ML Alpha v4.1" caffeinate -i "${RUN_CMD[@]}"
 else
-  hkq_run_heartbeat "ML Alpha v4" "${RUN_CMD[@]}"
+  hkq_run_heartbeat "ML Alpha v4.1" "${RUN_CMD[@]}"
 fi
 
 if [ "${RUN_PULLBACK}" = "1" ]; then

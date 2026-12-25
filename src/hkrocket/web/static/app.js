@@ -3593,7 +3593,7 @@
       { key: "numpy_linear_TopK_Chandelier", label: "Ridge 线性 + 移动止盈", color: pal[5], width: 1.4, dashed: true },
       { key: "Rule_G_Chandelier", label: "规则 G + 移动止盈", color: pal[3], width: 1.8 },
       { key: "Rule_G_FixedTB", label: "规则 G + 固定障碍", color: cssVar("--amber", "#f59e0b"), width: 1.3, dashed: true },
-      { key: "Pool_Random_TopK_Chandelier", label: "随机 Top-K 中位代表(200种子MTM)", color: cssVar("--muted2", "#637792"), width: 1.4, dashed: true },
+      { key: "Pool_Random_TopK_Chandelier", label: "随机 Top-K 精确中位种子(200种子分布)", color: cssVar("--muted2", "#637792"), width: 1.4, dashed: true },
       { key: "Pool_Baseline_Chandelier", label: "旧版全流动池基准", color: cssVar("--muted2", "#637792"), width: 1.2, dashed: true },
     ];
     const eqSeries = stratDefs

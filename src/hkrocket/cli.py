@@ -1211,14 +1211,18 @@ def _run(args: argparse.Namespace) -> int:
         ic_s = f"{s['mean_rank_ic']:.4f}" if s.get("mean_rank_ic") is not None else "n/a"
         models_run = s.get("models_run") or [s["backend"]]
         unavail = s.get("unavailable_backends") or {}
+        rb_d = s.get("random_baseline_200seed") or {}
+        rep_err = rb_d.get("rep_seed_replay_abs_diff")
+        rep_s = f"{float(rep_err):.1e}" if rep_err is not None else "n/a"
         print(
-            f"ML Alpha v4 finished in {s['elapsed_seconds']}s: primary={s['backend']}, "
+            f"ML Alpha v4.1 finished in {s['elapsed_seconds']}s: primary={s['backend']}, "
             f"models_run={','.join(models_run)}, ensemble={bool(s.get('ensemble_included'))}, "
             f"mtm={s.get('mtm_mode', 'legacy')}, entry=T+{s.get('max_entry_session_gap', 1)}, "
             f"delayed_excl={s.get('delayed_resume_excluded_count', 0)}, "
             f"tail_censored_excl={s.get('tail_right_censored_excluded_count', 0)}, "
             f"post_halt_ret={s.get('early_exit_post_halt_or_gap_retained_count', 0)}, "
             f"post_bad_ret={s.get('early_exit_post_bad_bar_retained_count', 0)}, "
+            f"nav_ok={s.get('nav_bridge_all_passed', True)}, rep_err={rep_s}, "
             f"daily_rank_ic={ic_s}, audit_trades={s.get('oos_audit_trade_count', 0)}, "
             f"paper_live={s.get('paper_live_recorded_count', 0)}"
         )

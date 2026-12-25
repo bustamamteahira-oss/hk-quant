@@ -103,7 +103,7 @@ hkrocket serve --host 127.0.0.1 --port 8080 --open
 | `monte-carlo` | 运行 2 阶段向量化蒙特卡洛（默认严格 `T+1`、Stage 2 同 `(z_hkd, active_days_min)` 冷却匹配基准、重叠校正补集 SE + 启发式 Bonferroni 初筛 + 精确截断配对区块 Bootstrap CI，含进度条） |
 | `touch-study` | 运行高速向量化 `MFE_x >= y` 触达概率蒙特卡洛（默认严格 `T+1`、同 `(z_hkd, active_days_min)` 冷却匹配基准 + 精确截断配对区块 Bootstrap CI + 无泄漏 Train/Val 选优，含进度条） |
 | `pullback-study` | 对比追高、无收盘前视限价回踩敏感性区间与真「突破→缩量回踩→守住支撑→收回确认→次日开盘」v2.4 策略（fail-closed、有效观察分母、`until_exit` 无退出日极值污染，含进度条） |
-| `ml-alpha` | 运行多头 ML Alpha **v4**（严格 `T+1`、剔尾部右删失、200 种子公平随机 MTM 基准、日内横截面置换重要性、多区块 Rank IC CI、`ml_daily_position_pnl.csv` 完整 PnL 桥、`ml_data_exclusion_audit.csv` 排除审计、`--record-paper` 双轨写入 `ML_CH_*` / `ML_TB_*`） |
+| `ml-alpha` | 运行多头 ML Alpha **v4.1**（共用 `exits.py` 单一状态机、严格 `T+1`、200 种子精确重放中位随机分布 + 区块 `b=30` Bootstrap CI、全策略 `ml_daily_position_pnl.csv` NAV 桥、市场状态与 Ensemble 逐模型拆解、`--record-paper` 双轨写入独立 10 日冷却的 `ML_CH_*` / `ML_TB_*` 并隔离 `live`/`replay`/`legacy` 汇总） |
 | `daily-scan` | 秒级收盘后候选扫描（内置 `G`/`I5`/`F`/`G宽30`/`MC200万` 及 `TOUCH_*`），可选同步更新纸面台账 |
 | `paper-track` | 自动追加/回填纸面跟踪台账（记录信号与重算双版本溯源，按规则独立冷却，按障碍分档并行记账） |
 | `serve` | 启动仅绑定 `127.0.0.1` 的 Quant Terminal v3.0 网页工作台（Tab 01–09 + K 线抽屉 + `⌘K` 命令面板） |

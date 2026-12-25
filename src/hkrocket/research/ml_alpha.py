@@ -32,6 +32,7 @@ import numpy as np
 import pandas as pd
 
 from ..progress import ProgressBar
+from .exits import bar_is_valid_ohlcv, simulate_ratchet_chandelier_path
 from .monte_carlo import _current_git_commit
 from .surge_study import (
     STATUS_COMPLETE,
@@ -43,7 +44,7 @@ from .surge_study import (
 
 LOG = logging.getLogger(__name__)
 
-ML_SCHEMA_VERSION = "ml_alpha_v4_audited_dual_track"
+ML_SCHEMA_VERSION = "ml_alpha_v4_1_parity_audited"
 
 INDIVIDUAL_ML_BACKENDS: tuple[str, ...] = ("lightgbm", "sklearn", "numpy_linear")
 MARKET_REGIME_FEATURES: frozenset[str] = frozenset({
@@ -216,19 +217,10 @@ def compute_ratchet_chandelier_exits(
     max_entry_session_gap: int = 1,
     price_prefix: str = "tr_",
 ) -> dict[str, np.ndarray]:
-    """Daily-OHLC-honest Ratchet + Uncapped Chandelier trailing exit labels (v4 audited).
+    """Daily-OHLC-honest Ratchet + Uncapped Chandelier trailing exit labels (v4.1 shared kernel).
 
-    Causality & integrity guarantees:
-    1. On holding day ``k`` (``k >= 2``), active stop ``stop_k`` uses ``peak_high`` strictly from
-       completed prior bars ``[entry, k - 1]`` BEFORE inspecting bar ``k``'s OHLC.
-    2. Early exits are **retained** even if a suspension/gap/bad bar happens *after* exit day;
-       only gaps/bad bars *before* exit invalidate the realized trade outcome.
-    3. ``mfe_until_exit`` / ``mae_until_exit`` include only completed pre-exit days plus the exact
-       exit price on exit day (no exit-day intraday high/low leakage).
-    4. Full-horizon targets (``y_surge_20``, ``y_surge_30``, ``y_crash_15``, ``mfe_full_horizon``,
-       ``mae_full_horizon``) are marked valid ONLY when ``full_window_complete`` is True.
-    5. Defaults to strict ``T+1`` entry (``max_entry_session_gap=1``); delayed resumptions are
-       flagged with ``delayed_resume_excluded`` for transparent auditing.
+    Delegates path simulation directly to :func:`hkrocket.research.exits.simulate_ratchet_chandelier_path`
+    so backtesting and forward paper tracking share ONE identical execution state machine.
     """
     n = len(panel)
     out_ret = np.full(n, np.nan, dtype="float64")
@@ -247,6 +239,7 @@ def compute_ratchet_chandelier_exits(
     out_entry_date = np.full(n, None, dtype=object)
     out_exit_date = np.full(n, None, dtype=object)
     out_entry_open = np.full(n, np.nan, dtype="float64")
+    out_exit_price = np.full(n, np.nan, dtype="float64")
     out_hit_20 = np.zeros(n, dtype=bool)
     out_hit_30 = np.zeros(n, dtype=bool)
     out_crash_15 = np.zeros(n, dtype=bool)
@@ -273,6 +266,7 @@ def compute_ratchet_chandelier_exits(
             "entry_date": out_entry_date,
             "exit_date": out_exit_date,
             "entry_open": out_entry_open,
+            "exit_price": out_exit_price,
             "y_surge_20": out_hit_20,
             "y_surge_30": out_hit_30,
             "y_crash_15": out_crash_15,
@@ -297,6 +291,14 @@ def compute_ratchet_chandelier_exits(
         & (opens > 0.0) & (highs > 0.0) & (lows > 0.0) & (closes > 0.0) & (vols > 0.0)
         & (highs >= lows) & (highs >= np.maximum(opens, closes)) & (lows <= np.minimum(opens, closes))
     )
+
+    # Precompute exclusive end index per contiguous stock block for O(1) window slicing.
+    stock_end = np.empty(n, dtype="int64")
+    cur_end = n
+    for p_i in range(n - 1, -1, -1):
+        if p_i + 1 < n and code_id[p_i + 1] != code_id[p_i]:
+            cur_end = p_i + 1
+        stock_end[p_i] = cur_end
 
     e_pos = np.arange(n, dtype="int64") + 1
     in_b_e = e_pos < n
@@ -325,197 +327,81 @@ def compute_ratchet_chandelier_exits(
     if valid_idx.size == 0:
         return _pack()
 
-    eo = opens[valid_idx + 1]
-    e_sidx_v = e_sidx[valid_idx]
-    c_id_v = code_id[valid_idx]
-    stop_px = eo * (1.0 + float(initial_sl))
-    floor_px = eo * (1.0 + float(ratchet_lock))
-    arm_ratchet_px = eo * (1.0 + float(ratchet_arm))
-    arm_trail_px = eo * (1.0 + float(trail_arm))
-    trail_keep = 1.0 - float(trail_pct)
-
-    m = valid_idx.size
-    alive = np.ones(m, dtype=bool)
-    exited_clean = np.zeros(m, dtype=bool)
-    full_ok_so_far = np.ones(m, dtype=bool)
-    full_status_v = np.full(m, "complete", dtype=object)
-    trade_status_v = np.full(m, "insufficient_future_window", dtype=object)
-
-    peak_high = eo.copy()
-    pre_exit_max_h = np.full(m, -np.inf, dtype="float64")
-    pre_exit_min_l = np.full(m, np.inf, dtype="float64")
-    full_max_h = np.full(m, -np.inf, dtype="float64")
-    full_min_l = np.full(m, np.inf, dtype="float64")
-
-    exit_ret = np.full(m, np.nan, dtype="float64")
-    mfe_exit = np.full(m, np.nan, dtype="float64")
-    mae_exit = np.full(m, np.nan, dtype="float64")
-    exit_hold = np.full(m, np.nan, dtype="float64")
-    exit_rsn = np.full(m, "incomplete", dtype=object)
-    exit_dates_v = np.full(m, None, dtype=object)
-    hit20_clean = np.zeros(m, dtype=bool)
-    hit30_clean = np.zeros(m, dtype=bool)
-    crash15 = np.zeros(m, dtype=bool)
-
-    for k in range(1, horizon + 1):
-        pk = valid_idx + k
-        in_b = pk < n
-        safe_pk = np.where(in_b, pk, 0)
-        same_c = in_b & (code_id[safe_pk] == c_id_v)
-        contig = same_c & (sidx[safe_pk] == e_sidx_v + k - 1)
-        vbar = contig & bar_valid[safe_pk]
-
-        # Handle missing/gap/invalid bars *before* exit -> trade outcome unknown.
-        al_bad = alive & (~vbar)
-        if al_bad.any():
-            end_miss = al_bad & (~same_c)
-            gap_miss = al_bad & same_c & (~contig)
-            bar_miss = al_bad & contig & (~bar_valid[safe_pk])
-            trade_status_v[end_miss] = "insufficient_future_window"
-            full_status_v[end_miss] = "insufficient_future_window"
-            trade_status_v[gap_miss] = "suspended_or_gap_window"
-            full_status_v[gap_miss] = "gap_before_exit"
-            trade_status_v[bar_miss] = "bad_future_bar"
-            full_status_v[bar_miss] = "bad_bar_before_exit"
-            alive[al_bad] = False
-            full_ok_so_far[al_bad] = False
-
-        # Handle missing/gap/invalid bars *after* clean exit -> KEEP trade, mark full window incomplete.
-        post_bad = (~alive) & exited_clean & full_ok_so_far & (~vbar)
-        if post_bad.any():
-            p_end = post_bad & (~same_c)
-            p_gap = post_bad & same_c & (~contig)
-            p_bar = post_bad & contig & (~bar_valid[safe_pk])
-            full_status_v[p_end] = "partial_after_exit"
-            full_status_v[p_gap] = "gap_after_exit"
-            full_status_v[p_bar] = "bad_bar_after_exit"
-            full_ok_so_far[post_bad] = False
-
-        ok_k = opens[safe_pk]
-        hk = highs[safe_pk]
-        lk = lows[safe_pk]
-
-        # Full-window path diagnostics updated only while full horizon remains cleanly contiguous.
-        if full_ok_so_far.any():
-            fm = full_ok_so_far
-            full_max_h[fm] = np.maximum(full_max_h[fm], hk[fm])
-            full_min_l[fm] = np.minimum(full_min_l[fm], lk[fm])
-            dn15 = lk <= (eo * 0.85)
-            up20 = hk >= (eo * 1.20)
-            crash15[fm] |= (~hit20_clean[fm]) & dn15[fm]
-            hit20_clean[fm] |= up20[fm]
-            hit30_clean[fm] |= hk[fm] >= (eo[fm] * 1.30)
-
-        if not alive.any():
+    h_int = int(horizon)
+    sidx_l = sidx.tolist()
+    tdates_l = tdates.tolist()
+    opens_l = opens.tolist()
+    highs_l = highs.tolist()
+    lows_l = lows.tolist()
+    closes_l = closes.tolist()
+    vols_l = vols.tolist()
+    stock_end_l = stock_end.tolist()
+    for row_i in valid_idx.tolist():
+        st_i = row_i + 1
+        en_i = stock_end_l[row_i]
+        if en_i > st_i + h_int:
+            en_i = st_i + h_int
+        eo_i = opens_l[st_i]
+        es_i = sidx_l[st_i]
+        if not bar_is_valid_ohlcv(eo_i, highs_l[st_i], lows_l[st_i], closes_l[st_i], vols_l[st_i]):
+            out_status[row_i] = "entry_not_tradable_or_invalid"
+            out_full_status[row_i] = "entry_not_tradable_or_invalid"
             continue
-
-        if k == 1:
-            active_stop = stop_px
-            mode = np.zeros(m, dtype="int8")  # 0=init_sl, 1=ratchet, 2=chandelier
-        else:
-            # Stop for day k uses peak_high strictly through day k-1!
-            ratchet_on = peak_high >= arm_ratchet_px
-            trail_on = peak_high >= arm_trail_px
-            cand_trail = peak_high * trail_keep
-            active_stop = stop_px.copy()
-            mode = np.zeros(m, dtype="int8")
-            active_stop = np.where(ratchet_on & (floor_px > active_stop), floor_px, active_stop)
-            mode = np.where(ratchet_on & (floor_px >= stop_px), 1, mode)
-            use_tr = trail_on & (cand_trail > active_stop)
-            active_stop = np.where(use_tr, cand_trail, active_stop)
-            mode = np.where(use_tr, 2, mode)
-
-        # Chronological check: open gap down first (k > 1), then intraday stop touch.
-        # Until-exit MFE/MAE records only pre-exit completed bars + actual exit fill price (no exit-day H/L leak).
-        gap_hit = alive & (k > 1) & (ok_k <= active_stop)
-        if gap_hit.any():
-            px_ex = ok_k[gap_hit]
-            exit_ret[gap_hit] = px_ex / eo[gap_hit] - 1.0
-            mfe_exit[gap_hit] = np.maximum(pre_exit_max_h[gap_hit], px_ex) / eo[gap_hit] - 1.0
-            mae_exit[gap_hit] = np.minimum(pre_exit_min_l[gap_hit], px_ex) / eo[gap_hit] - 1.0
-            exit_hold[gap_hit] = float(k)
-            exit_rsn[gap_hit] = np.where(
-                mode[gap_hit] == 2, "chandelier_gap",
-                np.where(mode[gap_hit] == 1, "ratchet_gap", "stop_gap"),
-            )
-            trade_status_v[gap_hit] = STATUS_COMPLETE
-            exit_dates_v[gap_hit] = tdates[safe_pk[gap_hit]]
-            exited_clean[gap_hit] = True
-            alive[gap_hit] = False
-
-        low_hit = alive & (lk <= active_stop)
-        if low_hit.any():
-            px_ex = active_stop[low_hit]
-            exit_ret[low_hit] = px_ex / eo[low_hit] - 1.0
-            mfe_exit[low_hit] = np.maximum(pre_exit_max_h[low_hit], px_ex) / eo[low_hit] - 1.0
-            mae_exit[low_hit] = np.minimum(pre_exit_min_l[low_hit], px_ex) / eo[low_hit] - 1.0
-            exit_hold[low_hit] = float(k)
-            exit_rsn[low_hit] = np.where(
-                mode[low_hit] == 2, "chandelier_stop",
-                np.where(mode[low_hit] == 1, "ratchet_stop", "initial_stop"),
-            )
-            trade_status_v[low_hit] = STATUS_COMPLETE
-            exit_dates_v[low_hit] = tdates[safe_pk[low_hit]]
-            exited_clean[low_hit] = True
-            alive[low_hit] = False
-
-        # Strictly update running peak_high and pre-exit MFE/MAE ONLY for positions surviving day k.
-        if alive.any():
-            pre_exit_max_h[alive] = np.maximum(pre_exit_max_h[alive], hk[alive])
-            pre_exit_min_l[alive] = np.minimum(pre_exit_min_l[alive], lk[alive])
-            peak_high[alive] = np.maximum(peak_high[alive], hk[alive])
-
-    if alive.any():
-        last_closes = closes[valid_idx[alive] + horizon]
-        exit_ret[alive] = last_closes / eo[alive] - 1.0
-        mfe_exit[alive] = pre_exit_max_h[alive] / eo[alive] - 1.0
-        mae_exit[alive] = pre_exit_min_l[alive] / eo[alive] - 1.0
-        exit_hold[alive] = float(horizon)
-        exit_rsn[alive] = "timeout"
-        trade_status_v[alive] = STATUS_COMPLETE
-        exit_dates_v[alive] = tdates[valid_idx[alive] + horizon]
-        exited_clean[alive] = True
-
-    out_ret[valid_idx] = exit_ret
-    out_mfe_exit[valid_idx] = mfe_exit
-    out_mae_exit[valid_idx] = mae_exit
-    out_hold[valid_idx] = exit_hold
-    out_reason[valid_idx] = exit_rsn
-    out_status[valid_idx] = trade_status_v
-    out_full_status[valid_idx] = full_status_v
-    out_full_ok[valid_idx] = full_ok_so_far
-    out_entry_date[valid_idx] = tdates[valid_idx + 1]
-    out_exit_date[valid_idx] = exit_dates_v
-    out_entry_open[valid_idx] = eo
-
-    # Full-horizon fields populated strictly when all horizon bars are valid & contiguous.
-    if full_ok_so_far.any():
-        f_sub = valid_idx[full_ok_so_far]
-        out_mfe_full[f_sub] = full_max_h[full_ok_so_far] / eo[full_ok_so_far] - 1.0
-        out_mae_full[f_sub] = full_min_l[full_ok_so_far] / eo[full_ok_so_far] - 1.0
-        out_hit_20[f_sub] = hit20_clean[full_ok_so_far]
-        out_hit_30[f_sub] = hit30_clean[full_ok_so_far]
-        out_crash_15[f_sub] = crash15[full_ok_so_far]
-        f_end_dates = [
-            sidx_to_date.get(int(s), tdates[int(f_sub[j]) + horizon])
-            for j, s in enumerate((e_sidx_v[full_ok_so_far] + horizon - 1).tolist())
-        ]
-        out_full_end_date[f_sub] = f_end_dates
-
-    # Purge boundary date: full-window end if complete, else actual exit date (early exit).
-    w_end_v = np.where(full_ok_so_far, out_full_end_date[valid_idx], exit_dates_v)
-    out_end_date[valid_idx] = np.where(exited_clean, w_end_v, None)
+        p_res = simulate_ratchet_chandelier_path(
+            entry_open=eo_i,
+            entry_sidx=es_i,
+            horizon=h_int,
+            w_sidx=sidx_l,
+            w_dates=tdates_l,
+            w_o=opens_l,
+            w_h=highs_l,
+            w_l=lows_l,
+            w_c=closes_l,
+            w_v=vols_l,
+            start_idx=st_i,
+            end_idx=en_i,
+            max_data_sidx=None,
+            initial_sl=initial_sl,
+            ratchet_arm=ratchet_arm,
+            ratchet_lock=ratchet_lock,
+            trail_arm=trail_arm,
+            trail_pct=trail_pct,
+            forward_open_mode=False,
+        )
+        out_entry_date[row_i] = tdates_l[st_i]
+        out_entry_open[row_i] = eo_i
+        out_status[row_i] = p_res["label_status"]
+        out_full_status[row_i] = p_res["full_window_status"]
+        out_full_ok[row_i] = bool(p_res["full_window_complete"])
+        out_reason[row_i] = p_res["exit_reason"]
+        if p_res["resolved"]:
+            out_ret[row_i] = p_res["gross_return"]
+            out_exit_price[row_i] = p_res["exit_price"]
+            out_hold[row_i] = p_res["holding_sessions"]
+            out_exit_date[row_i] = p_res["exit_date"]
+            out_mfe_exit[row_i] = p_res["mfe_until_exit"]
+            out_mae_exit[row_i] = p_res["mae_until_exit"]
+            if p_res["full_window_complete"]:
+                out_mfe_full[row_i] = p_res["mfe_full_horizon"]
+                out_mae_full[row_i] = p_res["mae_full_horizon"]
+                out_hit_20[row_i] = bool(p_res["hit_20_full"])
+                out_hit_30[row_i] = bool(p_res["hit_30_full"])
+                out_crash_15[row_i] = bool(p_res["crash_15_full"])
+                f_end = sidx_to_date.get(es_i + h_int - 1, p_res["exit_date"])
+                out_full_end_date[row_i] = f_end
+                out_end_date[row_i] = f_end
+            else:
+                out_end_date[row_i] = p_res["exit_date"]
+            out_ret_halt[row_i] = p_res["gross_return"]
+            out_halt_status[row_i] = "clean_exit"
 
     # Separate diagnostic: halt-resume open-price sensitivity for pre-exit suspensions/gaps.
-    out_ret_halt[valid_idx[exited_clean]] = exit_ret[exited_clean]
-    out_halt_status[valid_idx[exited_clean]] = "clean_exit"
-    pre_gap_local = np.flatnonzero(trade_status_v == "suspended_or_gap_window")
-    max_scan = int(horizon) + 30
-    for j in pre_gap_local.tolist():
-        row_i = int(valid_idx[j])
-        cid_j = int(c_id_v[j])
-        eo_j = float(eo[j])
-        prev_s = int(e_sidx_v[j])
+    pre_gap_idx = valid_idx[out_status[valid_idx] == "suspended_or_gap_window"]
+    max_scan = h_int + 30
+    for row_i in pre_gap_idx.tolist():
+        cid_j = int(code_id[row_i])
+        eo_j = float(opens[row_i + 1])
+        prev_s = int(sidx[row_i + 1])
         saw_gap = False
         resumed = False
         lim = min(n, row_i + max_scan + 2)
@@ -1164,6 +1050,8 @@ def _simulate_slot_portfolio(
     entry_date_col: str | None = None,
     exit_date_col: str | None = None,
     entry_open_col: str | None = None,
+    exit_price_col: str | None = None,
+    model_source: str = "",
     return_trades: bool = False,
     return_daily_attr: bool = False,
     return_daily_pos_pnl: bool = False,
@@ -1177,6 +1065,7 @@ def _simulate_slot_portfolio(
     empty_stats: dict[str, float] = {
         "trades": 0, "total_gross_ret": 0.0, "cagr_gross": 0.0,
         "max_dd": 0.0, "mean_trade_gross": np.nan, "win_rate": np.nan, "sharpe_approx": 0.0,
+        "end_cash": 1.0, "end_open_val": 0.0, "end_nav": 1.0, "end_state_diff": 0.0,
     }
     empty_curve = pd.DataFrame(columns=["trade_date", "equity", "active_slots"])
 
@@ -1215,7 +1104,9 @@ def _simulate_slot_portfolio(
     date_to_i = {d: i for i, d in enumerate(all_dates)}
     n_d = len(all_dates)
 
-    # Active positions: [ex_i, en_i, stock_code, cost_alloc, entry_open, final_val, last_known_val, en_date, ex_date]
+    # Active positions:
+    # [ex_i, en_i, stock_code, cost_alloc, entry_open, final_val, last_val,
+    #  en_date, ex_date, sig_date, exit_price, exit_reason]
     cash = 1.0
     active: list[list[Any]] = []
     by_day: dict[int, list[dict[str, Any]]] = {}
@@ -1255,6 +1146,7 @@ def _simulate_slot_portfolio(
         prev_eq = eq_vals[di - 1] if di > 0 else 1.0
         day_deltas: dict[str, float] = {}
         realized_exits_n = 0
+        day_pos_start = len(daily_pos_pnl)
 
         # Settle positions maturing on or before di.
         still: list[list[Any]] = []
@@ -1271,16 +1163,25 @@ def _simulate_slot_portfolio(
                 if return_daily_pos_pnl:
                     daily_pos_pnl.append({
                         "trade_date": cur_d,
+                        "signal_date": pos[9],
                         "stock_code": sc_p,
+                        "model_source": model_source,
                         "entry_date": pos[7],
                         "exit_date": pos[8],
+                        "entry_open": float(pos[4]) if np.isfinite(pos[4]) else np.nan,
+                        "exit_price": float(pos[10]) if np.isfinite(pos[10]) else np.nan,
+                        "exit_reason": pos[11],
                         "prev_val": prev_v,
                         "cur_val": ex_v,
                         "realized_exit_val": ex_v,
                         "pnl_delta_val": delta_v,
                         "pnl_contrib_ret": float(delta_v / max(prev_eq, 1e-12)),
+                        "portfolio_cash_end": np.nan,
+                        "portfolio_open_val_end": np.nan,
+                        "portfolio_nav_end": np.nan,
                         "is_exit_day": True,
                         "mtm_data_status": "settled_exit",
+                        "cost_model": "gross_no_cost",
                     })
             else:
                 still.append(pos)
@@ -1299,16 +1200,25 @@ def _simulate_slot_portfolio(
             if return_daily_pos_pnl:
                 daily_pos_pnl.append({
                     "trade_date": cur_d,
+                    "signal_date": pos[9],
                     "stock_code": sc_p,
+                    "model_source": model_source,
                     "entry_date": pos[7],
                     "exit_date": pos[8],
+                    "entry_open": float(pos[4]) if np.isfinite(pos[4]) else np.nan,
+                    "exit_price": float(pos[10]) if np.isfinite(pos[10]) else np.nan,
+                    "exit_reason": pos[11],
                     "prev_val": prev_v,
                     "cur_val": cur_v,
                     "realized_exit_val": np.nan,
                     "pnl_delta_val": delta_v,
                     "pnl_contrib_ret": float(delta_v / max(prev_eq, 1e-12)),
+                    "portfolio_cash_end": np.nan,
+                    "portfolio_open_val_end": np.nan,
+                    "portfolio_nav_end": np.nan,
                     "is_exit_day": False,
                     "mtm_data_status": mtm_st,
+                    "cost_model": "gross_no_cost",
                 })
 
         free_slots = max_slots - len(active)
@@ -1332,24 +1242,41 @@ def _simulate_slot_portfolio(
                 ex_d_eff = ex_d_raw if (ex_d_raw is not None and pd.notna(ex_d_raw)) else all_dates[ex_i]
                 en_i = date_to_i.get(en_d_raw) if (en_d_raw is not None and pd.notna(en_d_raw)) else min(n_d - 1, di + 1)
                 e_open = float(rec[entry_open_col]) if (entry_open_col and rec.get(entry_open_col) is not None and pd.notna(rec.get(entry_open_col))) else np.nan
+                ex_px_raw = rec.get(exit_price_col) if exit_price_col else None
+                if ex_px_raw is not None and pd.notna(ex_px_raw) and np.isfinite(float(ex_px_raw)):
+                    ex_px = float(ex_px_raw)
+                elif np.isfinite(e_open) and e_open > 0.0:
+                    ex_px = float(e_open * (1.0 + r))
+                else:
+                    ex_px = np.nan
+                ex_rsn = str(rec.get("chandelier_reason") if ret_col == "chandelier_ret" else "fixed_tb")
                 final_val = alloc * (1.0 + r)
                 cash -= alloc
-                active.append([ex_i, en_i, sc, alloc, e_open, final_val, alloc, en_d_raw, ex_d_eff])
+                active.append([ex_i, en_i, sc, alloc, e_open, final_val, alloc, en_d_raw, ex_d_eff, rec.get("signal_date"), ex_px, ex_rsn])
                 open_codes.add(sc)
                 trade_rets.append(r)
                 if return_daily_pos_pnl:
                     daily_pos_pnl.append({
                         "trade_date": cur_d,
+                        "signal_date": rec.get("signal_date"),
                         "stock_code": sc,
+                        "model_source": model_source,
                         "entry_date": en_d_raw,
                         "exit_date": ex_d_eff,
+                        "entry_open": e_open,
+                        "exit_price": ex_px,
+                        "exit_reason": ex_rsn,
                         "prev_val": alloc,
                         "cur_val": alloc,
                         "realized_exit_val": np.nan,
                         "pnl_delta_val": 0.0,
                         "pnl_contrib_ret": 0.0,
+                        "portfolio_cash_end": np.nan,
+                        "portfolio_open_val_end": np.nan,
+                        "portfolio_nav_end": np.nan,
                         "is_exit_day": False,
                         "mtm_data_status": "opened_at_cost",
+                        "cost_model": "gross_no_cost",
                     })
                 if return_trades:
                     audit_trades.append({
@@ -1364,8 +1291,9 @@ def _simulate_slot_portfolio(
                         "ret_5d": rec.get("ret_5d"),
                         "range_20_prev": rec.get("range_20_prev"),
                         "entry_open": e_open,
+                        "exit_price": ex_px,
                         "holding_sessions": h,
-                        "exit_reason": rec.get("chandelier_reason") if ret_col == "chandelier_ret" else "fixed_tb",
+                        "exit_reason": ex_rsn,
                         "full_window_status": rec.get("full_window_status", "complete"),
                         "gross_return": r,
                         "mfe_until_exit": rec.get("mfe_until_exit"),
@@ -1388,6 +1316,11 @@ def _simulate_slot_portfolio(
         end_open_val = sum(float(pos[6]) for pos in active)
         eq_vals[di] = cash + end_open_val
         slot_vals[di] = len(active)
+        if return_daily_pos_pnl and len(daily_pos_pnl) > day_pos_start:
+            for j_p in range(day_pos_start, len(daily_pos_pnl)):
+                daily_pos_pnl[j_p]["portfolio_cash_end"] = float(cash)
+                daily_pos_pnl[j_p]["portfolio_open_val_end"] = float(end_open_val)
+                daily_pos_pnl[j_p]["portfolio_nav_end"] = float(eq_vals[di])
 
         if return_daily_attr:
             d_ret = (eq_vals[di] / max(prev_eq, 1e-12)) - 1.0
@@ -1407,6 +1340,7 @@ def _simulate_slot_portfolio(
                 "active_codes": "|".join(sorted({str(p[2]) for p in active})),
             })
 
+    end_open_mtm = sum(float(pos[6]) for pos in active)
     settled_end_eq = cash + sum(float(pos[5]) for pos in active)
     if active and mtm_closes is None:
         eq_vals[-1] = settled_end_eq
@@ -1421,6 +1355,7 @@ def _simulate_slot_portfolio(
     sharpe = float((d_rets.mean() / d_rets.std(ddof=1)) * math.sqrt(245.0)) if len(d_rets) > 2 and d_rets.std(ddof=1) > 1e-12 else 0.0
     curve_df = pd.DataFrame({"trade_date": all_dates, "equity": eq_vals, "active_slots": slot_vals})
     tr_arr = np.asarray(trade_rets, dtype="float64")
+    end_state_diff = abs((cash + end_open_mtm) - float(eq_vals[-1])) if mtm_closes is not None else abs(settled_end_eq - float(eq_vals[-1]))
     stats = {
         "trades": int(len(tr_arr)),
         "total_gross_ret": float(total_ret),
@@ -1429,6 +1364,10 @@ def _simulate_slot_portfolio(
         "mean_trade_gross": float(tr_arr.mean()) if tr_arr.size else np.nan,
         "win_rate": float((tr_arr > 0.0).mean()) if tr_arr.size else np.nan,
         "sharpe_approx": sharpe,
+        "end_cash": float(cash),
+        "end_open_val": float(end_open_mtm),
+        "end_nav": float(eq_vals[-1]),
+        "end_state_diff": float(end_state_diff),
     }
     return _pack_ret(stats, curve_df, audit_trades, daily_attrs, daily_pos_pnl)
 
@@ -1442,21 +1381,33 @@ def _simulate_random_mtm_distribution(
     max_slots: int = 10,
     n_seeds: int = 200,
     base_seed: int = 1042,
-) -> tuple[dict[str, Any], int]:
-    """Run ``n_seeds`` deterministic random Top-K MTM portfolios rapidly via pre-indexed arrays."""
+) -> tuple[dict[str, Any], int, pd.DataFrame, np.ndarray]:
+    """Run ``n_seeds`` deterministic random Top-K MTM portfolios and return exact median-seed picks.
+
+    Returns ``(dist_info, med_seed, rep_picked_df, all_seed_total_rets)`` where ``rep_picked_df``
+    contains the exact rows chosen day-by-day by ``med_seed`` in draw order (with descending
+    ``_rand_sc`` per day) so replaying it through ``_simulate_slot_portfolio`` reproduces the
+    median seed's cumulative gross return to machine precision.
+    """
+    empty_df = base_oos.iloc[0:0].copy()
     if base_oos.empty or not all_dates or n_seeds <= 0:
-        return {}, int(base_seed)
-    work = base_oos.dropna(subset=["chandelier_ret", "chandelier_hold", "signal_date"]).reset_index(drop=True)
+        return {}, int(base_seed), empty_df, np.array([], dtype="float64")
+    work = base_oos.dropna(subset=["chandelier_ret", "chandelier_hold", "signal_date"]).copy()
     if work.empty:
-        return {}, int(base_seed)
+        return {}, int(base_seed), empty_df, np.array([], dtype="float64")
+    orig_positions = np.arange(len(base_oos), dtype="int64")
+    keep_mask = base_oos[["chandelier_ret", "chandelier_hold", "signal_date"]].notna().all(axis=1).to_numpy()
+    orig_positions = orig_positions[keep_mask]
+    work = work.reset_index(drop=True)
 
     date_to_i = {d: i for i, d in enumerate(all_dates)}
     n_d = len(all_dates)
     sig_di = np.array([date_to_i.get(d, -1) for d in work["signal_date"].tolist()], dtype="int32")
     ok_d = sig_di >= 0
     if not ok_d.any():
-        return {}, int(base_seed)
+        return {}, int(base_seed), empty_df, np.array([], dtype="float64")
     work = work.loc[ok_d].reset_index(drop=True)
+    orig_positions = orig_positions[ok_d]
     sig_di = sig_di[ok_d]
 
     codes_ser = work["stock_code"].astype(str)
@@ -1474,8 +1425,6 @@ def _simulate_random_mtm_distribution(
         for j, d in enumerate(work["exit_date"].tolist())
     ], dtype="int32")
 
-    # Pre-index dense close matrix for traded candidate codes present in mtm_closes.
-    day_rows: list[np.ndarray] = []
     day_idx_map: dict[int, list[int]] = {}
     for idx_r, di in enumerate(sig_di.tolist()):
         day_idx_map.setdefault(di, []).append(idx_r)
@@ -1498,12 +1447,13 @@ def _simulate_random_mtm_distribution(
     sqrt_245 = math.sqrt(245.0)
     k_n = max(1, int(top_k_daily))
 
-    for s_i in range(n_seeds):
-        rng = np.random.default_rng(base_seed + s_i)
+    def _run_one_seed(seed_offset: int, capture_picks: bool = False) -> tuple[float, float, float, list[tuple[int, float]]]:
+        rng = np.random.default_rng(base_seed + seed_offset)
         cash = 1.0
         active: list[list[float]] = []  # [ex_i, en_i, cid, alloc, e_open, final_val, last_val]
         open_cids: set[int] = set()
         eq_vals = np.ones(n_d, dtype="float64")
+        picked_records: list[tuple[int, float]] = []
 
         for di in range(n_d):
             if active:
@@ -1535,6 +1485,7 @@ def _simulate_random_mtm_distribution(
                     chosen = cands[rng.choice(cands.size, size=k_n, replace=False)]
                 else:
                     chosen = cands[rng.permutation(cands.size)]
+                rank_ord = float(chosen.size)
                 for r_idx in chosen.tolist():
                     if len(active) >= max_slots or cash < 1e-6:
                         break
@@ -1549,23 +1500,44 @@ def _simulate_random_mtm_distribution(
                         alloc, e_px, alloc * (1.0 + float(rets[r_idx])), alloc,
                     ])
                     open_cids.add(cid)
+                    if capture_picks:
+                        picked_records.append((int(r_idx), rank_ord))
+                        rank_ord -= 1.0
 
             eq_vals[di] = cash + sum(pos[6] for pos in active)
 
         end_eq = cash + sum(pos[5] for pos in active)
-        r_rets[s_i] = end_eq - 1.0
+        tot_ret = float(end_eq - 1.0)
         peak = np.maximum.accumulate(eq_vals)
-        r_dds[s_i] = float((eq_vals / np.maximum(peak, 1e-12) - 1.0).min())
+        max_dd = float((eq_vals / np.maximum(peak, 1e-12) - 1.0).min())
         d_r = np.diff(eq_vals) / np.maximum(eq_vals[:-1], 1e-12)
         sd_r = float(d_r.std(ddof=1)) if d_r.size > 2 else 0.0
-        r_shps[s_i] = float((d_r.mean() / sd_r) * sqrt_245) if sd_r > 1e-12 else 0.0
+        shp = float((d_r.mean() / sd_r) * sqrt_245) if sd_r > 1e-12 else 0.0
+        return tot_ret, max_dd, shp, picked_records
+
+    for s_i in range(n_seeds):
+        tot_r, m_dd, shp_v, _ = _run_one_seed(s_i, capture_picks=False)
+        r_rets[s_i] = tot_r
+        r_dds[s_i] = m_dd
+        r_shps[s_i] = shp_v
 
     order = np.argsort(r_rets)
     med_pos = int(order[n_seeds // 2])
     med_seed = int(base_seed + med_pos)
+    med_ret_exact, _, _, med_picks = _run_one_seed(med_pos, capture_picks=True)
+    if med_picks:
+        rep_orig_idx = [int(orig_positions[ri]) for ri, _ in med_picks]
+        rep_scores = [sc for _, sc in med_picks]
+        rep_picked_df = base_oos.iloc[rep_orig_idx].copy()
+        rep_picked_df["_rand_sc"] = np.asarray(rep_scores, dtype="float64")
+    else:
+        rep_picked_df = empty_df
+
     dist_info = {
         "seeds": int(n_seeds),
+        "distribution_scope": "historical_oos_random_selection_not_ci",
         "representative_median_seed": med_seed,
+        "total_gross_ret_median_seed": float(med_ret_exact),
         "total_gross_ret_min": round(float(r_rets.min()), 5),
         "total_gross_ret_p2_5": round(float(np.percentile(r_rets, 2.5)), 5),
         "total_gross_ret_p5": round(float(np.percentile(r_rets, 5.0)), 5),
@@ -1585,7 +1557,45 @@ def _simulate_random_mtm_distribution(
         "sharpe_min": round(float(r_shps.min()), 4),
         "sharpe_max": round(float(r_shps.max()), 4),
     }
-    return dist_info, med_seed
+    return dist_info, med_seed, rep_picked_df, r_rets
+
+
+def _portfolio_block_bootstrap_ci(
+    eq_vals: np.ndarray,
+    *,
+    block_len: int = 30,
+    n_boot: int = 400,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Date-block bootstrap 95% intervals for portfolio total gross return and max drawdown."""
+    arr = np.asarray(eq_vals, dtype="float64")
+    if arr.size < max(10, block_len * 2):
+        return {"block_len": int(block_len), "n_boot": 0, "status": "insufficient_span"}
+    d_r = np.diff(arr) / np.maximum(arr[:-1], 1e-12)
+    d_r = np.where(np.isfinite(d_r), d_r, 0.0)
+    n_d = int(d_r.size)
+    if n_d < block_len * 2:
+        return {"block_len": int(block_len), "n_boot": 0, "status": "insufficient_span"}
+    rng = np.random.default_rng(seed)
+    n_blocks = (n_d + block_len - 1) // block_len
+    max_start = n_d - block_len + 1
+    b_tot = np.empty(n_boot, dtype="float64")
+    b_dd = np.empty(n_boot, dtype="float64")
+    for bi in range(n_boot):
+        starts = rng.integers(0, max_start, size=n_blocks)
+        idx = np.concatenate([np.arange(s, s + block_len) for s in starts])[:n_d]
+        sample = d_r[idx]
+        path = np.cumprod(1.0 + sample)
+        b_tot[bi] = float(path[-1] - 1.0)
+        peak = np.maximum.accumulate(np.concatenate([[1.0], path]))[1:]
+        b_dd[bi] = float((path / np.maximum(peak, 1e-12) - 1.0).min())
+    return {
+        "block_len": int(block_len),
+        "n_boot": int(n_boot),
+        "status": "ok",
+        "total_gross_ret_ci95": [round(float(np.percentile(b_tot, 2.5)), 5), round(float(np.percentile(b_tot, 97.5)), 5)],
+        "max_dd_ci95": [round(float(np.percentile(b_dd, 2.5)), 5), round(float(np.percentile(b_dd, 97.5)), 5)],
+    }
 
 
 
@@ -1705,7 +1715,7 @@ def run_ml_alpha_study(
     models_to_eval = (["ensemble"] + indiv_backends) if include_ensemble else list(indiv_backends)
 
     est_total_steps = 6 + (n_folds * len(indiv_backends)) + len(indiv_backends) + 3
-    pbar = ProgressBar(est_total_steps, "初始化 ML Alpha v4", enabled=show_progress)
+    pbar = ProgressBar(est_total_steps, "初始化 ML Alpha v4.1", enabled=show_progress)
     pbar.start()
 
     if _panel_override is not None and _sidx_to_date_override is not None:
@@ -1905,12 +1915,15 @@ def run_ml_alpha_study(
             "exit_date": ch_lbl["exit_date"][te_idx],
             "fixed_tb_exit_date": tb_exit_dates,
             "entry_open": ch_lbl["entry_open"][te_idx],
+            "exit_price": ch_lbl["exit_price"][te_idx],
             "stock_code": codes[te_idx],
             "raw_close": rc[te_idx],
             "amount": amt[te_idx],
             "vr20_mean": vr20_m[te_idx],
             "ret_5d": ret5[te_idx],
             "range_20_prev": rng20[te_idx],
+            "mkt_ew_ret_20d": pd.to_numeric(panel["mkt_ew_ret_20d"], errors="coerce").to_numpy(dtype="float64")[te_idx] if "mkt_ew_ret_20d" in panel.columns else np.full(te_idx.size, np.nan, dtype="float64"),
+            "mkt_breadth_above_ma20": pd.to_numeric(panel["mkt_breadth_above_ma20"], errors="coerce").to_numpy(dtype="float64")[te_idx] if "mkt_breadth_above_ma20" in panel.columns else np.full(te_idx.size, np.nan, dtype="float64"),
             "chandelier_ret": y_ret_all[te_idx],
             "chandelier_hold": ch_lbl["holding_sessions"][te_idx],
             "chandelier_reason": ch_lbl["exit_reason"][te_idx],
@@ -2115,6 +2128,10 @@ def run_ml_alpha_study(
     random_baseline_200seed: dict[str, Any] = {}
     overall_daily_ic: dict[str, Any] = {}
     model_minus_rand_info: dict[str, dict[str, float | None]] = {}
+    nav_bridge_audit: dict[str, dict[str, Any]] = {}
+    portfolio_block_bootstrap: dict[str, dict[str, Any]] = {}
+    market_regime_comparison: list[dict[str, Any]] = []
+    ensemble_diagnostics: dict[str, Any] = {}
 
     if not oos_base.empty:
         min_oos_d = min(oos_base["signal_date"])
@@ -2180,41 +2197,38 @@ def run_ml_alpha_study(
         all_pool_codes = set(base_oos["stock_code"].astype(str).unique().tolist())
         mtm_closes = _build_mtm_closes(panel, all_pool_codes, min_oos_d)
 
-        # 200 deterministic random Top-K MTM portfolios; pick median seed as transparent representative curve.
-        random_baseline_200seed, med_rand_seed = _simulate_random_mtm_distribution(
+        # 200 deterministic random Top-K MTM portfolios; capture exact median-seed picks directly!
+        random_baseline_200seed, med_rand_seed, rep_rand_tk, rand_all_rets = _simulate_random_mtm_distribution(
             base_oos, all_dates, mtm_closes,
             top_k_daily=top_k_daily, max_slots=max_slots, n_seeds=200, base_seed=seed + 1000,
         )
-        rep_rng = np.random.default_rng(med_rand_seed)
-        rep_df = base_oos.copy()
-        rep_df["_rand_sc"] = rep_rng.random(len(rep_df))
-        rep_rand_tk = rep_df.sort_values(["signal_date", "_rand_sc"], ascending=[True, False]).groupby("signal_date", sort=False).head(top_k_daily)
 
         # Explicit deterministic Rule G tie-break: vr20_mean descending, stock_code ascending.
-        specs: list[tuple[str, str, pd.DataFrame, str, str, str | None, str | None, str | None]] = []
+        specs: list[tuple[str, str, str, pd.DataFrame, str, str, str | None, str | None, str | None, str | None]] = []
         pri_lbl = _backend_display_zh(primary_backend)
-        specs.append(("ML_TopK_Chandelier", f"{pri_lbl} Top{top_k_daily} + 移动止盈(无封顶)", topk_by_model[primary_backend], "chandelier_ret", "chandelier_hold", "ml_alpha_score", "stock_code", "exit_date"))
-        specs.append(("ML_TopK_FixedTB", f"{pri_lbl} Top{top_k_daily} + 固定障碍(+{int(fixed_pt*100)}%/{int(fixed_sl*100)}%)", topk_by_model[primary_backend], "fixed_tb_ret", "fixed_tb_hold", "ml_alpha_score", "stock_code", "fixed_tb_exit_date"))
+        specs.append(("ML_TopK_Chandelier", primary_backend, f"{pri_lbl} Top{top_k_daily} + 移动止盈(无封顶)", topk_by_model[primary_backend], "chandelier_ret", "chandelier_hold", "ml_alpha_score", "stock_code", "exit_date", "exit_price"))
+        specs.append(("ML_TopK_FixedTB", primary_backend, f"{pri_lbl} Top{top_k_daily} + 固定障碍(+{int(fixed_pt*100)}%/{int(fixed_sl*100)}%)", topk_by_model[primary_backend], "fixed_tb_ret", "fixed_tb_hold", "ml_alpha_score", "stock_code", "fixed_tb_exit_date", None))
         if include_ensemble:
             for b_run in indiv_backends:
                 b_lbl = _backend_display_zh(b_run)
-                specs.append((f"{b_run}_TopK_Chandelier", f"{b_lbl} Top{top_k_daily} + 移动止盈(无封顶)", topk_by_model[b_run], "chandelier_ret", "chandelier_hold", "ml_alpha_score", "stock_code", "exit_date"))
-                specs.append((f"{b_run}_TopK_FixedTB", f"{b_lbl} Top{top_k_daily} + 固定障碍(+{int(fixed_pt*100)}%/{int(fixed_sl*100)}%)", topk_by_model[b_run], "fixed_tb_ret", "fixed_tb_hold", "ml_alpha_score", "stock_code", "fixed_tb_exit_date"))
+                specs.append((f"{b_run}_TopK_Chandelier", b_run, f"{b_lbl} Top{top_k_daily} + 移动止盈(无封顶)", topk_by_model[b_run], "chandelier_ret", "chandelier_hold", "ml_alpha_score", "stock_code", "exit_date", "exit_price"))
+                specs.append((f"{b_run}_TopK_FixedTB", b_run, f"{b_lbl} Top{top_k_daily} + 固定障碍(+{int(fixed_pt*100)}%/{int(fixed_sl*100)}%)", topk_by_model[b_run], "fixed_tb_ret", "fixed_tb_hold", "ml_alpha_score", "stock_code", "fixed_tb_exit_date", None))
         specs.extend([
-            ("Rule_G_Chandelier", "规则 G + 移动止盈(无封顶, VR20排序)", g_oos, "chandelier_ret", "chandelier_hold", "vr20_mean", "stock_code", "exit_date"),
-            ("Rule_G_FixedTB", f"规则 G + 固定障碍(+{int(fixed_pt*100)}%/{int(fixed_sl*100)}%, VR20排序)", g_oos, "fixed_tb_ret", "fixed_tb_hold", "vr20_mean", "stock_code", "fixed_tb_exit_date"),
-            ("Pool_Random_TopK_Chandelier", f"随机等权中位种子(seed={med_rand_seed}) Top{top_k_daily} + 移动止盈(200种子MTM)", rep_rand_tk, "chandelier_ret", "chandelier_hold", "_rand_sc", "stock_code", "exit_date"),
+            ("Rule_G_Chandelier", "rule_g", "规则 G + 移动止盈(无封顶, VR20排序)", g_oos, "chandelier_ret", "chandelier_hold", "vr20_mean", "stock_code", "exit_date", "exit_price"),
+            ("Rule_G_FixedTB", "rule_g", f"规则 G + 固定障碍(+{int(fixed_pt*100)}%/{int(fixed_sl*100)}%, VR20排序)", g_oos, "fixed_tb_ret", "fixed_tb_hold", "vr20_mean", "stock_code", "fixed_tb_exit_date", None),
+            ("Pool_Random_TopK_Chandelier", f"random_seed_{med_rand_seed}", f"随机等权中位种子(seed={med_rand_seed}) Top{top_k_daily} + 移动止盈(200种子精确重放)", rep_rand_tk, "chandelier_ret", "chandelier_hold", "_rand_sc", "stock_code", "exit_date", "exit_price"),
         ])
 
-        for key, lbl_zh, sub_df, rc_name, hc_name, sc_name, tb_name, ex_col in specs:
+        for s_idx_i, (key, m_src, lbl_zh, sub_df, rc_name, hc_name, sc_name, tb_name, ex_col, ex_px_col) in enumerate(specs):
             want_attr = key.endswith("_Chandelier") and key != "Pool_Random_TopK_Chandelier"
-            want_pos = key == "ML_TopK_Chandelier"
+            want_pos = True
             sim_res = _simulate_slot_portfolio(
                 sub_df, ret_col=rc_name, hold_col=hc_name,
                 all_dates=all_dates, max_slots=max_slots, score_col=sc_name,
                 tie_break_col=tb_name, mtm_closes=mtm_closes,
                 entry_date_col="entry_date", exit_date_col=ex_col,
-                entry_open_col="entry_open", return_trades=True,
+                entry_open_col="entry_open", exit_price_col=ex_px_col,
+                model_source=m_src, return_trades=True,
                 return_daily_attr=want_attr, return_daily_pos_pnl=want_pos,
             )
             idx_p = 3
@@ -2223,6 +2237,43 @@ def run_ml_alpha_study(
             if want_attr:
                 idx_p += 1
             d_pos = sim_res[idx_p] if want_pos else []
+
+            # Verify exact median-seed replay parity for Pool_Random_TopK_Chandelier.
+            if key == "Pool_Random_TopK_Chandelier" and random_baseline_200seed:
+                expected_med = float(random_baseline_200seed["total_gross_ret_median_seed"])
+                replay_diff = abs(float(pstats["total_gross_ret"]) - expected_med)
+                random_baseline_200seed["rep_seed_replay_abs_diff"] = round(replay_diff, 12)
+                random_baseline_200seed["rep_seed_replay_exact"] = bool(replay_diff < 1e-8)
+
+            # Verify position-level NAV bridge identity for EVERY strategy.
+            if not c_df.empty:
+                eq_arr = c_df["equity"].to_numpy(dtype="float64")
+                nav_prev = np.concatenate([[1.0], eq_arr[:-1]])
+                nav_delta = eq_arr - nav_prev
+                nav_ret = nav_delta / np.maximum(nav_prev, 1e-12)
+                d_val_map: dict[Any, float] = {}
+                d_ret_map: dict[Any, float] = {}
+                for pr in d_pos:
+                    td_k = pr["trade_date"]
+                    d_val_map[td_k] = d_val_map.get(td_k, 0.0) + float(pr["pnl_delta_val"])
+                    d_ret_map[td_k] = d_ret_map.get(td_k, 0.0) + float(pr["pnl_contrib_ret"])
+                tds_c = c_df["trade_date"].tolist()
+                sum_val = np.array([d_val_map.get(td_k, 0.0) for td_k in tds_c], dtype="float64")
+                sum_ret = np.array([d_ret_map.get(td_k, 0.0) for td_k in tds_c], dtype="float64")
+                max_vd = float(np.max(np.abs(nav_delta - sum_val))) if tds_c else 0.0
+                max_rd = float(np.max(np.abs(nav_ret - sum_ret))) if tds_c else 0.0
+                esd = float(pstats.get("end_state_diff", 0.0))
+                nav_bridge_audit[key] = {
+                    "rows": int(len(d_pos)),
+                    "max_abs_daily_val_diff": max_vd,
+                    "max_abs_daily_ret_diff": max_rd,
+                    "end_state_diff": esd,
+                    "passed": bool(max_vd < 1e-8 and max_rd < 1e-8 and esd < 1e-8),
+                }
+                if key in {"ML_TopK_Chandelier", "numpy_linear_TopK_Chandelier", "lightgbm_TopK_Chandelier", "sklearn_TopK_Chandelier", "Rule_G_Chandelier"}:
+                    portfolio_block_bootstrap[key] = _portfolio_block_bootstrap_ci(
+                        eq_arr, block_len=30, n_boot=400, seed=seed + 200 + s_idx_i,
+                    )
 
             rob = _event_robustness_stats(sub_df[rc_name]) if not sub_df.empty else _event_robustness_stats(np.array([]))
             s20 = float(np.nanmean(sub_df["y_surge_20"])) if not sub_df.empty and sub_df["y_surge_20"].notna().any() else np.nan
@@ -2279,11 +2330,104 @@ def run_ml_alpha_study(
             # Compare total gross return against 200-seed random distribution percentiles.
             if random_baseline_200seed and key in {"ML_TopK_Chandelier", "numpy_linear_TopK_Chandelier", "lightgbm_TopK_Chandelier", "sklearn_TopK_Chandelier", "Rule_G_Chandelier"}:
                 rb = random_baseline_200seed
+                emp_pct = float(np.mean(rand_all_rets <= float(pstats["total_gross_ret"]))) if rand_all_rets.size else np.nan
                 model_minus_rand_info[key] = {
+                    "empirical_percentile_vs_200seed": round(emp_pct, 4) if np.isfinite(emp_pct) else None,
                     "diff_vs_rand_median": round(float(pstats["total_gross_ret"] - rb["total_gross_ret_median"]), 5),
                     "diff_vs_rand_p95": round(float(pstats["total_gross_ret"] - rb["total_gross_ret_p95"]), 5),
                     "diff_vs_rand_p97_5": round(float(pstats["total_gross_ret"] - rb["total_gross_ret_p97_5"]), 5),
                 }
+
+        # Causal market-regime stratification (using signal-date mkt_ew_ret_20d).
+        mkt_r20 = pd.to_numeric(base_oos["mkt_ew_ret_20d"], errors="coerce").to_numpy(dtype="float64")
+        reg_lbl = np.where(
+            ~np.isfinite(mkt_r20), "unknown",
+            np.where(mkt_r20 < -0.02, "bear_lt_-2pct", np.where(mkt_r20 > 0.02, "bull_gt_+2pct", "neutral_-2_+2pct")),
+        )
+        for rg_name in ("bear_lt_-2pct", "neutral_-2_+2pct", "bull_gt_+2pct"):
+            rg_m = reg_lbl == rg_name
+            if not rg_m.any():
+                continue
+            pool_rg_mean = float(np.nanmean(base_oos.loc[rg_m, "chandelier_ret"]))
+            row_rg: dict[str, Any] = {
+                "regime": rg_name,
+                "pool_rows": int(rg_m.sum()),
+                "pool_mean": round(pool_rg_mean, 5) if np.isfinite(pool_rg_mean) else None,
+            }
+            for m_k in models_to_eval:
+                tk_rg = topk_by_model[m_k]
+                tk_r20 = pd.to_numeric(tk_rg["mkt_ew_ret_20d"], errors="coerce").to_numpy(dtype="float64")
+                if rg_name == "bear_lt_-2pct":
+                    sm = np.isfinite(tk_r20) & (tk_r20 < -0.02)
+                elif rg_name == "bull_gt_+2pct":
+                    sm = np.isfinite(tk_r20) & (tk_r20 > 0.02)
+                else:
+                    sm = np.isfinite(tk_r20) & (tk_r20 >= -0.02) & (tk_r20 <= 0.02)
+                mv_rg = float(np.nanmean(tk_rg.loc[sm, "chandelier_ret"])) if sm.any() else np.nan
+                row_rg[f"{m_k}_n"] = int(sm.sum())
+                row_rg[f"{m_k}_mean"] = round(mv_rg, 5) if np.isfinite(mv_rg) else None
+            g_r20 = pd.to_numeric(g_oos["mkt_ew_ret_20d"], errors="coerce").to_numpy(dtype="float64")
+            gm = (
+                (np.isfinite(g_r20) & (g_r20 < -0.02)) if rg_name == "bear_lt_-2pct"
+                else (np.isfinite(g_r20) & (g_r20 > 0.02)) if rg_name == "bull_gt_+2pct"
+                else (np.isfinite(g_r20) & (g_r20 >= -0.02) & (g_r20 <= 0.02))
+            )
+            gv_rg = float(np.nanmean(g_oos.loc[gm, "chandelier_ret"])) if gm.any() else np.nan
+            row_rg["rule_g_n"] = int(gm.sum())
+            row_rg["rule_g_mean"] = round(gv_rg, 5) if np.isfinite(gv_rg) else None
+            market_regime_comparison.append(row_rg)
+
+        # Ensemble sub-model correlation, Top-K overlap, and leave-one-out MTM attribution.
+        if include_ensemble and len(indiv_backends) >= 2:
+            pred_corr: dict[str, dict[str, float | None]] = {}
+            for a_m in indiv_backends:
+                pred_corr[a_m] = {}
+                sa = oos_by_model[a_m]["pred_chandelier_ret"].to_numpy(dtype="float64")
+                for b_m in indiv_backends:
+                    sb = oos_by_model[b_m]["pred_chandelier_ret"].to_numpy(dtype="float64")
+                    c_ab = _spearman_corr_fast(sa, sb)
+                    pred_corr[a_m][b_m] = round(float(c_ab), 4) if np.isfinite(c_ab) else None
+            tk_sets: dict[str, set[tuple[Any, str]]] = {
+                m_k: set(zip(topk_by_model[m_k]["signal_date"].tolist(), topk_by_model[m_k]["stock_code"].astype(str).tolist()))
+                for m_k in models_to_eval
+            }
+            tk_sets["rule_g"] = set(zip(g_oos["signal_date"].tolist(), g_oos["stock_code"].astype(str).tolist()))
+            overlap_mat: dict[str, dict[str, float]] = {}
+            for a_k, sa_set in tk_sets.items():
+                overlap_mat[a_k] = {
+                    b_k: round(float(len(sa_set & sb_set) / max(1, len(sa_set))), 4)
+                    for b_k, sb_set in tk_sets.items()
+                }
+            loo_mtm: dict[str, dict[str, float]] = {}
+            for drop_m in indiv_backends:
+                keep_ms = [m for m in indiv_backends if m != drop_m]
+                if not keep_ms:
+                    continue
+                loo_df = base_oos.copy()
+                loo_df["ml_alpha_score"] = np.mean(
+                    [oos_by_model[km]["ml_alpha_score"].to_numpy(dtype="float64") for km in keep_ms],
+                    axis=0,
+                )
+                loo_tk = loo_df.sort_values(["signal_date", "ml_alpha_score"], ascending=[True, False]).groupby("signal_date", sort=False).head(top_k_daily)
+                ls, _ = _simulate_slot_portfolio(
+                    loo_tk, ret_col="chandelier_ret", hold_col="chandelier_hold",
+                    all_dates=all_dates, max_slots=max_slots, score_col="ml_alpha_score",
+                    tie_break_col="stock_code", mtm_closes=mtm_closes,
+                    entry_date_col="entry_date", exit_date_col="exit_date",
+                    entry_open_col="entry_open", exit_price_col="exit_price",
+                )
+                loo_mtm[f"drop_{drop_m}"] = {
+                    "kept_models": "+".join(keep_ms),
+                    "trades": int(ls["trades"]),
+                    "total_gross_ret": round(float(ls["total_gross_ret"]), 5),
+                    "max_dd": round(float(ls["max_dd"]), 5),
+                    "sharpe_approx": round(float(ls["sharpe_approx"]), 4),
+                }
+            ensemble_diagnostics = {
+                "pred_corr_spearman": pred_corr,
+                "topk_signal_overlap": overlap_mat,
+                "leave_one_out_mtm": loo_mtm,
+            }
 
         # Event-level summary across ALL pool rows (clearly marked non-portfolio).
         rob_pool = _event_robustness_stats(base_oos["chandelier_ret"])
@@ -2383,7 +2527,12 @@ def run_ml_alpha_study(
         columns=["trade_date", "equity", "daily_ret", "active_slots", "realized_exits_n", "top_contrib_code", "top_contrib_pnl", "active_codes", "strategy"]
     )
     pos_pnl_df = pd.concat(all_daily_pos_pnl, ignore_index=True) if all_daily_pos_pnl else pd.DataFrame(
-        columns=["trade_date", "stock_code", "entry_date", "exit_date", "prev_val", "cur_val", "realized_exit_val", "pnl_delta_val", "pnl_contrib_ret", "is_exit_day", "mtm_data_status", "strategy"]
+        columns=[
+            "trade_date", "signal_date", "stock_code", "model_source", "entry_date", "exit_date",
+            "entry_open", "exit_price", "exit_reason", "prev_val", "cur_val", "realized_exit_val",
+            "pnl_delta_val", "pnl_contrib_ret", "portfolio_cash_end", "portfolio_open_val_end",
+            "portfolio_nav_end", "is_exit_day", "mtm_data_status", "cost_model", "strategy",
+        ]
     )
     liq_df = pd.DataFrame(liq_rows)
 
@@ -2532,6 +2681,11 @@ def run_ml_alpha_study(
         "daily_ic_summary": ic_sum_json,
         "random_baseline_200seed": random_baseline_200seed,
         "model_minus_random_total_ret": model_minus_rand_info,
+        "nav_bridge_audit": nav_bridge_audit,
+        "nav_bridge_all_passed": bool(all(v["passed"] for v in nav_bridge_audit.values())) if nav_bridge_audit else True,
+        "portfolio_block_bootstrap": portfolio_block_bootstrap,
+        "market_regime_comparison": market_regime_comparison,
+        "ensemble_diagnostics": ensemble_diagnostics,
         "calibration": calibration_report,
         "elapsed_seconds": elapsed,
         "cost_model": "gross_only_zero_cost_mandate",
@@ -2553,12 +2707,13 @@ def run_ml_alpha_study(
     ic_ci = f"[{_f4(overall_daily_ic.get('daily_ic_ci95_lo'))}, {_f4(overall_daily_ic.get('daily_ic_ci95_hi'))}]"
     models_str = " + ".join(indiv_backends) + (" → ensemble" if include_ensemble else "")
     md = [
-        f"# AI 多头暴涨预测 v4 双轨审计报告（`{primary_backend}`）",
+        f"# AI 多头暴涨预测 v4.1 一致性审计报告（`{primary_backend}`）",
         "",
         f"- 数据包：`{bname}` (`{policy_ver}` / `{summary['code_commit']}`) | 耗时：**{elapsed}s** | 实际运行模型：**{models_str}**",
+        f"- 执行状态机：回测与前向台账共用 `src/hkrocket/research/exits.py::simulate_ratchet_chandelier_path` 单一内核 | NAV 桥全部通过：`{summary['nav_bridge_all_passed']}`（共 `{len(nav_bridge_audit)}` 组策略）",
         f"- 特征契约：`{len(feat_cols)}/{len(ALLOWED_ML_FEATURES)}` 项因果特征 | 缺失特征：`{len(missing_features)}` | 重要性方法：`within_date_xs_permutation_spearman`",
         f"- 入场与样本口径：严格 `T+{max_entry_session_gap}` 开盘入场（排除延迟复牌 `{delayed_resume_excluded_count}` 条，退出前停牌/断档 `{pre_exit_gap_excluded_count}` 条，坏K `{pre_exit_bad_bar_excluded_count}` 条，尾部右删失 `partial_after_exit` 已剔除 `{tail_right_censored_excluded_count}` 条）；真实历史退出后停牌保留 `{early_exit_post_halt_or_gap_retained_count}` 条、坏K保留 `{early_exit_post_bad_bar_retained_count}` 条",
-        "- 净值与基准口径：全部组合曲线（含 200 种子随机 Top-K 中位代表曲线与流动性分层组合）统一采用 **逐日盯市（MTM, `tr_close / entry_open`）** | 规则 G 同日排序固定为 `vr20_mean_desc_code_asc` | **纯毛收益（忽略交易成本）**",
+        "- 净值与基准口径：全部组合曲线（含 200 种子精确重放中位随机代表曲线与流动性分层组合）统一采用 **逐日盯市（MTM, `tr_close / entry_open`）** | 规则 G 同日排序固定为 `vr20_mean_desc_code_asc` | **纯毛收益（忽略交易成本）**",
         f"- 样本外折数：**{len(fold_df_out)}** | **日均横截面 Rank IC：{ic_str}** (`block={bl_pri}` 95% 区块 CI `{ic_ci}`, 正 IC 日占比 `{_fp(overall_daily_ic.get('daily_ic_pos_rate'))}`, Pooled `{_f4(overall_daily_ic.get('pooled_spearman'))}`)",
         f"- 尾部捕获拆分：真实执行组合 Top-1% 捕获 **{_fp(summary['portfolio_top1pct_realized_capture_rate'])}**（潜在MFE **{_fp(summary['portfolio_top1pct_potential_mfe_capture_rate'])}**） | 每日 Top-10 候选池召回：潜在MFE **{_fp(summary['top10_daily_potential_mfe_tail_recall'])}** / 实际退出 **{_fp(summary['top10_daily_realized_tail_recall'])}**",
         "",
@@ -2581,13 +2736,26 @@ def run_ml_alpha_study(
         )
     if random_baseline_200seed:
         rb = random_baseline_200seed
+        rep_diff = rb.get("rep_seed_replay_abs_diff")
+        rep_diff_s = f"{float(rep_diff):.2e}" if rep_diff is not None else "—"
         md.append(
-            f"\n> **200 种子随机 Top-{top_k_daily} MTM 分布**（代表曲线 `seed={rb['representative_median_seed']}`）：累计毛利 95% 经验区间 `{_fp(rb['total_gross_ret_p2_5'], True)} ~ {_fp(rb['total_gross_ret_p97_5'], True)}`（中位 `{_fp(rb['total_gross_ret_median'], True)}`，均值 `{_fp(rb['total_gross_ret_mean'], True)}`），"
-            f"最大回撤均值 `{_fp(rb['max_dd_mean'], True)}`，Sharpe 95% 区间 `{rb['sharpe_p2_5']:.2f} ~ {rb['sharpe_p97_5']:.2f}`。"
+            f"\n> **200 种子历史随机选股分布**（代表曲线 `seed={rb['representative_median_seed']}`，精确重放误差 `{rep_diff_s}`；**仅为同段历史样本内的随机选股分布，不是未来收益置信区间**）："
+            f"累计毛利 `P2.5~P97.5` `{_fp(rb['total_gross_ret_p2_5'], True)} ~ {_fp(rb['total_gross_ret_p97_5'], True)}`（中位 `{_fp(rb['total_gross_ret_median'], True)}`，`P95={_fp(rb['total_gross_ret_p95'], True)}`，均值 `{_fp(rb['total_gross_ret_mean'], True)}`），"
+            f"最大回撤均值 `{_fp(rb['max_dd_mean'], True)}`，Sharpe `P2.5~P97.5` `{rb['sharpe_p2_5']:.2f} ~ {rb['sharpe_p97_5']:.2f}`。"
         )
+    if model_minus_rand_info:
+        md.extend(["", "| 策略 | 超200种子经验分位 | 减随机中位 | 减随机P95 | 区块b=30累计毛利95%CI | 区块b=30最大回撤95%CI |", "| --- | ---: | ---: | ---: | --- | --- |"])
+        for mk, mv in model_minus_rand_info.items():
+            bb = portfolio_block_bootstrap.get(mk, {})
+            ret_ci_s = f"[{_fp(bb['total_gross_ret_ci95'][0], True)}, {_fp(bb['total_gross_ret_ci95'][1], True)}]" if bb.get("status") == "ok" else "跨度不足"
+            dd_ci_s = f"[{_fp(bb['max_dd_ci95'][0], True)}, {_fp(bb['max_dd_ci95'][1], True)}]" if bb.get("status") == "ok" else "跨度不足"
+            ep_s = _fp(mv.get("empirical_percentile_vs_200seed"))
+            md.append(
+                f"| `{mk}` | {ep_s} | {_fp(mv.get('diff_vs_rand_median'), True)} | {_fp(mv.get('diff_vs_rand_p95'), True)} | {ret_ci_s} | {dd_ci_s} |"
+            )
     if overall_daily_ic.get("ci95_by_block"):
         cb_parts = [f"`b={bk}`: `[{_f4(bv[0])}, {_f4(bv[1])}]`" for bk, bv in overall_daily_ic["ci95_by_block"].items()]
-        md.append(f"> Rank IC 多区块 Bootstrap 95% CI 敏感性：{' | '.join(cb_parts)}")
+        md.append(f"\n> Rank IC 多区块 Bootstrap 95% CI 敏感性：{' | '.join(cb_parts)}")
     if not liq_df.empty:
         md.extend(["", "## 2. 流动性分层稳健性（事件统计 + 分层独立 MTM 组合）", "", "| 门槛 | 模型 | 信号数 | 移动止盈毛均 | 剔1%极值 | 固定障碍毛均 | 组合累计毛利 | 组合回撤 | Sharpe |", "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"])
         for _, r in liq_df.iterrows():
@@ -2641,12 +2809,27 @@ def run_ml_alpha_study(
     md.extend(["", "## 7. 前 12 日内横截面置换选股特征（`within_date_xs_permutation_spearman`）", "", "| 特征 | 中文含义 | 统一选股权重 |", "| --- | --- | ---: |"])
     for _, r in xs_imp.head(12).iterrows():
         md.append(f"| `{r['feature']}` | {r['label_zh']} | {float(r['xs_importance']) * 100:.2f}% |")
+    if market_regime_comparison:
+        md.extend(["", "## 8. 市场状态分层对照（严格因果 `mkt_ew_ret_20d`）", "", "| 市场状态 | 池样本 | 全池毛均 | Ensemble | Ridge | LightGBM | 规则 G |", "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"])
+        for rg_r in market_regime_comparison:
+            md.append(
+                f"| `{rg_r['regime']}` | {rg_r['pool_rows']} | {_fp(rg_r.get('pool_mean'), True)} "
+                f"| {_fp(rg_r.get('ensemble_mean'), True)} | {_fp(rg_r.get('numpy_linear_mean'), True)} "
+                f"| {_fp(rg_r.get('lightgbm_mean'), True)} | {_fp(rg_r.get('rule_g_mean'), True)} |"
+            )
+    if ensemble_diagnostics and ensemble_diagnostics.get("leave_one_out_mtm"):
+        md.extend(["", "## 9. Ensemble 逐模型拆解（剔除单个子模型后的 OOS MTM 表现）", "", "| 消融方案 | 保留子模型 | 交易数 | 累计毛利 | MTM回撤 | Sharpe |", "| --- | --- | ---: | ---: | ---: | ---: |"])
+        for lk, lv in ensemble_diagnostics["leave_one_out_mtm"].items():
+            md.append(
+                f"| `{lk}` | `{lv['kept_models']}` | {lv['trades']} | {_fp(lv['total_gross_ret'], True)} "
+                f"| {_fp(lv['max_dd'], True)} | {lv['sharpe_approx']:.2f} |"
+            )
     if unavailable_errs:
-        md.extend(["", "## 8. 未启用的可选后端", ""])
+        md.extend(["", "## 10. 未启用的可选后端", ""])
         for bn, err_txt in unavailable_errs.items():
             md.append(f"- `{bn}`: {err_txt}")
     _atomic_write_text(out_dir / "ml_alpha_report.md", "\n".join(md) + "\n")
-    pbar.finish(f"ML Alpha v4 完成！耗时 {elapsed}s · 日均 Rank IC={ic_str} · 审计交易 {len(trades_df)} 笔 · 持仓归因 {len(pos_pnl_df)} 行")
+    pbar.finish(f"ML Alpha v4.1 完成！耗时 {elapsed}s · 日均 Rank IC={ic_str} · 审计交易 {len(trades_df)} 笔 · 持仓归因 {len(pos_pnl_df)} 行 · NAV桥={summary['nav_bridge_all_passed']}")
 
     return {
         "output_dir": str(out_dir),
