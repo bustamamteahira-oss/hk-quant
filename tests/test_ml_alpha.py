@@ -576,6 +576,12 @@ def test_run_ml_alpha_study_backend_all_produces_v2_audit_files(tmp_path: Path) 
     assert "概率校准诊断" in report_txt
     assert "日内横截面置换选股特征" in report_txt
     assert "精确重放误差" in report_txt
+    assert "VR20 排序贡献（全量队列）" in report_txt
+    assert "抽中无效总计" in report_txt
+    if summary["ensemble_included"]:
+        for m_run in summary["models_run"]:
+            assert f"{m_run}_TopK_Chandelier" in summary["paired_block_bootstrap_diff"]
+            assert f"{m_run}_TopK_FixedTB" in summary["paired_block_bootstrap_diff"]
 
 
 def test_daily_rank_ic_and_progress_bar(tmp_path: Path) -> None:
@@ -701,6 +707,9 @@ def test_record_ml_signals_to_ledger_idempotent(tmp_path: Path) -> None:
     sum_df = pd.read_csv(pdir / "paper_track_summary.csv")
     assert "ML_CH_ENSEMBLE_TOP5_FRESH" in set(sum_df["slice"])
     assert "ML_TB_SKLEARN_TOP5_FRESH" in set(sum_df["slice"])
+    sum_md_txt = (pdir / "paper_track_summary.md").read_text(encoding="utf-8")
+    assert "行级实际评估版本分布" in sum_md_txt
+    assert "行级评估数据日期分布" in sum_md_txt
     # Second identical call is completely idempotent (0 new rows/merges).
     n2 = record_ml_signals_to_ledger(latest, bundle_dir=bdir, output_dir=pdir, top_k=1)
     assert n2 == 0
@@ -756,6 +765,16 @@ def test_random_mtm_selection_timing_skips_invalid_after_draw() -> None:
         assert abs(p_st["total_gross_ret"] - d_draw_first["total_gross_ret_median_seed"]) < 1e-8
         assert abs(p_st["max_dd"] - d_draw_first["max_dd_median_seed"]) < 1e-8
         assert abs(p_st["sharpe_approx"] - d_draw_first["sharpe_median_seed"]) < 1e-8
+
+    # With max_slots=1 and top_k_daily=2, drawing [valid, invalid] breaks BEFORE visiting invalid,
+    # so total_skipped_invalid_drawn_mean must exceed skipped_invalid_before_slot_cap_mean.
+    d_cap1, _, _, _ = _simulate_random_mtm_distribution(
+        base, ds, {},
+        ret_col="fixed_tb_ret", hold_col="fixed_tb_hold", exit_date_col="fixed_tb_exit_date",
+        top_k_daily=2, max_slots=1, n_seeds=60, base_seed=99,
+        selection_timing="rank_topk_first_then_drop_invalid",
+    )
+    assert d_cap1["total_skipped_invalid_drawn_mean"] > d_cap1["skipped_invalid_before_slot_cap_mean"]
 
     d_drop_first, _, _, _ = _simulate_random_mtm_distribution(
         base, ds, {},

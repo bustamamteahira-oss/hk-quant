@@ -111,6 +111,37 @@ for pkg, label in [("lightgbm", "LightGBM"), ("sklearn", "scikit-learn"), ("nump
             print(f"         提示（启用真正 LightGBM）: {hint}")
 PY
 
+"${PYTHON_BIN}" - "${BUNDLE_DIR}" <<'PY'
+import sys
+from datetime import datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+try:
+    import pandas as pd
+    from hkrocket.calendar import HKEXCalendar
+
+    bdir = Path(sys.argv[1])
+    bars = pd.read_parquet(bdir / "daily_bars_tr_verified.parquet", columns=["trade_date"])
+    if not bars.empty:
+        bmax = pd.to_datetime(bars["trade_date"]).dt.date.max()
+        now_hk = datetime.now(ZoneInfo("Asia/Hong_Kong"))
+        win_end = now_hk.date()
+        if now_hk.hour < 16 or (now_hk.hour == 16 and now_hk.minute < 30):
+            win_end = win_end - timedelta(days=1)
+        cal = HKEXCalendar()
+        if bmax < win_end and cal.is_authoritative_range(bmax, win_end):
+            sdf = cal.build_calendar_frame(bmax + timedelta(days=1), win_end, allow_approx=False)
+            if not sdf.empty:
+                miss = [str(d) for d in sdf["trade_date"].tolist()]
+                print(
+                    f"  [WARN] 数据包 {bdir.name} 最新交易日为 {bmax}，落后已收盘 XHKG 交易日 {miss}（含半日市）。\n"
+                    "         如需刷新行情并回填 T+1 入场，请先运行: UPDATE_DATA=1 ./scripts/run_daily_monitor_local.sh"
+                )
+except Exception:
+    pass
+PY
+
 RUN_CMD=(
   "${HKROCKET_BIN}" ml-alpha
   --bundle "${BUNDLE_DIR}"

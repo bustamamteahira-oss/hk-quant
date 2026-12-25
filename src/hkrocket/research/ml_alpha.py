@@ -1469,6 +1469,7 @@ def _simulate_random_mtm_distribution(
     r_shps = np.empty(n_seeds, dtype="float64")
     r_entries = np.empty(n_seeds, dtype="float64")
     r_skipped = np.empty(n_seeds, dtype="float64")
+    r_skipped_visited = np.empty(n_seeds, dtype="float64")
     r_avg_slots = np.empty(n_seeds, dtype="float64")
     sqrt_245 = math.sqrt(245.0)
     k_n = max(1, int(top_k_daily))
@@ -1478,7 +1479,7 @@ def _simulate_random_mtm_distribution(
         else None
     )
 
-    def _run_one_seed(seed_offset: int, capture_picks: bool = False) -> tuple[float, float, float, int, int, float, list[tuple[int, float]]]:
+    def _run_one_seed(seed_offset: int, capture_picks: bool = False) -> tuple[float, float, float, int, int, int, float, list[tuple[int, float]]]:
         rng = np.random.default_rng(base_seed + seed_offset)
         cash = 1.0
         active: list[list[float]] = []  # [ex_i, en_i, cid, alloc, e_open, final_val, last_val]
@@ -1486,7 +1487,8 @@ def _simulate_random_mtm_distribution(
         eq_vals = np.ones(n_d, dtype="float64")
         picked_records: list[tuple[int, float]] = []
         valid_entries = 0
-        skipped_invalid = 0
+        drawn_invalid_total = 0
+        skipped_invalid_visited = 0
         slot_sum = 0
 
         for di in range(n_d):
@@ -1520,12 +1522,13 @@ def _simulate_random_mtm_distribution(
                     chosen = cands[rng.choice(cands.size, size=eff_k, replace=False)]
                 else:
                     chosen = cands[rng.permutation(cands.size)]
+                drawn_invalid_total += int((~row_valid[chosen]).sum())
                 rank_ord = float(chosen.size)
                 for r_idx in chosen.tolist():
                     if len(active) >= max_slots or cash < 1e-6:
                         break
                     if not row_valid[r_idx]:
-                        skipped_invalid += 1
+                        skipped_invalid_visited += 1
                         continue
                     cid = int(code_ids[r_idx])
                     if cid in open_cids:
@@ -1554,21 +1557,22 @@ def _simulate_random_mtm_distribution(
         sd_r = float(d_r.std(ddof=1)) if d_r.size > 2 else 0.0
         shp = float((d_r.mean() / sd_r) * sqrt_245) if sd_r > 1e-12 else 0.0
         avg_sl = float(slot_sum / max(1, n_d))
-        return tot_ret, max_dd, shp, valid_entries, skipped_invalid, avg_sl, picked_records
+        return tot_ret, max_dd, shp, valid_entries, drawn_invalid_total, skipped_invalid_visited, avg_sl, picked_records
 
     for s_i in range(n_seeds):
-        tot_r, m_dd, shp_v, ve_n, sk_n, av_sl, _ = _run_one_seed(s_i, capture_picks=False)
+        tot_r, m_dd, shp_v, ve_n, di_n, sv_n, av_sl, _ = _run_one_seed(s_i, capture_picks=False)
         r_rets[s_i] = tot_r
         r_dds[s_i] = m_dd
         r_shps[s_i] = shp_v
         r_entries[s_i] = float(ve_n)
-        r_skipped[s_i] = float(sk_n)
+        r_skipped[s_i] = float(di_n)
+        r_skipped_visited[s_i] = float(sv_n)
         r_avg_slots[s_i] = av_sl
 
     order = np.argsort(r_rets)
     med_pos = int(order[n_seeds // 2])
     med_seed = int(base_seed + med_pos)
-    med_ret_exact, med_dd_exact, med_shp_exact, med_ve, med_sk, med_av_sl, med_picks = _run_one_seed(med_pos, capture_picks=True)
+    med_ret_exact, med_dd_exact, med_shp_exact, med_ve, med_di, med_sv, med_av_sl, med_picks = _run_one_seed(med_pos, capture_picks=True)
     if med_picks:
         rep_orig_idx = [int(orig_positions[ri]) for ri, _ in med_picks]
         rep_scores = [sc for _, sc in med_picks]
@@ -1589,7 +1593,9 @@ def _simulate_random_mtm_distribution(
         "avg_valid_entries_per_seed": round(float(r_entries.mean()), 2),
         "median_seed_valid_entries": int(med_ve),
         "total_skipped_invalid_drawn_mean": round(float(r_skipped.mean()), 2),
-        "median_seed_skipped_invalid_drawn": int(med_sk),
+        "median_seed_skipped_invalid_drawn": int(med_di),
+        "skipped_invalid_before_slot_cap_mean": round(float(r_skipped_visited.mean()), 2),
+        "median_seed_skipped_invalid_before_slot_cap": int(med_sv),
         "avg_active_slots_mean": round(float(r_avg_slots.mean()), 4),
         "median_seed_avg_active_slots": round(float(med_av_sl), 4),
         "total_gross_ret_min": round(float(r_rets.min()), 5),
@@ -2707,6 +2713,10 @@ def run_ml_alpha_study(
         paired_specs: list[tuple[str, str, str, str]] = [
             ("ML_TopK_Chandelier", "ML_TopK_Chandelier", "Pool_Random_TopK_Chandelier", "conditional_on_single_median_seed_path"),
             ("ML_TopK_FixedTB", "ML_TopK_FixedTB", "Pool_Random_TopK_FixedTB", "conditional_on_single_median_seed_path"),
+            ("lightgbm_TopK_Chandelier", "lightgbm_TopK_Chandelier", "Pool_Random_TopK_Chandelier", "conditional_on_single_median_seed_path"),
+            ("lightgbm_TopK_FixedTB", "lightgbm_TopK_FixedTB", "Pool_Random_TopK_FixedTB", "conditional_on_single_median_seed_path"),
+            ("sklearn_TopK_Chandelier", "sklearn_TopK_Chandelier", "Pool_Random_TopK_Chandelier", "conditional_on_single_median_seed_path"),
+            ("sklearn_TopK_FixedTB", "sklearn_TopK_FixedTB", "Pool_Random_TopK_FixedTB", "conditional_on_single_median_seed_path"),
             ("numpy_linear_TopK_Chandelier", "numpy_linear_TopK_Chandelier", "Pool_Random_TopK_Chandelier", "conditional_on_single_median_seed_path"),
             ("numpy_linear_TopK_FixedTB", "numpy_linear_TopK_FixedTB", "Pool_Random_TopK_FixedTB", "conditional_on_single_median_seed_path"),
             ("Rule_G_Chandelier", "Rule_G_Chandelier", "Pool_Random_TopK_Chandelier", "conditional_on_single_median_seed_path"),
@@ -3243,7 +3253,7 @@ def run_ml_alpha_study(
             rep_s = f"ret={float(rep_diff):.2e}, dd={float(rep_dd or 0.0):.2e}, shp={float(rep_sh or 0.0):.2e}" if rep_diff is not None else "—"
             md.append(
                 f"\n> **200 种子历史随机选股分布（{rb_lbl}）**（代表曲线 `seed={rb_obj['representative_median_seed']}`，全路径精确重放误差 `{rep_s}`，"
-                f"均值成交 `{rb_obj.get('avg_valid_entries_per_seed', '—')}` 笔 / 跳过无效 `{rb_obj.get('total_skipped_invalid_drawn_mean', '—')}` / 均值持仓槽 `{rb_obj.get('avg_active_slots_mean', '—')}`；**仅为同段历史样本内的随机选股分布，不是未来收益置信区间**）："
+                f"均值成交 `{rb_obj.get('avg_valid_entries_per_seed', '—')}` 笔 / 抽中无效总计 `{rb_obj.get('total_skipped_invalid_drawn_mean', '—')}`（容量截断前遇到 `{rb_obj.get('skipped_invalid_before_slot_cap_mean', '—')}`） / 均值持仓槽 `{rb_obj.get('avg_active_slots_mean', '—')}`；**仅为同段历史样本内的随机选股分布，不是未来收益置信区间**）："
                 f"累计毛利 `P2.5~P97.5` `{_fp(rb_obj['total_gross_ret_p2_5'], True)} ~ {_fp(rb_obj['total_gross_ret_p97_5'], True)}`（中位 `{_fp(rb_obj['total_gross_ret_median'], True)}`，`P95={_fp(rb_obj['total_gross_ret_p95'], True)}`，均值 `{_fp(rb_obj['total_gross_ret_mean'], True)}`），"
                 f"最大回撤均值 `{_fp(rb_obj['max_dd_mean'], True)}`，Sharpe `P2.5~P97.5` `{rb_obj['sharpe_p2_5']:.2f} ~ {rb_obj['sharpe_p97_5']:.2f}`。"
             )
@@ -3265,14 +3275,21 @@ def run_ml_alpha_study(
         vf = rgd.get("filter_alpha_pure_cap_matched") or {}
         vc = rgd.get("combined_rule_g_alpha_cap_matched") or {}
         vt_ord = rgd.get("vr20_ordering_alpha_topk") or {}
+        po_ci = paired_block_bootstrap_diff.get("Rule_G_FixedTB_vs_order_perm", {})
         pf_ci = paired_block_bootstrap_diff.get("Rule_G_Filter_only_vs_cap_matched", {})
-        pf_s = f"[{_fp(pf_ci['diff_total_ret_ci95'][0], True)}, {_fp(pf_ci['diff_total_ret_ci95'][1], True)}]" if pf_ci.get("status") == "ok" else "—"
+        pc_ci = paired_block_bootstrap_diff.get("Rule_G_FixedTB", {})
+        pt_ci = paired_block_bootstrap_diff.get("Rule_G_TopK_FixedTB_vs_g_random_topk", {})
+
+        def _fmt_pci(d_ci: dict[str, Any]) -> str:
+            return f"[{_fp(d_ci['diff_total_ret_ci95'][0], True)}, {_fp(d_ci['diff_total_ret_ci95'][1], True)}]" if d_ci.get("status") == "ok" else "—"
+
         md.append(
-            f"\n> **Rule G 三段纯净归因分解（Fixed-TB，统一 `rank_topk_first_then_drop_invalid` 时序）**：全量合格 `{rgd.get('rule_g_total_candidates', 0)}` 条（有效 `{rgd.get('rule_g_valid_fixed_tb_candidates', 0)}` 条，单日原始最多 `{rgd.get('rule_g_max_daily_raw_candidates', 0)}` 条，成交 `{rgd.get('rule_g_fixed_tb_trades', 0)}` 笔 vs Top-K 截断 `{rgd.get('rule_g_topk_fixed_tb_trades', 0)}` 笔）"
-            f" | (1) **VR20 排序贡献**（Rule G vs 池内随机排序）：分位 `{_fp(vo.get('empirical_percentile_vs_200seed'))}`，减中位 `{_fp(vo.get('diff_vs_rand_median'), True)}`"
-            f" | (2) **纯过滤贡献**（池内随机排序 vs 广义池等容量随机）：200 种子均值差 `{_fp(vf.get('mean_200seed_diff'), True)}`，中位代表配对 95%CI `{pf_s}`（双中位种子条件区间，非正式假设检验 p 值）"
-            f" | (3) **总体优势（过滤+排序）**：分位 `{_fp(vc.get('empirical_percentile_vs_200seed'))}`，减中位 `{_fp(vc.get('diff_vs_rand_median'), True)}`"
-            f" | Top-K 截断下 VR20 排序（vs 池内随机 Top-K）：分位 `{_fp(vt_ord.get('empirical_percentile_vs_200seed'))}`，减中位 `{_fp(vt_ord.get('diff_vs_rand_median'), True)}`。"
+            f"\n> **Rule G 三段纯净归因分解（Fixed-TB，统一 `rank_topk_first_then_drop_invalid` 时序；配对区间均条件于单个/双个中位种子路径，非全部 200 种子不确定性或正式假设检验 p 值）**："
+            f"全量合格 `{rgd.get('rule_g_total_candidates', 0)}` 条（有效 `{rgd.get('rule_g_valid_fixed_tb_candidates', 0)}` 条，单日原始最多 `{rgd.get('rule_g_max_daily_raw_candidates', 0)}` 条，成交 `{rgd.get('rule_g_fixed_tb_trades', 0)}` 笔 vs Top-K 截断 `{rgd.get('rule_g_topk_fixed_tb_trades', 0)}` 笔）"
+            f" | (1) **VR20 排序贡献（全量队列）**：分位 `{_fp(vo.get('empirical_percentile_vs_200seed'))}`，减中位 `{_fp(vo.get('diff_vs_rand_median'), True)}`，配对 95%CI `{_fmt_pci(po_ci)}`"
+            f" | (2) **纯过滤贡献（池内随机排序 vs 广义池等容量随机）**：200 种子均值差 `{_fp(vf.get('mean_200seed_diff'), True)}`，配对 95%CI `{_fmt_pci(pf_ci)}`"
+            f" | (3) **总体优势（过滤+排序）**：分位 `{_fp(vc.get('empirical_percentile_vs_200seed'))}`，减中位 `{_fp(vc.get('diff_vs_rand_median'), True)}`，配对 95%CI `{_fmt_pci(pc_ci)}`"
+            f" | Top-K 截断下 **VR20 排序贡献**（vs 池内随机 Top-K）：分位 `{_fp(vt_ord.get('empirical_percentile_vs_200seed'))}`，减中位 `{_fp(vt_ord.get('diff_vs_rand_median'), True)}`，配对 95%CI `{_fmt_pci(pt_ci)}`。"
         )
     if overall_daily_ic.get("ci95_by_block"):
         cb_parts = [f"`b={bk}`: `[{_f4(bv[0])}, {_f4(bv[1])}]`" for bk, bv in overall_daily_ic["ci95_by_block"].items()]
