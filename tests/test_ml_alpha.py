@@ -411,20 +411,39 @@ def test_run_ml_alpha_study_backend_all_produces_v2_audit_files(tmp_path: Path) 
     assert rb_tb["rep_seed_replay_abs_diff_ret"] < 1e-8
     assert rb_tb["rep_seed_replay_abs_diff_dd"] < 1e-8
     assert rb_tb["rep_seed_replay_abs_diff_sharpe"] < 1e-8
-    for rb_key in ("random_baseline_200seed_rule_g_order_fixed_tb", "random_baseline_200seed_cap_matched_fixed_tb"):
+    for rb_key in (
+        "random_baseline_200seed_rule_g_order_fixed_tb",
+        "random_baseline_200seed_cap_matched_fixed_tb",
+        "random_baseline_200seed_rule_g_topk_fixed_tb",
+    ):
         rb_x = summary[rb_key]
         if rb_x:
             assert rb_x["seeds"] == 200
+            assert rb_x["selection_timing"] == "rank_topk_first_then_drop_invalid"
+            assert "avg_valid_entries_per_seed" in rb_x
+            assert "avg_active_slots_mean" in rb_x
             assert rb_x["rep_seed_replay_exact"] is True
             assert rb_x["rep_seed_replay_abs_diff_ret"] < 1e-8
             assert rb_x["rep_seed_replay_abs_diff_dd"] < 1e-8
             assert rb_x["rep_seed_replay_abs_diff_sharpe"] < 1e-8
+    assert rb_tb["selection_timing"] == "rank_topk_first_then_drop_invalid"
     assert summary["exclusion_audit_closed_all"] is True
+    assert summary["exclusion_audit_arithmetic_closed_all"] is True
+    assert "exclusion_audit_zero_other" in summary
+    assert isinstance(summary["other_excluded_reasons"], dict)
     assert "incomplete_window_excluded_count" in summary
     assert "other_excluded_count" in summary
-    assert summary["fixed_tb_selection_timing"] == "rank_topk_first_then_drop_invalid_label"
+    assert summary["fixed_tb_selection_timing"] == "rank_topk_first_then_drop_invalid"
     assert {"ML_TopK_FixedTB", "Rule_G_FixedTB", "Rule_G_TopK_FixedTB"}.issubset(set(summary["fixed_tb_label_audit"].keys()))
-    assert summary["rule_g_decomposed_comparison"]["rule_g_queue_policy"] == "full_eligible_queue_no_daily_topk_cap"
+    rgd = summary["rule_g_decomposed_comparison"]
+    assert rgd["rule_g_queue_policy"] == "full_eligible_queue_no_daily_topk_cap"
+    assert {
+        "vr20_ordering_alpha_full_queue",
+        "filter_alpha_pure_cap_matched",
+        "combined_rule_g_alpha_cap_matched",
+        "vr20_ordering_alpha_topk",
+        "combined_rule_g_topk_vs_broad_topk",
+    }.issubset(set(rgd.keys()))
     assert summary["nav_bridge_all_passed"] is True
     assert "portfolio_block_bootstrap" in summary
     assert "Rule_G_FixedTB" in summary["portfolio_block_bootstrap"]
@@ -434,9 +453,23 @@ def test_run_ml_alpha_study_backend_all_produces_v2_audit_files(tmp_path: Path) 
         assert bb_g["n_boot"] == 2000
     assert "Rule_G_FixedTB" in summary["model_minus_random_fixed_tb"]
     assert "paired_block_bootstrap_diff" in summary
-    assert {"ML_TopK_Chandelier", "Rule_G_FixedTB", "Rule_G_FixedTB_vs_order_perm", "Rule_G_TopK_FixedTB"}.issubset(set(summary["paired_block_bootstrap_diff"].keys()))
-    assert summary["paired_block_bootstrap_diff"]["Rule_G_FixedTB"]["conditional_note"] == "conditional_on_single_median_seed_path"
-    assert summary["paired_block_bootstrap_diff"]["Rule_G_FixedTB"]["benchmark_name"] == "Pool_Capacity_Matched_Random_FixedTB"
+    pbd = summary["paired_block_bootstrap_diff"]
+    assert {
+        "ML_TopK_Chandelier",
+        "Rule_G_FixedTB",
+        "Rule_G_FixedTB_vs_order_perm",
+        "Rule_G_Filter_only_vs_cap_matched",
+        "Rule_G_TopK_FixedTB",
+        "Rule_G_TopK_FixedTB_vs_g_random_topk",
+    }.issubset(set(pbd.keys()))
+    assert pbd["Rule_G_FixedTB"]["conditional_note"] == "conditional_on_single_median_seed_path"
+    assert pbd["Rule_G_FixedTB"]["benchmark_name"] == "Pool_Capacity_Matched_Random_FixedTB"
+    assert pbd["Rule_G_Filter_only_vs_cap_matched"]["conditional_note"] == "conditional_on_both_single_median_seed_paths"
+    assert pbd["Rule_G_TopK_FixedTB_vs_g_random_topk"]["benchmark_name"] == "Rule_G_Pool_Random_TopK_FixedTB"
+    for p_entry in pbd.values():
+        assert "p_diff_total_gt_0" not in p_entry
+        if p_entry.get("status") == "ok":
+            assert "bootstrap_fraction_diff_gt_zero" in p_entry
     assert "market_regime_comparison" in summary
     assert "ci95_by_block" in summary["daily_ic_summary"]
     assert "missing_features" in summary
@@ -462,6 +495,7 @@ def test_run_ml_alpha_study_backend_all_produces_v2_audit_files(tmp_path: Path) 
         "Rule_G_TopK_FixedTB",
         "Rule_G_Pool_Random_Order_FixedTB",
         "Pool_Capacity_Matched_Random_FixedTB",
+        "Rule_G_Pool_Random_TopK_FixedTB",
         "Pool_All_Event_Stats",
     }.issubset(set(comp["strategy"]))
     rep_tot = float(comp.loc[comp["strategy"] == "Pool_Random_TopK_Chandelier", "portfolio_total_gross_ret"].iloc[0])
@@ -670,5 +704,67 @@ def test_record_ml_signals_to_ledger_idempotent(tmp_path: Path) -> None:
     # Second identical call is completely idempotent (0 new rows/merges).
     n2 = record_ml_signals_to_ledger(latest, bundle_dir=bdir, output_dir=pdir, top_k=1)
     assert n2 == 0
+
+
+def test_portfolio_block_bootstrap_max_dd_includes_initial_equity() -> None:
+    from hkrocket.research.ml_alpha import _portfolio_block_bootstrap_ci
+
+    # Constant -10% daily returns from initial equity 1.0 (24 returns):
+    # With initial 1.0 included in peak, max_dd == 0.9**24 - 1 (-0.92023).
+    # Without initial 1.0 in peak, it would underestimate as 0.9**23 - 1 (-0.91137).
+    eq_const = np.array([0.90 ** k for k in range(25)], dtype="float64")
+    res_const = _portfolio_block_bootstrap_ci(eq_const, block_len=5, n_boot=200, block_lengths=(5,), seed=123)
+    expected_dd = round(float(0.90 ** 24 - 1.0), 5)
+    assert res_const["status"] == "ok"
+    assert res_const["max_dd_ci95"][0] == pytest.approx(expected_dd, abs=1e-5)
+    assert res_const["max_dd_ci95"][1] == pytest.approx(expected_dd, abs=1e-5)
+
+    # Exact audit example: -10%, -5% followed by flat bars.
+    # Starting at initial 1.0, peak is 1.0 => single occurrence drawdown is -0.145 (NOT -0.05).
+    eq_step = np.array([1.0, 0.90, 0.855] + [0.855] * 22, dtype="float64")
+    res_step = _portfolio_block_bootstrap_ci(eq_step, block_len=10, n_boot=500, block_lengths=(10,), seed=7)
+    assert res_step["status"] == "ok"
+    assert res_step["max_dd_ci95"][0] <= -0.145 + 1e-5
+
+
+def test_random_mtm_selection_timing_skips_invalid_after_draw() -> None:
+    from hkrocket.research.ml_alpha import _simulate_random_mtm_distribution
+
+    ds = _weekdays(date(2026, 1, 2), 6)
+    base = pd.DataFrame([
+        {"signal_date": ds[0], "entry_date": ds[1], "fixed_tb_exit_date": ds[2], "entry_open": 10.0, "stock_code": "00001", "fixed_tb_ret": 0.10, "fixed_tb_hold": 2.0},
+        {"signal_date": ds[0], "entry_date": ds[1], "fixed_tb_exit_date": ds[2], "entry_open": 10.0, "stock_code": "00002", "fixed_tb_ret": 0.10, "fixed_tb_hold": 2.0},
+        {"signal_date": ds[0], "entry_date": ds[1], "fixed_tb_exit_date": None, "entry_open": 10.0, "stock_code": "00003", "fixed_tb_ret": np.nan, "fixed_tb_hold": np.nan},
+        {"signal_date": ds[0], "entry_date": ds[1], "fixed_tb_exit_date": None, "entry_open": 10.0, "stock_code": "00004", "fixed_tb_ret": np.nan, "fixed_tb_hold": np.nan},
+    ])
+    d_draw_first, _, rep_df, _ = _simulate_random_mtm_distribution(
+        base, ds, {},
+        ret_col="fixed_tb_ret", hold_col="fixed_tb_hold", exit_date_col="fixed_tb_exit_date",
+        top_k_daily=2, max_slots=2, n_seeds=60, base_seed=99,
+        selection_timing="rank_topk_first_then_drop_invalid",
+    )
+    assert d_draw_first["selection_timing"] == "rank_topk_first_then_drop_invalid"
+    assert d_draw_first["total_skipped_invalid_drawn_mean"] > 0.0
+    assert d_draw_first["avg_valid_entries_per_seed"] < 2.0
+    if not rep_df.empty:
+        p_st, _ = _simulate_slot_portfolio(
+            rep_df, ret_col="fixed_tb_ret", hold_col="fixed_tb_hold",
+            all_dates=ds, max_slots=2, score_col="_rand_sc", tie_break_col="stock_code",
+            mtm_closes={}, entry_date_col="entry_date", exit_date_col="fixed_tb_exit_date",
+            entry_open_col="entry_open",
+        )
+        assert abs(p_st["total_gross_ret"] - d_draw_first["total_gross_ret_median_seed"]) < 1e-8
+        assert abs(p_st["max_dd"] - d_draw_first["max_dd_median_seed"]) < 1e-8
+        assert abs(p_st["sharpe_approx"] - d_draw_first["sharpe_median_seed"]) < 1e-8
+
+    d_drop_first, _, _, _ = _simulate_random_mtm_distribution(
+        base, ds, {},
+        ret_col="fixed_tb_ret", hold_col="fixed_tb_hold", exit_date_col="fixed_tb_exit_date",
+        top_k_daily=2, max_slots=2, n_seeds=60, base_seed=99,
+        selection_timing="drop_invalid_first",
+    )
+    assert d_drop_first["total_skipped_invalid_drawn_mean"] == 0.0
+    assert d_drop_first["avg_valid_entries_per_seed"] == 2.0
+
 
 

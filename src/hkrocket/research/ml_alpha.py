@@ -1386,28 +1386,37 @@ def _simulate_random_mtm_distribution(
     n_seeds: int = 200,
     base_seed: int = 1042,
     daily_cap_by_date: dict[date, int] | None = None,
+    selection_timing: str = "rank_topk_first_then_drop_invalid",
 ) -> tuple[dict[str, Any], int, pd.DataFrame, np.ndarray]:
     """Run ``n_seeds`` deterministic random MTM portfolios and return exact median-seed picks.
+
+    By default (``selection_timing="rank_topk_first_then_drop_invalid"``), candidates are sampled
+    from the FULL pool first and invalid ``ret_col``/``hold_col`` rows are skipped afterward —
+    matching the exact selection timing of ML and Rule G Top-K portfolios.
 
     When ``daily_cap_by_date`` is supplied, each day ``d`` draws up to ``daily_cap_by_date[d]``
     candidates (skipping days not present or capped at 0), supporting both capacity-matched
     broad-pool baselines and random-order permutations inside a filtered rule pool.
 
     Returns ``(dist_info, med_seed, rep_picked_df, all_seed_total_rets)`` where ``rep_picked_df``
-    contains the exact rows chosen day-by-day by ``med_seed`` in draw order (with descending
-    ``_rand_sc`` per day) so replaying it through ``_simulate_slot_portfolio`` reproduces the
-    median seed's full path (return, max drawdown, Sharpe) to machine precision.
+    contains the exact admitted valid rows chosen day-by-day by ``med_seed`` in draw order (with
+    descending ``_rand_sc`` per day) so replaying it through ``_simulate_slot_portfolio`` reproduces
+    the median seed's full path (return, max drawdown, Sharpe) to machine precision.
     """
     empty_df = base_oos.iloc[0:0].copy()
     if base_oos.empty or not all_dates or n_seeds <= 0 or ret_col not in base_oos.columns or hold_col not in base_oos.columns:
         return {}, int(base_seed), empty_df, np.array([], dtype="float64")
-    work = base_oos.dropna(subset=[ret_col, hold_col, "signal_date"]).copy()
+    if selection_timing not in {"rank_topk_first_then_drop_invalid", "drop_invalid_first"}:
+        raise ValueError(f"Unsupported selection_timing: {selection_timing}")
+
+    if selection_timing == "drop_invalid_first":
+        keep_mask = base_oos[[ret_col, hold_col, "signal_date"]].notna().all(axis=1).to_numpy()
+    else:
+        keep_mask = base_oos["signal_date"].notna().to_numpy()
+    orig_positions = np.arange(len(base_oos), dtype="int64")[keep_mask]
+    work = base_oos.loc[keep_mask].copy().reset_index(drop=True)
     if work.empty:
         return {}, int(base_seed), empty_df, np.array([], dtype="float64")
-    orig_positions = np.arange(len(base_oos), dtype="int64")
-    keep_mask = base_oos[[ret_col, hold_col, "signal_date"]].notna().all(axis=1).to_numpy()
-    orig_positions = orig_positions[keep_mask]
-    work = work.reset_index(drop=True)
 
     date_to_i = {d: i for i, d in enumerate(all_dates)}
     n_d = len(all_dates)
@@ -1422,9 +1431,13 @@ def _simulate_random_mtm_distribution(
     codes_ser = work["stock_code"].astype(str)
     code_ids, uniques = pd.factorize(codes_ser, sort=False)
     code_ids = code_ids.astype("int32")
-    rets = work[ret_col].to_numpy(dtype="float64")
-    holds = np.maximum(1, np.rint(work[hold_col].to_numpy(dtype="float64")).astype("int32"))
-    e_opens = work["entry_open"].to_numpy(dtype="float64") if "entry_open" in work.columns else np.full(len(work), np.nan)
+    rets = pd.to_numeric(work[ret_col], errors="coerce").to_numpy(dtype="float64")
+    holds_raw = pd.to_numeric(work[hold_col], errors="coerce").to_numpy(dtype="float64")
+    row_valid = np.isfinite(rets) & np.isfinite(holds_raw)
+    if not row_valid.any():
+        return {}, int(base_seed), empty_df, np.array([], dtype="float64")
+    holds = np.where(row_valid, np.maximum(1, np.rint(np.where(row_valid, holds_raw, 1.0))), 1).astype("int32")
+    e_opens = pd.to_numeric(work["entry_open"], errors="coerce").to_numpy(dtype="float64") if "entry_open" in work.columns else np.full(len(work), np.nan)
     en_di = np.array([
         date_to_i.get(d, min(n_d - 1, int(sig_di[j]) + 1)) if (d is not None and pd.notna(d)) else min(n_d - 1, int(sig_di[j]) + 1)
         for j, d in enumerate(work["entry_date"].tolist())
@@ -1454,6 +1467,9 @@ def _simulate_random_mtm_distribution(
     r_rets = np.empty(n_seeds, dtype="float64")
     r_dds = np.empty(n_seeds, dtype="float64")
     r_shps = np.empty(n_seeds, dtype="float64")
+    r_entries = np.empty(n_seeds, dtype="float64")
+    r_skipped = np.empty(n_seeds, dtype="float64")
+    r_avg_slots = np.empty(n_seeds, dtype="float64")
     sqrt_245 = math.sqrt(245.0)
     k_n = max(1, int(top_k_daily))
     day_caps = (
@@ -1462,13 +1478,16 @@ def _simulate_random_mtm_distribution(
         else None
     )
 
-    def _run_one_seed(seed_offset: int, capture_picks: bool = False) -> tuple[float, float, float, list[tuple[int, float]]]:
+    def _run_one_seed(seed_offset: int, capture_picks: bool = False) -> tuple[float, float, float, int, int, float, list[tuple[int, float]]]:
         rng = np.random.default_rng(base_seed + seed_offset)
         cash = 1.0
         active: list[list[float]] = []  # [ex_i, en_i, cid, alloc, e_open, final_val, last_val]
         open_cids: set[int] = set()
         eq_vals = np.ones(n_d, dtype="float64")
         picked_records: list[tuple[int, float]] = []
+        valid_entries = 0
+        skipped_invalid = 0
+        slot_sum = 0
 
         for di in range(n_d):
             if active:
@@ -1505,6 +1524,9 @@ def _simulate_random_mtm_distribution(
                 for r_idx in chosen.tolist():
                     if len(active) >= max_slots or cash < 1e-6:
                         break
+                    if not row_valid[r_idx]:
+                        skipped_invalid += 1
+                        continue
                     cid = int(code_ids[r_idx])
                     if cid in open_cids:
                         continue
@@ -1516,10 +1538,12 @@ def _simulate_random_mtm_distribution(
                         alloc, e_px, alloc * (1.0 + float(rets[r_idx])), alloc,
                     ])
                     open_cids.add(cid)
+                    valid_entries += 1
                     if capture_picks:
                         picked_records.append((int(r_idx), rank_ord))
                         rank_ord -= 1.0
 
+            slot_sum += len(active)
             eq_vals[di] = cash + sum(pos[6] for pos in active)
 
         end_eq = cash + sum(pos[5] for pos in active)
@@ -1529,18 +1553,22 @@ def _simulate_random_mtm_distribution(
         d_r = np.diff(eq_vals) / np.maximum(eq_vals[:-1], 1e-12)
         sd_r = float(d_r.std(ddof=1)) if d_r.size > 2 else 0.0
         shp = float((d_r.mean() / sd_r) * sqrt_245) if sd_r > 1e-12 else 0.0
-        return tot_ret, max_dd, shp, picked_records
+        avg_sl = float(slot_sum / max(1, n_d))
+        return tot_ret, max_dd, shp, valid_entries, skipped_invalid, avg_sl, picked_records
 
     for s_i in range(n_seeds):
-        tot_r, m_dd, shp_v, _ = _run_one_seed(s_i, capture_picks=False)
+        tot_r, m_dd, shp_v, ve_n, sk_n, av_sl, _ = _run_one_seed(s_i, capture_picks=False)
         r_rets[s_i] = tot_r
         r_dds[s_i] = m_dd
         r_shps[s_i] = shp_v
+        r_entries[s_i] = float(ve_n)
+        r_skipped[s_i] = float(sk_n)
+        r_avg_slots[s_i] = av_sl
 
     order = np.argsort(r_rets)
     med_pos = int(order[n_seeds // 2])
     med_seed = int(base_seed + med_pos)
-    med_ret_exact, med_dd_exact, med_shp_exact, med_picks = _run_one_seed(med_pos, capture_picks=True)
+    med_ret_exact, med_dd_exact, med_shp_exact, med_ve, med_sk, med_av_sl, med_picks = _run_one_seed(med_pos, capture_picks=True)
     if med_picks:
         rep_orig_idx = [int(orig_positions[ri]) for ri, _ in med_picks]
         rep_scores = [sc for _, sc in med_picks]
@@ -1552,11 +1580,18 @@ def _simulate_random_mtm_distribution(
     dist_info = {
         "seeds": int(n_seeds),
         "distribution_scope": "historical_oos_random_selection_not_ci",
+        "selection_timing": selection_timing,
         "daily_cap_mode": "matched_daily_counts" if day_caps is not None else f"fixed_top_{k_n}",
         "representative_median_seed": med_seed,
         "total_gross_ret_median_seed": float(med_ret_exact),
         "max_dd_median_seed": float(med_dd_exact),
         "sharpe_median_seed": float(med_shp_exact),
+        "avg_valid_entries_per_seed": round(float(r_entries.mean()), 2),
+        "median_seed_valid_entries": int(med_ve),
+        "total_skipped_invalid_drawn_mean": round(float(r_skipped.mean()), 2),
+        "median_seed_skipped_invalid_drawn": int(med_sk),
+        "avg_active_slots_mean": round(float(r_avg_slots.mean()), 4),
+        "median_seed_avg_active_slots": round(float(med_av_sl), 4),
         "total_gross_ret_min": round(float(r_rets.min()), 5),
         "total_gross_ret_p2_5": round(float(np.percentile(r_rets, 2.5)), 5),
         "total_gross_ret_p5": round(float(np.percentile(r_rets, 5.0)), 5),
@@ -1609,7 +1644,7 @@ def _portfolio_block_bootstrap_ci(
             idx = (starts[:, None] + offsets[None, :]).ravel()[:n_d]
             path = np.cumprod(1.0 + d_r[idx])
             b_tot[bi] = float(path[-1] - 1.0)
-            peak = np.maximum.accumulate(path)
+            peak = np.maximum.accumulate(np.concatenate(([1.0], path)))[1:]
             b_dd[bi] = float((path / np.maximum(peak, 1e-12) - 1.0).min())
         return {
             "status": "ok",
@@ -1662,7 +1697,11 @@ def _paired_block_bootstrap_diff_ci(
     seed: int = 42,
     conditional_note: str = "conditional_on_single_median_seed_path",
 ) -> dict[str, Any]:
-    """Paired date-block bootstrap 95% CI for strategy minus benchmark equity paths."""
+    """Paired date-block bootstrap 95% CI for strategy minus benchmark equity paths.
+
+    ``bootstrap_fraction_diff_gt_zero`` is the fraction of bootstrap resamples with positive
+    total-return difference; it is a descriptive resampling summary, NOT a formal p-value.
+    """
     a = np.asarray(eq_strat, dtype="float64")
     b = np.asarray(eq_bench, dtype="float64")
     if a.size != b.size or a.size < 10:
@@ -1701,7 +1740,7 @@ def _paired_block_bootstrap_diff_ci(
             "status": "ok",
             "diff_total_ret_ci95": [round(float(np.percentile(d_tot, 2.5)), 5), round(float(np.percentile(d_tot, 97.5)), 5)],
             "diff_mean_daily_ci95": [round(float(np.percentile(d_mean, 2.5)), 6), round(float(np.percentile(d_mean, 97.5)), 6)],
-            "p_diff_total_gt_0": round(float(np.mean(d_tot > 0.0)), 4),
+            "bootstrap_fraction_diff_gt_zero": round(float(np.mean(d_tot > 0.0)), 4),
         }
 
     bls = tuple(dict.fromkeys([int(block_len)] + [int(x) for x in block_lengths]))
@@ -1715,7 +1754,7 @@ def _paired_block_bootstrap_diff_ci(
             ci_by_bl[str(bl)] = {
                 "diff_total_ret_ci95": res_b["diff_total_ret_ci95"],
                 "diff_mean_daily_ci95": res_b["diff_mean_daily_ci95"],
-                "p_diff_total_gt_0": res_b["p_diff_total_gt_0"],
+                "bootstrap_fraction_diff_gt_zero": res_b["bootstrap_fraction_diff_gt_zero"],
             }
         if bl == int(block_len):
             primary_res = res_b
@@ -1742,7 +1781,7 @@ def _paired_block_bootstrap_diff_ci(
         "status": "ok",
         "diff_total_ret_ci95": primary_res["diff_total_ret_ci95"],
         "diff_mean_daily_ci95": primary_res["diff_mean_daily_ci95"],
-        "p_diff_total_gt_0": primary_res["p_diff_total_gt_0"],
+        "bootstrap_fraction_diff_gt_zero": primary_res["bootstrap_fraction_diff_gt_zero"],
         "ci95_by_block": ci_by_bl,
         "status_by_block": st_by_bl,
     }
@@ -1949,6 +1988,7 @@ def run_ml_alpha_study(
     incomplete_window_excluded_count = int((pool_mask & (~labeled_pool) & (ch_status == STATUS_INCOMPLETE)).sum())
     insufficient_future_excluded_count = int((pool_mask & (ch_status == "insufficient_future_window")).sum())
     other_excluded_count = 0
+    other_excluded_reasons: dict[str, int] = {}
 
     # Build stratified, strictly mutually exclusive & CLOSED pre-exit exclusion audit + halt-resume sensitivity table.
     board_vals = panel["board"].fillna("unknown").astype(str).to_numpy() if "board" in panel.columns else np.full(len(panel), "unknown", dtype=object)
@@ -1997,6 +2037,11 @@ def run_ml_alpha_study(
         other_n = int(other_m.sum())
         if dim == "overall" and seg == "all_pool":
             other_excluded_count = other_n
+            if other_n > 0:
+                reason_vals = pd.Series(ch_status[other_m]).fillna("None").astype(str).value_counts().to_dict()
+                other_excluded_reasons = {str(k): int(v) for k, v in reason_vals.items()}
+            else:
+                other_excluded_reasons = {}
         closure_diff = tot_n - (inc_n + pre_g + pre_b + ent_bad + dly_n + incomp_n + insuf_n + tc_n + other_n)
         if closure_diff != 0:
             raise AssertionError(f"Exclusion audit closure failed for {dim}/{seg}: diff={closure_diff}")
@@ -2035,6 +2080,7 @@ def run_ml_alpha_study(
     exclusion_audit_closed_all = bool(
         not excl_audit_df.empty and (excl_audit_df["bucket_closure_diff"] == 0).all()
     )
+    exclusion_audit_zero_other = bool(other_excluded_count == 0)
 
     unique_dates = sorted({d for d in panel.loc[labeled_pool, "trade_date"].tolist() if d is not None})
     folds = _build_expanding_folds(unique_dates, n_folds=n_folds, min_train_frac=0.45)
@@ -2316,6 +2362,7 @@ def run_ml_alpha_study(
     random_baseline_200seed_fixed_tb: dict[str, Any] = {}
     random_baseline_200seed_rule_g_order_fixed_tb: dict[str, Any] = {}
     random_baseline_200seed_cap_matched_fixed_tb: dict[str, Any] = {}
+    random_baseline_200seed_rule_g_topk_fixed_tb: dict[str, Any] = {}
     nav_bridge_audit: dict[str, dict[str, Any]] = {}
     portfolio_block_bootstrap: dict[str, dict[str, Any]] = {}
     paired_block_bootstrap_diff: dict[str, dict[str, Any]] = {}
@@ -2396,6 +2443,12 @@ def run_ml_alpha_study(
             if not g_oos.empty
             else g_oos.iloc[0:0].copy()
         )
+        # Match FULL eligible Rule G candidate counts per day (pre-drop) so random baselines share the exact same timing!
+        g_raw_daily_counts: dict[date, int] = (
+            {d_k: int(cnt) for d_k, cnt in g_oos.dropna(subset=["signal_date"]).groupby("signal_date").size().items()}
+            if not g_oos.empty
+            else {}
+        )
         g_tb_daily_counts: dict[date, int] = (
             {d_k: int(cnt) for d_k, cnt in g_valid_tb.groupby("signal_date").size().items()}
             if not g_valid_tb.empty
@@ -2406,35 +2459,46 @@ def run_ml_alpha_study(
         all_pool_codes = set(base_oos["stock_code"].astype(str).unique().tolist())
         mtm_closes = _build_mtm_closes(panel, all_pool_codes, min_oos_d)
 
-        # 200 deterministic random Top-K MTM portfolios; capture exact median-seed picks directly!
+        # All 200-seed random baselines use selection_timing="rank_topk_first_then_drop_invalid" to match ML/Rule G!
         random_baseline_200seed, med_rand_seed, rep_rand_tk, rand_all_rets = _simulate_random_mtm_distribution(
             base_oos, all_dates, mtm_closes,
             ret_col="chandelier_ret", hold_col="chandelier_hold", exit_date_col="exit_date",
             top_k_daily=top_k_daily, max_slots=max_slots, n_seeds=200, base_seed=seed + 1000,
+            selection_timing="rank_topk_first_then_drop_invalid",
         )
-        # Matched Fixed-TB 200-seed random MTM baseline for honest Rule_G_TopK / ML_*_FixedTB evaluation.
         random_baseline_200seed_fixed_tb, med_rand_seed_tb, rep_rand_tk_tb, rand_all_rets_tb = _simulate_random_mtm_distribution(
             base_oos, all_dates, mtm_closes,
             ret_col="fixed_tb_ret", hold_col="fixed_tb_hold", exit_date_col="fixed_tb_exit_date",
             top_k_daily=top_k_daily, max_slots=max_slots, n_seeds=200, base_seed=seed + 2000,
+            selection_timing="rank_topk_first_then_drop_invalid",
         )
         # Decomposed observational controls for Rule_G_FixedTB (full eligible queue, NO daily Top-5 cap):
-        # 1) Inside Rule G pool with random order (isolates VR20 ranking value).
+        # 1) Inside Rule G pool with random order (isolates VR20 ranking vs Rule_G_FixedTB).
         random_baseline_200seed_rule_g_order_fixed_tb, med_g_ord_seed, rep_g_ord_tb, rand_g_ord_rets = _simulate_random_mtm_distribution(
             g_oos, all_dates, mtm_closes,
             ret_col="fixed_tb_ret", hold_col="fixed_tb_hold", exit_date_col="fixed_tb_exit_date",
             top_k_daily=top_k_daily, max_slots=max_slots, n_seeds=200, base_seed=seed + 3000,
-            daily_cap_by_date=g_tb_daily_counts,
+            daily_cap_by_date=g_raw_daily_counts,
+            selection_timing="rank_topk_first_then_drop_invalid",
         )
-        # 2) Broad OOS pool matched to Rule G's exact valid daily candidate counts (isolates Rule G filter value).
+        # 2) Broad OOS pool matched to Rule G's exact daily candidate counts (compare vs Rule_G_Pool_Random_Order for PURE filter alpha,
+        #    and vs Rule_G_FixedTB for COMBINED filter + VR20 ordering alpha).
         random_baseline_200seed_cap_matched_fixed_tb, med_cap_seed, rep_cap_tb, rand_cap_rets = _simulate_random_mtm_distribution(
             base_oos, all_dates, mtm_closes,
             ret_col="fixed_tb_ret", hold_col="fixed_tb_hold", exit_date_col="fixed_tb_exit_date",
             top_k_daily=top_k_daily, max_slots=max_slots, n_seeds=200, base_seed=seed + 4000,
-            daily_cap_by_date=g_tb_daily_counts,
+            daily_cap_by_date=g_raw_daily_counts,
+            selection_timing="rank_topk_first_then_drop_invalid",
+        )
+        # 3) Inside Rule G pool capped at daily Top-K random selection (isolates VR20 ordering alpha under Top-K cap).
+        random_baseline_200seed_rule_g_topk_fixed_tb, med_g_tk_seed, rep_g_tk_tb, rand_g_tk_rets = _simulate_random_mtm_distribution(
+            g_oos, all_dates, mtm_closes,
+            ret_col="fixed_tb_ret", hold_col="fixed_tb_hold", exit_date_col="fixed_tb_exit_date",
+            top_k_daily=top_k_daily, max_slots=max_slots, n_seeds=200, base_seed=seed + 5000,
+            selection_timing="rank_topk_first_then_drop_invalid",
         )
 
-        # Record Fixed-TB valid-label selection timing audit explicitly (rank Top-K on Chandelier pool first, then drop NaN Fixed-TB).
+        # Record Fixed-TB valid-label selection timing audit explicitly (shared by ML, Rule G, AND all random baselines).
         pool_tb_valid_n = int(base_oos[["fixed_tb_ret", "fixed_tb_hold", "signal_date"]].notna().all(axis=1).sum())
 
         def _tb_audit_row(sub_df: pd.DataFrame, p_tot: int, p_val: int) -> dict[str, Any]:
@@ -2476,6 +2540,7 @@ def run_ml_alpha_study(
             ("Pool_Random_TopK_FixedTB", f"random_seed_{med_rand_seed_tb}", f"随机等权中位种子(seed={med_rand_seed_tb}) Top{top_k_daily} + 固定障碍(200种子精确重放)", rep_rand_tk_tb, "fixed_tb_ret", "fixed_tb_hold", "_rand_sc", "stock_code", "fixed_tb_exit_date", None),
             ("Rule_G_Pool_Random_Order_FixedTB", f"rule_g_order_seed_{med_g_ord_seed}", f"规则G池内随机排序中位种子(seed={med_g_ord_seed}) + 固定障碍(200种子精确重放)", rep_g_ord_tb, "fixed_tb_ret", "fixed_tb_hold", "_rand_sc", "stock_code", "fixed_tb_exit_date", None),
             ("Pool_Capacity_Matched_Random_FixedTB", f"cap_matched_seed_{med_cap_seed}", f"广义池等容量随机中位种子(seed={med_cap_seed}, 匹配RuleG日候选数) + 固定障碍(200种子精确重放)", rep_cap_tb, "fixed_tb_ret", "fixed_tb_hold", "_rand_sc", "stock_code", "fixed_tb_exit_date", None),
+            ("Rule_G_Pool_Random_TopK_FixedTB", f"rule_g_topk_rand_seed_{med_g_tk_seed}", f"规则G池内随机Top{top_k_daily}中位种子(seed={med_g_tk_seed}) + 固定障碍(200种子精确重放)", rep_g_tk_tb, "fixed_tb_ret", "fixed_tb_hold", "_rand_sc", "stock_code", "fixed_tb_exit_date", None),
         ])
 
         eq_arrays_by_strategy: dict[str, np.ndarray] = {}
@@ -2522,6 +2587,8 @@ def run_ml_alpha_study(
                 _verify_full_replay(random_baseline_200seed_rule_g_order_fixed_tb, pstats)
             elif key == "Pool_Capacity_Matched_Random_FixedTB":
                 _verify_full_replay(random_baseline_200seed_cap_matched_fixed_tb, pstats)
+            elif key == "Rule_G_Pool_Random_TopK_FixedTB":
+                _verify_full_replay(random_baseline_200seed_rule_g_topk_fixed_tb, pstats)
 
             # Verify position-level NAV bridge identity for EVERY strategy.
             if not c_df.empty:
@@ -2636,19 +2703,21 @@ def run_ml_alpha_study(
                     "diff_vs_rand_p97_5": round(float(pstats["total_gross_ret"] - rb_tb["total_gross_ret_p97_5"]), 5),
                 }
 
-        # Paired date-block bootstrap difference CIs (conditional on each median-seed path).
-        paired_specs: list[tuple[str, str, str]] = [
-            ("ML_TopK_Chandelier", "ML_TopK_Chandelier", "Pool_Random_TopK_Chandelier"),
-            ("ML_TopK_FixedTB", "ML_TopK_FixedTB", "Pool_Random_TopK_FixedTB"),
-            ("numpy_linear_TopK_Chandelier", "numpy_linear_TopK_Chandelier", "Pool_Random_TopK_Chandelier"),
-            ("numpy_linear_TopK_FixedTB", "numpy_linear_TopK_FixedTB", "Pool_Random_TopK_FixedTB"),
-            ("Rule_G_Chandelier", "Rule_G_Chandelier", "Pool_Random_TopK_Chandelier"),
-            ("Rule_G_TopK_Chandelier", "Rule_G_TopK_Chandelier", "Pool_Random_TopK_Chandelier"),
-            ("Rule_G_TopK_FixedTB", "Rule_G_TopK_FixedTB", "Pool_Random_TopK_FixedTB"),
-            ("Rule_G_FixedTB", "Rule_G_FixedTB", "Pool_Capacity_Matched_Random_FixedTB"),
-            ("Rule_G_FixedTB_vs_order_perm", "Rule_G_FixedTB", "Rule_G_Pool_Random_Order_FixedTB"),
+        # Paired date-block bootstrap difference CIs (conditional on median-seed path(s)).
+        paired_specs: list[tuple[str, str, str, str]] = [
+            ("ML_TopK_Chandelier", "ML_TopK_Chandelier", "Pool_Random_TopK_Chandelier", "conditional_on_single_median_seed_path"),
+            ("ML_TopK_FixedTB", "ML_TopK_FixedTB", "Pool_Random_TopK_FixedTB", "conditional_on_single_median_seed_path"),
+            ("numpy_linear_TopK_Chandelier", "numpy_linear_TopK_Chandelier", "Pool_Random_TopK_Chandelier", "conditional_on_single_median_seed_path"),
+            ("numpy_linear_TopK_FixedTB", "numpy_linear_TopK_FixedTB", "Pool_Random_TopK_FixedTB", "conditional_on_single_median_seed_path"),
+            ("Rule_G_Chandelier", "Rule_G_Chandelier", "Pool_Random_TopK_Chandelier", "conditional_on_single_median_seed_path"),
+            ("Rule_G_TopK_Chandelier", "Rule_G_TopK_Chandelier", "Pool_Random_TopK_Chandelier", "conditional_on_single_median_seed_path"),
+            ("Rule_G_TopK_FixedTB", "Rule_G_TopK_FixedTB", "Pool_Random_TopK_FixedTB", "conditional_on_single_median_seed_path"),
+            ("Rule_G_TopK_FixedTB_vs_g_random_topk", "Rule_G_TopK_FixedTB", "Rule_G_Pool_Random_TopK_FixedTB", "conditional_on_single_median_seed_path"),
+            ("Rule_G_FixedTB", "Rule_G_FixedTB", "Pool_Capacity_Matched_Random_FixedTB", "conditional_on_single_median_seed_path"),
+            ("Rule_G_FixedTB_vs_order_perm", "Rule_G_FixedTB", "Rule_G_Pool_Random_Order_FixedTB", "conditional_on_single_median_seed_path"),
+            ("Rule_G_Filter_only_vs_cap_matched", "Rule_G_Pool_Random_Order_FixedTB", "Pool_Capacity_Matched_Random_FixedTB", "conditional_on_both_single_median_seed_paths"),
         ]
-        for p_i, (out_k, s_k, b_k) in enumerate(paired_specs):
+        for p_i, (out_k, s_k, b_k, cond_n) in enumerate(paired_specs):
             if s_k in eq_arrays_by_strategy and b_k in eq_arrays_by_strategy:
                 paired_block_bootstrap_diff[out_k] = _paired_block_bootstrap_diff_ci(
                     eq_arrays_by_strategy[s_k],
@@ -2658,7 +2727,7 @@ def run_ml_alpha_study(
                     n_boot=2000,
                     block_lengths=(10, 20, 30, 60),
                     seed=seed + 600 + p_i,
-                    conditional_note="conditional_on_single_median_seed_path",
+                    conditional_note=cond_n,
                 )
 
         def _vs_dist(ret_val: float | None, dist_d: dict[str, Any], all_rets: np.ndarray) -> dict[str, Any]:
@@ -2674,17 +2743,38 @@ def run_ml_alpha_study(
 
         g_ret_tb = stats_by_strategy.get("Rule_G_FixedTB", {}).get("total_gross_ret")
         gt_ret_tb = stats_by_strategy.get("Rule_G_TopK_FixedTB", {}).get("total_gross_ret")
+        g_ord_med_ret = stats_by_strategy.get("Rule_G_Pool_Random_Order_FixedTB", {}).get("total_gross_ret")
+        vr20_ord_full = _vs_dist(g_ret_tb, random_baseline_200seed_rule_g_order_fixed_tb, rand_g_ord_rets)
+        combined_full = _vs_dist(g_ret_tb, random_baseline_200seed_cap_matched_fixed_tb, rand_cap_rets)
+        filter_only_full = _vs_dist(g_ord_med_ret, random_baseline_200seed_cap_matched_fixed_tb, rand_cap_rets)
+        if filter_only_full and rand_g_ord_rets.size and rand_cap_rets.size:
+            filter_only_full["mean_200seed_diff"] = round(float(rand_g_ord_rets.mean() - rand_cap_rets.mean()), 5)
+            filter_only_full["median_200seed_diff"] = round(float(np.median(rand_g_ord_rets) - np.median(rand_cap_rets)), 5)
+        vr20_ord_topk = _vs_dist(gt_ret_tb, random_baseline_200seed_rule_g_topk_fixed_tb, rand_g_tk_rets)
+        combined_topk = _vs_dist(gt_ret_tb, random_baseline_200seed_fixed_tb, rand_all_rets_tb)
         rule_g_decomposed_comparison = {
             "rule_g_queue_policy": "full_eligible_queue_no_daily_topk_cap",
             "rule_g_total_candidates": int(len(g_oos)),
             "rule_g_valid_fixed_tb_candidates": int(len(g_valid_tb)),
+            "rule_g_max_daily_raw_candidates": int(max(g_raw_daily_counts.values())) if g_raw_daily_counts else 0,
             "rule_g_max_daily_valid_candidates": int(max(g_tb_daily_counts.values())) if g_tb_daily_counts else 0,
             "rule_g_fixed_tb_trades": int(stats_by_strategy.get("Rule_G_FixedTB", {}).get("trades", 0)),
             "rule_g_topk_fixed_tb_trades": int(stats_by_strategy.get("Rule_G_TopK_FixedTB", {}).get("trades", 0)),
-            "rule_g_vs_order_perm": _vs_dist(g_ret_tb, random_baseline_200seed_rule_g_order_fixed_tb, rand_g_ord_rets),
-            "rule_g_vs_cap_matched": _vs_dist(g_ret_tb, random_baseline_200seed_cap_matched_fixed_tb, rand_cap_rets),
-            "rule_g_topk_vs_broad_topk": _vs_dist(gt_ret_tb, random_baseline_200seed_fixed_tb, rand_all_rets_tb),
-            "note": "Rule_G_FixedTB uses the full eligible queue (no daily Top-5 cap); compare against Pool_Capacity_Matched_Random_FixedTB for filter alpha and Rule_G_Pool_Random_Order_FixedTB for VR20 ordering alpha.",
+            "vr20_ordering_alpha_full_queue": vr20_ord_full,
+            "filter_alpha_pure_cap_matched": filter_only_full,
+            "combined_rule_g_alpha_cap_matched": combined_full,
+            "vr20_ordering_alpha_topk": vr20_ord_topk,
+            "combined_rule_g_topk_vs_broad_topk": combined_topk,
+            "rule_g_vs_order_perm": vr20_ord_full,
+            "rule_g_vs_cap_matched": combined_full,
+            "rule_g_topk_vs_broad_topk": combined_topk,
+            "note": (
+                "Clean 3-way decomposition (full queue, exact draw-first-then-drop-invalid timing): "
+                "(1) VR20 ordering alpha = Rule_G_FixedTB vs Rule_G_Pool_Random_Order_FixedTB; "
+                "(2) Pure filter alpha = Rule_G_Pool_Random_Order_FixedTB vs Pool_Capacity_Matched_Random_FixedTB; "
+                "(3) Combined filter+ordering alpha = Rule_G_FixedTB vs Pool_Capacity_Matched_Random_FixedTB. "
+                "Under daily Top-K cap, Rule_G_TopK_FixedTB vs Rule_G_Pool_Random_TopK_FixedTB isolates VR20 ordering."
+            ),
         }
 
         # Causal market-regime stratification (using signal-date mkt_ew_ret_20d).
@@ -3032,8 +3122,11 @@ def run_ml_alpha_study(
         "incomplete_window_excluded_count": incomplete_window_excluded_count,
         "insufficient_future_excluded_count": insufficient_future_excluded_count,
         "other_excluded_count": other_excluded_count,
+        "other_excluded_reasons": other_excluded_reasons,
         "exclusion_audit_closed_all": exclusion_audit_closed_all,
-        "fixed_tb_selection_timing": "rank_topk_first_then_drop_invalid_label",
+        "exclusion_audit_arithmetic_closed_all": exclusion_audit_closed_all,
+        "exclusion_audit_zero_other": exclusion_audit_zero_other,
+        "fixed_tb_selection_timing": "rank_topk_first_then_drop_invalid",
         "fixed_tb_label_audit": fixed_tb_label_audit,
         "trade_dedup_audit": trade_dedup_audit,
         "feature_count": int(len(feat_cols)),
@@ -3077,6 +3170,7 @@ def run_ml_alpha_study(
         "random_baseline_200seed_fixed_tb": random_baseline_200seed_fixed_tb,
         "random_baseline_200seed_rule_g_order_fixed_tb": random_baseline_200seed_rule_g_order_fixed_tb,
         "random_baseline_200seed_cap_matched_fixed_tb": random_baseline_200seed_cap_matched_fixed_tb,
+        "random_baseline_200seed_rule_g_topk_fixed_tb": random_baseline_200seed_rule_g_topk_fixed_tb,
         "rule_g_decomposed_comparison": rule_g_decomposed_comparison,
         "model_minus_random_total_ret": model_minus_rand_info,
         "model_minus_random_fixed_tb": model_minus_rand_tb_info,
@@ -3110,11 +3204,11 @@ def run_ml_alpha_study(
         f"# AI 多头暴涨预测 v4.1 一致性审计报告（`{primary_backend}`）",
         "",
         f"- 数据包：`{bname}` (`{policy_ver}` / `{summary['code_commit']}`) | 耗时：**{elapsed}s** | 实际运行模型：**{models_str}**",
-        f"- 执行状态机：回测与前向台账共用 `src/hkrocket/research/exits.py::simulate_ratchet_chandelier_path` 单一内核 | NAV 桥全部通过：`{summary['nav_bridge_all_passed']}`（共 `{len(nav_bridge_audit)}` 组策略） | 排除审计桶全闭合：`{exclusion_audit_closed_all}`",
+        f"- 执行状态机：回测与前向台账共用 `src/hkrocket/research/exits.py::simulate_ratchet_chandelier_path` 单一内核 | NAV 桥全部通过：`{summary['nav_bridge_all_passed']}`（共 `{len(nav_bridge_audit)}` 组策略） | 排除审计桶算术闭合：`{exclusion_audit_closed_all}`（`other_excluded_n == 0`：`{exclusion_audit_zero_other}`）",
         f"- 特征契约：`{len(feat_cols)}/{len(ALLOWED_ML_FEATURES)}` 项因果特征 | 缺失特征：`{len(missing_features)}` | 重要性方法：`within_date_xs_permutation_spearman`",
         f"- 入场与样本口径：严格 `T+{max_entry_session_gap}` 开盘入场（排除延迟复牌 `{delayed_resume_excluded_count}` 条，退出前停牌/断档 `{pre_exit_gap_excluded_count}` 条，坏K `{pre_exit_bad_bar_excluded_count}` 条，窗未满 `{incomplete_window_excluded_count}` 条，尾部右删失 `partial_after_exit` 已剔除 `{tail_right_censored_excluded_count}` 条，其他 `{other_excluded_count}` 条）；真实历史退出后停牌保留 `{early_exit_post_halt_or_gap_retained_count}` 条、坏K保留 `{early_exit_post_bad_bar_retained_count}` 条",
         f"- 交易去重审计：审计交易总行 `{trade_dedup_audit['total_trade_rows']}` | 唯一 `(signal_date, stock_code)` `{trade_dedup_audit['unique_signal_code_pairs']}` | 跨 ≥2 策略重叠 `{trade_dedup_audit['pairs_in_2plus_strategies']}`",
-        "- 净值与基准口径：全部组合曲线（含 4 组 200 种子精确重放中位随机代表曲线与流动性分层组合）统一采用 **逐日盯市（MTM, `tr_close / entry_open`）** | 规则 G 明确为 **全量合格队列（无每日 Top-5 截断，另附 `Rule_G_TopK_*` 观测对照）**，同日排序固定为 `vr20_mean_desc_code_asc` | Fixed-TB 选股时序：`rank_topk_first_then_drop_invalid_label` | **纯毛收益（忽略交易成本）**",
+        "- 净值与基准口径：全部组合曲线（含 5 组 200 种子精确重放中位随机代表曲线与流动性分层组合）统一采用 **逐日盯市（MTM, `tr_close / entry_open`）** | 规则 G 明确为 **全量合格队列（无每日 Top-5 截断，另附 `Rule_G_TopK_*` 观测对照）**，同日排序固定为 `vr20_mean_desc_code_asc` | ML / Rule G / 全部随机基准统一为 `rank_topk_first_then_drop_invalid`（先抽选再跳过无效标签） | **纯毛收益（忽略交易成本）**",
         f"- 样本外折数：**{len(fold_df_out)}** | **日均横截面 Rank IC：{ic_str}** (`block={bl_pri}` 95% 区块 CI `{ic_ci}`, 正 IC 日占比 `{_fp(overall_daily_ic.get('daily_ic_pos_rate'))}`, Pooled `{_f4(overall_daily_ic.get('pooled_spearman'))}`)",
         f"- 尾部捕获拆分：真实执行组合 Top-1% 捕获 **{_fp(summary['portfolio_top1pct_realized_capture_rate'])}**（潜在MFE **{_fp(summary['portfolio_top1pct_potential_mfe_capture_rate'])}**） | 每日 Top-10 候选池召回：潜在MFE **{_fp(summary['top10_daily_potential_mfe_tail_recall'])}** / 实际退出 **{_fp(summary['top10_daily_realized_tail_recall'])}**",
         "",
@@ -3140,6 +3234,7 @@ def run_ml_alpha_study(
         ("Fixed-TB Top-K", random_baseline_200seed_fixed_tb),
         ("Rule G 池内随机排序 Fixed-TB", random_baseline_200seed_rule_g_order_fixed_tb),
         ("广义池等容量随机(匹配RuleG日候选数) Fixed-TB", random_baseline_200seed_cap_matched_fixed_tb),
+        ("Rule G 池内随机 Top-K Fixed-TB", random_baseline_200seed_rule_g_topk_fixed_tb),
     ):
         if rb_obj:
             rep_diff = rb_obj.get("rep_seed_replay_abs_diff")
@@ -3147,7 +3242,8 @@ def run_ml_alpha_study(
             rep_sh = rb_obj.get("rep_seed_replay_abs_diff_sharpe")
             rep_s = f"ret={float(rep_diff):.2e}, dd={float(rep_dd or 0.0):.2e}, shp={float(rep_sh or 0.0):.2e}" if rep_diff is not None else "—"
             md.append(
-                f"\n> **200 种子历史随机选股分布（{rb_lbl}）**（代表曲线 `seed={rb_obj['representative_median_seed']}`，全路径精确重放误差 `{rep_s}`；**仅为同段历史样本内的随机选股分布，不是未来收益置信区间**）："
+                f"\n> **200 种子历史随机选股分布（{rb_lbl}）**（代表曲线 `seed={rb_obj['representative_median_seed']}`，全路径精确重放误差 `{rep_s}`，"
+                f"均值成交 `{rb_obj.get('avg_valid_entries_per_seed', '—')}` 笔 / 跳过无效 `{rb_obj.get('total_skipped_invalid_drawn_mean', '—')}` / 均值持仓槽 `{rb_obj.get('avg_active_slots_mean', '—')}`；**仅为同段历史样本内的随机选股分布，不是未来收益置信区间**）："
                 f"累计毛利 `P2.5~P97.5` `{_fp(rb_obj['total_gross_ret_p2_5'], True)} ~ {_fp(rb_obj['total_gross_ret_p97_5'], True)}`（中位 `{_fp(rb_obj['total_gross_ret_median'], True)}`，`P95={_fp(rb_obj['total_gross_ret_p95'], True)}`，均值 `{_fp(rb_obj['total_gross_ret_mean'], True)}`），"
                 f"最大回撤均值 `{_fp(rb_obj['max_dd_mean'], True)}`，Sharpe `P2.5~P97.5` `{rb_obj['sharpe_p2_5']:.2f} ~ {rb_obj['sharpe_p97_5']:.2f}`。"
             )
@@ -3165,14 +3261,18 @@ def run_ml_alpha_study(
             )
     if rule_g_decomposed_comparison:
         rgd = rule_g_decomposed_comparison
-        vo = rgd.get("rule_g_vs_order_perm") or {}
-        vc = rgd.get("rule_g_vs_cap_matched") or {}
-        vt = rgd.get("rule_g_topk_vs_broad_topk") or {}
+        vo = rgd.get("vr20_ordering_alpha_full_queue") or {}
+        vf = rgd.get("filter_alpha_pure_cap_matched") or {}
+        vc = rgd.get("combined_rule_g_alpha_cap_matched") or {}
+        vt_ord = rgd.get("vr20_ordering_alpha_topk") or {}
+        pf_ci = paired_block_bootstrap_diff.get("Rule_G_Filter_only_vs_cap_matched", {})
+        pf_s = f"[{_fp(pf_ci['diff_total_ret_ci95'][0], True)}, {_fp(pf_ci['diff_total_ret_ci95'][1], True)}]" if pf_ci.get("status") == "ok" else "—"
         md.append(
-            f"\n> **Rule G 队列分解对照（Fixed-TB）**：全量合格 `{rgd.get('rule_g_total_candidates', 0)}` 条（有效 `{rgd.get('rule_g_valid_fixed_tb_candidates', 0)}` 条，单日最多 `{rgd.get('rule_g_max_daily_valid_candidates', 0)}` 条，成交 `{rgd.get('rule_g_fixed_tb_trades', 0)}` 笔 vs Top-K 截断 `{rgd.get('rule_g_topk_fixed_tb_trades', 0)}` 笔）"
-            f" | 对池内随机排序分位 `{_fp(vo.get('empirical_percentile_vs_200seed'))}`（减中位 `{_fp(vo.get('diff_vs_rand_median'), True)}`）"
-            f" | 对等容量广义随机分位 `{_fp(vc.get('empirical_percentile_vs_200seed'))}`（减中位 `{_fp(vc.get('diff_vs_rand_median'), True)}`）"
-            f" | `Rule_G_TopK_FixedTB` 对广义 Top-K 随机分位 `{_fp(vt.get('empirical_percentile_vs_200seed'))}`（减中位 `{_fp(vt.get('diff_vs_rand_median'), True)}`）。"
+            f"\n> **Rule G 三段纯净归因分解（Fixed-TB，统一 `rank_topk_first_then_drop_invalid` 时序）**：全量合格 `{rgd.get('rule_g_total_candidates', 0)}` 条（有效 `{rgd.get('rule_g_valid_fixed_tb_candidates', 0)}` 条，单日原始最多 `{rgd.get('rule_g_max_daily_raw_candidates', 0)}` 条，成交 `{rgd.get('rule_g_fixed_tb_trades', 0)}` 笔 vs Top-K 截断 `{rgd.get('rule_g_topk_fixed_tb_trades', 0)}` 笔）"
+            f" | (1) **VR20 排序贡献**（Rule G vs 池内随机排序）：分位 `{_fp(vo.get('empirical_percentile_vs_200seed'))}`，减中位 `{_fp(vo.get('diff_vs_rand_median'), True)}`"
+            f" | (2) **纯过滤贡献**（池内随机排序 vs 广义池等容量随机）：200 种子均值差 `{_fp(vf.get('mean_200seed_diff'), True)}`，中位代表配对 95%CI `{pf_s}`（双中位种子条件区间，非正式假设检验 p 值）"
+            f" | (3) **总体优势（过滤+排序）**：分位 `{_fp(vc.get('empirical_percentile_vs_200seed'))}`，减中位 `{_fp(vc.get('diff_vs_rand_median'), True)}`"
+            f" | Top-K 截断下 VR20 排序（vs 池内随机 Top-K）：分位 `{_fp(vt_ord.get('empirical_percentile_vs_200seed'))}`，减中位 `{_fp(vt_ord.get('diff_vs_rand_median'), True)}`。"
         )
     if overall_daily_ic.get("ci95_by_block"):
         cb_parts = [f"`b={bk}`: `[{_f4(bv[0])}, {_f4(bv[1])}]`" for bk, bv in overall_daily_ic["ci95_by_block"].items()]
@@ -3189,7 +3289,7 @@ def run_ml_alpha_study(
                 f"| {_fp(r.get('portfolio_max_dd'), True) if lt_n > 0 else '—'} | {lt_shp_s} |"
             )
     if not excl_audit_df.empty:
-        md.extend(["", "## 3. 退出前停牌/断档/坏K排除审计与复牌开盘敏感性（`ml_data_exclusion_audit.csv`，全桶互斥闭合）", "", "| 维度 | 分层 | 池总行 | 纳入行 | 退前断档 | 退前坏K | 窗未满 | 尾部删失 | 其他 | 闭合差 | 退前排除率 | 总排除率 | 退后停牌保留 | 退后坏K保留 | 复牌敏感性n | 严格条件均值 | 复牌合并均值 |", "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"])
+        md.extend(["", "## 3. 退出前停牌/断档/坏K排除审计与复牌开盘敏感性（`ml_data_exclusion_audit.csv`，全桶互斥算术闭合，`other_excluded_n` 须实盘核验）", "", "| 维度 | 分层 | 池总行 | 纳入行 | 退前断档 | 退前坏K | 窗未满 | 尾部删失 | 其他 | 闭合差 | 退前排除率 | 总排除率 | 退后停牌保留 | 退后坏K保留 | 复牌敏感性n | 严格条件均值 | 复牌合并均值 |", "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"])
         for _, r in excl_audit_df.iterrows():
             md.append(
                 f"| `{r['dimension']}` | `{r['segment']}` | {int(r['pool_rows'])} | {int(r['included_rows'])} "
