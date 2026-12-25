@@ -47,6 +47,48 @@ MC_2M_ANCHOR: dict[str, Any] = {
 }
 
 
+def _select_stage1_baseline_and_se(
+    hits: np.ndarray,
+    rates: np.ndarray,
+    n_h_v: int,
+    b_matched: np.ndarray,
+    nb_matched: int,
+    b_wide: np.ndarray,
+    nb_wide: int,
+) -> tuple[np.ndarray, int, np.ndarray, np.ndarray, str]:
+    """Select an atomic Stage 1 baseline population (mean AND n strictly from the same pool).
+
+    Never mixes elements of ``b_matched`` with ``b_wide`` or pairs matched means with wide ``n``.
+    Returns ``(b_row, nb_v, exc, z_row, scope)``.
+    """
+    n_y = len(hits)
+    nan_y = np.full(n_y, np.nan, dtype="float64")
+    if nb_matched > n_h_v + 1 and np.isfinite(b_matched).all():
+        b_row = b_matched.astype("float64", copy=False)
+        nb_v = int(nb_matched)
+        scope = "matched_raw"
+    elif nb_wide > n_h_v + 1 and np.isfinite(b_wide).all():
+        b_row = b_wide.astype("float64", copy=False)
+        nb_v = int(nb_wide)
+        scope = "wide_fallback"
+    else:
+        return nan_y, 0, nan_y, nan_y, "unavailable"
+
+    exc = rates - b_row
+    if n_h_v < 2 or nb_v <= n_h_v + 1:
+        return b_row, nb_v, exc, nan_y, scope
+
+    n_c = float(nb_v - n_h_v)
+    scale = 1.0 - (float(n_h_v) / float(nb_v))
+    sum_c = b_row * float(nb_v) - hits
+    p_c = np.clip(sum_c / n_c, 0.0, 1.0)
+    var_s = np.clip(rates * (1.0 - rates), 0.0, 0.25)
+    var_c = np.clip(p_c * (1.0 - p_c), 0.0, 0.25)
+    se_row = scale * np.sqrt(var_s / float(n_h_v) + var_c / n_c)
+    z_row = np.divide(exc, se_row, out=np.full_like(exc, np.nan), where=np.isfinite(se_row) & (se_row > 1e-12))
+    return b_row, nb_v, exc, z_row, scope
+
+
 def _compute_forward_mfe_matrices(
     panel: pd.DataFrame,
     sidx_to_date: dict[int, date],
@@ -551,24 +593,13 @@ def run_touch_study(
             v_h = mh_sub[ok_sub[:, h_i], h_i]
             hits = (v_h[:, None] >= y_arr[None, :]).sum(axis=0).astype("float64")
             rates = hits / n_h_v
-            # Strict subset S_dedup <= B_raw(z_hkd, active_days_min) so overlap-adjusted complement SE holds!
-            b_row = mbase_raw_tr[z_i, a_i, h_i]
-            nb_v = int(mbase_raw_tr_n[z_i, a_i, h_i])
-            if not np.isfinite(b_row).all() or nb_v <= n_h_v:
-                b_row = np.where(np.isfinite(b_row), b_row, base_tr[h_i])
-                nb_v = max(nb_v, int(base_tr_n[h_i]))
-            exc = rates - b_row
-            lifts = np.divide(rates, b_row, out=np.full_like(rates, np.nan), where=b_row > 0)
-            se_row = np.full(n_y, np.nan, dtype="float64")
-            if n_h_v >= 2 and nb_v > n_h_v + 1:
-                n_c = float(nb_v - n_h_v)
-                scale = 1.0 - (float(n_h_v) / float(nb_v))
-                sum_c = b_row * float(nb_v) - hits
-                p_c = np.clip(sum_c / n_c, 0.0, 1.0)
-                var_s = np.clip(rates * (1.0 - rates), 0.0, 0.25)
-                var_c = np.clip(p_c * (1.0 - p_c), 0.0, 0.25)
-                se_row = scale * np.sqrt(var_s / float(n_h_v) + var_c / n_c)
-            z_row = np.divide(exc, se_row, out=np.zeros_like(exc), where=np.isfinite(se_row) & (se_row > 1e-12))
+            # Atomic baseline population selection: NEVER mix matched mean with wide n!
+            b_row, nb_v, exc, z_row, _ = _select_stage1_baseline_and_se(
+                hits, rates, n_h_v,
+                mbase_raw_tr[z_i, a_i, h_i], int(mbase_raw_tr_n[z_i, a_i, h_i]),
+                base_tr[h_i], int(base_tr_n[h_i]),
+            )
+            lifts = np.divide(rates, b_row, out=np.full_like(rates, np.nan), where=np.isfinite(b_row) & (b_row > 0))
 
             for y_i in range(n_y):
                 if not np.isfinite(exc[y_i]):
@@ -577,7 +608,7 @@ def run_touch_study(
                 hr = float(rates[y_i])
                 ex = float(exc[y_i])
                 lf = float(lifts[y_i]) if np.isfinite(lifts[y_i]) else 0.0
-                zs = float(z_row[y_i])
+                zs = float(z_row[y_i]) if np.isfinite(z_row[y_i]) else 0.0
                 cell_cnt[h_i, y_i] += 1
                 cell_sum_hit[h_i, y_i] += hr
                 cell_sum_exc[h_i, y_i] += ex
@@ -662,10 +693,14 @@ def run_touch_study(
         te_mexc = (te_s["hit_rate"] - mb_te) if np.isfinite(te_s["hit_rate"]) and np.isfinite(mb_te) else np.nan
         te_mlift = (te_s["hit_rate"] / mb_te) if (np.isfinite(te_s["hit_rate"]) and np.isfinite(mb_te) and mb_te > 0) else np.nan
 
-        # Exact-length paired circular moving-block bootstrap resampling BOTH strategy AND matched cooldown baseline!
+        # Exact-length paired circular moving-block bootstrap (requires >= 2 full blocks of declared block_len).
         bkey = (z_i, a_i, h_i)
         skey = (z_i, a_i, h_i, y_i)
-        if n_te_days >= 5 and bkey in te_mbase_by_day_cnt and skey in te_mbase_by_day_sum:
+        bl_h = max(5, int(h))
+        if n_te_days < 2 * bl_h:
+            boot_se = boot_z = ci_lo = ci_hi = np.nan
+            test_ci_status = "insufficient_test_span"
+        elif bkey in te_mbase_by_day_cnt and skey in te_mbase_by_day_sum:
             sm = te_m & (te_day_id_elig >= 0)
             sd = te_day_id_elig[sm]
             sh = (mh_col[sm] >= y).astype("float64")
@@ -674,12 +709,14 @@ def run_touch_study(
                 np.bincount(sd, minlength=n_te_days).astype("float64"),
                 te_mbase_by_day_sum[skey],
                 te_mbase_by_day_cnt[bkey],
-                block_len=max(5, int(h)),
+                block_len=bl_h,
                 n_boot=n_boot,
                 seed=seed,
             )
+            test_ci_status = "ok" if (np.isfinite(ci_lo) and np.isfinite(ci_hi)) else "insufficient_signals"
         else:
             boot_se = boot_z = ci_lo = ci_hi = np.nan
+            test_ci_status = "insufficient_signals"
 
         pq_te = _eval_path_quality(
             opens_full, highs_full, lows_full, closes_full,
@@ -710,8 +747,6 @@ def run_touch_study(
                     yr_pos += 1
 
         # STRICTLY Train+Val selection flags (ZERO Test leakage!).
-        # Stage 2 compares two separately cooldown-deduplicated series (possible phase shifts -> NOT strict subset),
-        # so use Welch two-sample binary SE as heuristic Train screening bar (Test uses exact-length paired MBB CI).
         nb_tr = int(mbase_tr_n[z_i, a_i, h_i])
         ns_tr = int(tr_s["n"])
         if ns_tr >= 2 and nb_tr >= 2 and np.isfinite(tr_s["hit_rate"]) and np.isfinite(mb_tr):
@@ -786,6 +821,7 @@ def run_touch_study(
             "test_boot_z": boot_z,
             "test_ci_lo": ci_lo,
             "test_ci_hi": ci_hi,
+            "test_ci_status": test_ci_status,
             "test_days_to_hit_med": pq_te["days_to_hit_med"],
             "test_mae_med": te_s["mae_med"],
             "test_mae_p10": te_s["mae_p10"],

@@ -134,6 +134,7 @@ LEDGER_COLUMNS: tuple[str, ...] = (
     "mfe_full_window",
     "mae_full_window",
     "upper_hit_any_full_window",
+    "full_window_status",
     "exit_day_path_ambiguous",
     "tb_status",
     "tb_exit_date",
@@ -565,6 +566,7 @@ def _evaluate_ledger_row_forward(
         "mfe_full_window": np.nan,
         "mae_full_window": np.nan,
         "upper_hit_any_full_window": False,
+        "full_window_status": "not_evaluated",
         "exit_day_path_ambiguous": False,
         "tb_status": "pending_entry",
         "tb_exit_date": None,
@@ -597,7 +599,7 @@ def _evaluate_ledger_row_forward(
 
     if not (np.isfinite(e_tr_o) and e_tr_o > 0 and np.isfinite(e_raw_v) and e_raw_v > 0):
         res["entry_status"] = STATUS_BAD_ENTRY
-        res["entry_timing"] = "gap_entry"
+        res["entry_timing"] = "invalid_entry_data"
         res["tb_status"] = STATUS_BAD_ENTRY
         return res
 
@@ -646,6 +648,9 @@ def _evaluate_ledger_row_forward(
     bad_bar_seen = False
     pre_res_gap = False
     pre_res_bad = False
+    fw_gap_after_exit = False
+    fw_bad_after_exit = False
+    fw_obs_ok = 0
     resolved = False
     full_contiguous = True
 
@@ -658,24 +663,28 @@ def _evaluate_ledger_row_forward(
             if not resolved:
                 pre_res_gap = True
                 break
+            fw_gap_after_exit = True
             continue
 
         ok = _bar_is_valid(w_o[i], w_h[i], w_l[i], w_c[i])
         tradable = np.isfinite(w_v[i]) and w_v[i] > 0.0
         if not ok:
             bad_bar_seen = True
+            full_contiguous = False
             if not resolved:
                 pre_res_bad = True
                 break
+            fw_bad_after_exit = True
             continue
         if not tradable:
-            # Zero-volume bars are non-executable; do not let them trigger barrier exits.
+            full_contiguous = False
             if not resolved:
                 pre_res_gap = True
                 break
+            fw_bad_after_exit = True
             continue
 
-        # Track full-window diagnostics separately (never contaminates until_exit!).
+        # Track contiguous prefix of full-window diagnostics (stops at first gap/bad/zero-vol bar!).
         if full_contiguous:
             if w_h[i] > max_h_full:
                 max_h_full = float(w_h[i])
@@ -683,6 +692,7 @@ def _evaluate_ledger_row_forward(
                 min_l_full = float(w_l[i])
             if w_h[i] >= upper:
                 u_any_full = True
+            fw_obs_ok += 1
 
         if resolved:
             continue
@@ -718,7 +728,6 @@ def _evaluate_ledger_row_forward(
             res["tb_holding_sessions"] = k
             resolved = True
         elif hit_up and hit_dn:
-            # Intraday dual touch: conservative stop exit; DO NOT fold unprovable exit-bar H/L into until_exit!
             prev_max_px, prev_min_px = max_h_until, min_l_until
             max_h_until = max(prev_max_px, float(lower))
             min_l_until = min(prev_min_px, float(lower))
@@ -729,7 +738,6 @@ def _evaluate_ledger_row_forward(
             res["tb_holding_sessions"] = k
             resolved = True
         elif hit_up:
-            # Intraday profit-take: only confirmed pre-exit extremes + confirmed barrier price `upper`!
             prev_max_px, prev_min_px = max_h_until, min_l_until
             max_h_until = max(prev_max_px, float(upper))
             min_l_until = min(prev_min_px, float(upper))
@@ -741,7 +749,6 @@ def _evaluate_ledger_row_forward(
             res["tb_holding_sessions"] = k
             resolved = True
         elif hit_dn:
-            # Intraday stop-loss: only confirmed pre-exit extremes + confirmed barrier price `lower`!
             prev_max_px, prev_min_px = max_h_until, min_l_until
             max_h_until = max(prev_max_px, float(lower))
             min_l_until = min(prev_min_px, float(lower))
@@ -752,13 +759,24 @@ def _evaluate_ledger_row_forward(
             res["tb_holding_sessions"] = k
             resolved = True
         else:
-            # Complete non-exit session: full bar H/L strictly occurred prior to exit.
             if w_h[i] > max_h_until:
                 max_h_until = float(w_h[i])
             if w_l[i] < min_l_until:
                 min_l_until = float(w_l[i])
 
-    # Primary *_so_far fields reflect strictly confirmed pre-exit bars + exit price (NEVER unprovable exit-bar H/L!).
+    # Determine explicit full-window completeness status.
+    if fw_gap_after_exit or pre_res_gap:
+        fw_status = "gap_after_exit" if resolved else "gap_in_window"
+    elif fw_bad_after_exit or pre_res_bad:
+        fw_status = "bad_bar_after_exit" if resolved else "bad_bar_in_window"
+    elif max_data_sidx < target_end_sidx:
+        fw_status = "open_partial"
+    elif fw_obs_ok < horizon:
+        fw_status = "partial_after_exit" if resolved else "incomplete"
+    else:
+        fw_status = "complete"
+    res["full_window_status"] = fw_status
+
     res["upper_hit_any_so_far"] = u_any_until
     res["upper_hit_any_full_window"] = u_any_full
     res["exit_day_path_ambiguous"] = exit_ambig
@@ -788,7 +806,6 @@ def _evaluate_ledger_row_forward(
         res["tb_status"] = "open"
         return res
 
-    # Window has matured up to target_end_sidx without hitting barriers.
     internal_gap = (
         (len(w_sidx) > 1 and bool((np.diff(w_sidx) > max_entry_session_gap).any()))
         or ((int(w_sidx[0]) - entry_sidx) > max_entry_session_gap)

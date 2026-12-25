@@ -267,14 +267,18 @@ def test_run_pullback_study_common_cohort_and_cli(tmp_path: Path) -> None:
         "cancel_below_support_n", "cancel_lost_reclaim_n", "cancel_struct_stop_n",
         "insufficient_data_n", "gap_or_bad_n", "data_missing_rate",
         "mfe_until_exit_med", "mae_until_exit_med", "mae_full_window_med",
-        "exit_day_ambig_rate", "hv_down_after_retest_rate",
+        "exit_day_ambig_rate", "full_window_complete_rate",
+        "retest_seen_n", "hv_down_after_retest_rate",
+        "hv_down_after_retest_rate_all_retests", "hv_down_after_retest_rate_filled",
     }.issubset(df.columns)
     for (_, _), grp in df.groupby(["rule", "split"]):
         assert grp["cohort_signal_n"].nunique() == 1
         assert (grp["valid_observation_n"] == grp["filled_n"] + grp["unfilled_n"] + grp["cancelled_n"]).all()
         assert (grp["valid_observation_n"] + grp["insufficient_data_n"] + grp["gap_or_bad_n"] == grp["cohort_signal_n"]).all()
-    b_rows = df[df["entry_mode"].str.startswith("B_")]
-    assert (b_rows["fill_assumption"] == "assumed_fill_sensitivity_range").all()
+    b_opt = df[df["entry_mode"] == "B_retest_limit_opt"]
+    assert not b_opt.empty and (b_opt["fill_assumption"] == "assumed_fill_proxy_above_limit").all()
+    b_other = df[df["entry_mode"].str.startswith("B_") & (df["entry_mode"] != "B_retest_limit_opt")]
+    assert not b_other.empty and (b_other["fill_assumption"] == "assumed_fill_sensitivity_range").all()
     d_rows = df[df["entry_mode"] == "D_dryup_no_confirm"]
     assert (d_rows["fill_assumption"] == "next_session_open").all()
 
@@ -283,3 +287,45 @@ def test_run_pullback_study_common_cohort_and_cli(tmp_path: Path) -> None:
     args = parser.parse_args(["pullback-study", "--bundle", "dist/demo", "--output-dir", str(out_dir)])
     assert args.command == "pullback-study"
     assert callable(_run)
+
+
+def test_pullback_unfilled_retest_hv_down_diag_and_atr_ohlc_validation() -> None:
+    from hkrocket.research.pullback_study import _compute_causal_structural_arrays
+
+    code_id, sidx, opens, highs, lows, closes, vols, amts, brk_levels, atr14, pre20 = _base_arrays()
+    reclaim_spec = EntryModeSpec("C", "C", "dryup_reclaim", max_wait=8)
+
+    # Bar 2 dry-up retest (retest_seen=True); Bar 3 heavy-volume down day staying above support_floor (9.80);
+    # no reclaim follows -> unfilled, YET diag MUST still record retest_seen=True and hv_down_after_retest=True!
+    opens_u = opens.copy()
+    highs_u = highs.copy()
+    lows_u = lows.copy()
+    closes_u = closes.copy()
+    vols_u = vols.copy()
+    opens_u[3], highs_u[3], lows_u[3], closes_u[3] = 10.05, 10.10, 9.85, 9.90
+    vols_u[3] = 2500.0  # > 1.5 * pre20 (1500) and close (9.90) < open (10.05) while >= support_floor (9.80)
+    opens_u[4:], highs_u[4:], lows_u[4:], closes_u[4:] = 10.00, 10.05, 9.90, 9.95
+    st, payload, diag = _simulate_single_entry(
+        code_id, sidx, opens_u, highs_u, lows_u, closes_u, vols_u, amts, brk_levels, atr14, pre20,
+        0, reclaim_spec, horizon=3, profit_take=0.15, stop_loss=-0.15, return_diag=True,
+    )
+    assert st == "unfilled" and payload is None
+    assert diag["retest_seen"] is True
+    assert diag["hv_down_after_retest"] is True
+
+    # Malformed historical OHLC (open > high on 6 bars out of 14) must be excluded from ATR TR,
+    # leaving only 8/14 valid TRs (< ATR_MIN_PERIODS=10) -> ATR must be NaN (NOT polluted!).
+    n = 20
+    cid = np.zeros(n, dtype="int32")
+    si = np.arange(n, dtype="int64")
+    o_bad = np.full(n, 10.0)
+    h_bad = np.full(n, 10.5)
+    l_bad = np.full(n, 9.5)
+    c_bad = np.full(n, 10.1)
+    v_ok = np.full(n, 1000.0)
+    for k in range(6):
+        o_bad[k] = 12.0  # open > high -> invalid OHLC
+    atr_out, _ = _compute_causal_structural_arrays(cid, si, h_bad, l_bad, c_bad, v_ok, opens=o_bad)
+    assert np.isnan(atr_out[13]), f"Expected NaN ATR with only 8/14 valid OHLC bars, got {atr_out[13]}"
+    assert np.isfinite(atr_out[15]), "Once >=10/14 bars are valid OHLC, ATR should become finite"
+

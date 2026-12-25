@@ -113,7 +113,7 @@
     "board", "win_cov_20_status", "rule", "scope", "scope_note", "tier", "rv20_tier",
     "tr_status", "slice", "evaluation_scope", "score_version", "filter", "vr_mode",
     "config", "selector", "regime_filter", "regime_state", "pool_scope", "record_mode",
-    "rules_triggered", "fresh_rules", "hit_reason", "entry_status", "entry_timing", "tb_status",
+    "rules_triggered", "fresh_rules", "hit_reason", "entry_status", "entry_timing", "full_window_status", "tb_status",
     "source_tag", "exit_label", "breakout_mode", "regime_filter", "param", "value", "params_json",
     "xy_label", "liquidity_tier", "rule_desc", "best_liq1m_rule_desc",
   ]);

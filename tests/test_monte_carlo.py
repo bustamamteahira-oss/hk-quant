@@ -123,11 +123,12 @@ def test_run_monte_carlo_search_end_to_end(tmp_path: Path) -> None:
     assert res["bonferroni_z_bar"] == pytest.approx(round(expected_z, 4), abs=1e-3)
     assert res["bonferroni_method"] == "heuristic_two_sided_bonferroni_alpha_0.05"
     assert res["baseline_scope"] == "stage1_wide_300k_act8_stage2_matched_z_hkd_active_days_cooldown_deduped"
+    assert res["stage2_selection_baseline"] == "matched_z_hkd_active_days_cooldown_deduped"
     assert res["selection_scope"] == "train_val_only_holdout_clean"
     assert res["stage1_deduped"] is True
     assert res["strict_t1_only"] is True
     assert res["n_boot"] == 2000
-    assert res["t_stat_method"] == "overlap_adjusted_complement_se_heuristic"
+    assert res["t_stat_method"] == "stage1_overlap_complement_stage2_welch_matched_heuristic"
     assert res["ci_method"] == "paired_moving_block_bootstrap_exact_length"
     assert res["train_end_date"] < res["val_start_date"] <= res["val_end_date"] < res["test_start_date"]
 
@@ -137,15 +138,17 @@ def test_run_monte_carlo_search_end_to_end(tmp_path: Path) -> None:
     top_df = pd.read_csv(out_dir / "mc_top_strategies.csv")
     assert not top_df.empty
     assert {
-        "train_val_pos_splits", "test_boot_se", "test_ci_lo", "test_ci_hi",
-        "train_matched_baseline_gross", "test_matched_baseline_gross",
-        "test_matched_excess_gross", "test_matched_ci_lo", "test_matched_ci_hi",
+        "train_val_pos_splits", "wide_train_val_pos_splits", "wide_passes_mt_bar",
+        "test_boot_se", "test_ci_lo", "test_ci_hi", "test_ci_status",
+        "train_matched_baseline_gross", "train_matched_excess_gross",
+        "test_matched_baseline_gross", "test_matched_excess_gross",
+        "test_matched_ci_lo", "test_matched_ci_hi", "test_matched_ci_status",
     }.issubset(top_df.columns)
     tags = set(top_df["source_tag"])
     for a in ANCHOR_CONFIGS:
         assert a["anchor_name"] in tags
 
-    # Verify exact excess_gross = gross_mean - baseline_gross when valid.
+    # Verify exact excess_gross = gross_mean - baseline_gross for both wide and matched baselines when valid.
     tr_ok = top_df[top_df["train_n"] > 0]
     assert not tr_ok.empty
     np.testing.assert_allclose(
@@ -153,12 +156,19 @@ def test_run_monte_carlo_search_end_to_end(tmp_path: Path) -> None:
         (tr_ok["train_gross_mean"] - tr_ok["train_baseline_gross"]).to_numpy(),
         atol=1e-12,
     )
+    tr_mt_ok = tr_ok[tr_ok["train_matched_baseline_gross"].notna()]
+    if not tr_mt_ok.empty:
+        np.testing.assert_allclose(
+            tr_mt_ok["train_matched_excess_gross"].to_numpy(),
+            (tr_mt_ok["train_gross_mean"] - tr_mt_ok["train_matched_baseline_gross"]).to_numpy(),
+            atol=1e-12,
+        )
 
     meta = json.loads((out_dir / "mc_summary.json").read_text(encoding="utf-8"))
     assert meta["n_trials_total"] == 1200
 
 
-def test_paired_mbb_exact_length_truncation() -> None:
+def test_paired_mbb_exact_length_truncation_and_short_span_guard() -> None:
     from hkrocket.research.monte_carlo import _paired_moving_block_bootstrap_diff
 
     # n_d=25 is NOT divisible by block_len=10 (2*10 + 5): verify distribution matches explicit slice-to-n_d draws!
@@ -185,6 +195,14 @@ def test_paired_mbb_exact_length_truncation() -> None:
     assert abs(se - ref_se) < 0.003
     assert abs(lo - float(ref_lo)) < 0.01
     assert abs(hi - float(ref_hi)) < 0.01
+
+    # Short span (n_d <= block_len and n_d < 2 * block_len) must return NaN (never a zero-width CI).
+    for short_n in (8, 10, 19):
+        res_short = _paired_moving_block_bootstrap_diff(
+            s_sum[:short_n], s_cnt[:short_n], b_sum[:short_n], b_cnt[:short_n],
+            block_len=10, n_boot=200, seed=7,
+        )
+        assert all(np.isnan(v) for v in res_short), f"Expected all-NaN for n_d={short_n}, got {res_short}"
 
 
 def test_monte_carlo_cli_parser_and_run(tmp_path: Path) -> None:

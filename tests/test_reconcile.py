@@ -860,3 +860,40 @@ def test_reconcile_detects_corporate_action_boundary_from_qfq_factor_only(tmp_pa
         aud["trade_date"] = pd.to_datetime(aud["trade_date"]).dt.date
         assert aud.loc[aud["trade_date"] == d_change, "conflict_type"].iloc[0] == "corporate_action_boundary"
         assert aud.loc[aud["trade_date"] == d_noop, "conflict_type"].iloc[0] == "price_mismatch"
+
+
+def test_hkex_nominal_only_rejects_nonzero_row_volume_and_reconcile_rejects_out_of_horizon_date(tmp_path):
+    import pytest
+
+    from hkrocket.ingestion.reconcile import _is_hkex_nominal_only
+
+    # Row with volume=5000 and missing O/H/L must NOT be accepted as nominal-only even if official has odd_lot_volume>0.
+    row_nonzero_vol = {"open": None, "high": None, "low": None, "close": 1.25, "volume": 5000, "amount": 6250.0}
+    official_odd_only = {"volume": 0, "odd_lot_volume": 100}
+    assert _is_hkex_nominal_only(row_nonzero_vol, official=official_odd_only) is False
+
+    # Same row with volume=0 IS accepted as official odd-lot-only nominal row.
+    row_zero_vol = {"open": None, "high": None, "low": None, "close": 1.25, "volume": 0, "amount": 0.0}
+    assert _is_hkex_nominal_only(row_zero_vol, official=official_odd_only) is True
+
+    # Out-of-horizon date (2040-01-02) must fail closed in reconcile_bars instead of using Mon-Fri approximation.
+    settings = _settings(tmp_path)
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        store.save_universe(
+            pd.DataFrame({
+                "stock_code": ["00700"], "name": ["TENCENT"], "board": ["Main Board"],
+                "instrument_type": ["ordinary_candidate"], "board_lot": pd.Series([100], dtype="Int64"),
+                "currency": ["HKD"],
+            }),
+            date(2026, 12, 21), "hkex_securities_list", "current_survivors_backfill",
+        )
+        future_bar = pd.DataFrame([{
+            "stock_code": "00700", "trade_date": date(2040, 1, 2),
+            "open": 100.0, "high": 102.0, "low": 98.0, "close": 101.0,
+            "volume": 1000, "amount": 101000.0, "turnover_rate": 0.01,
+        }])
+        store.save_bars(future_bar, "tencent_finance", "raw", provider_used="tencent_finance", currency="HKD")
+
+    with pytest.raises(ValueError, match="outside authoritative"):
+        reconcile_bars(settings, stock_codes=["00700"], policy_version="policy_v2", build_canonical=True, report_tag="oob")
+

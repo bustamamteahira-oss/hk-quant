@@ -108,10 +108,10 @@ def _paired_moving_block_bootstrap_diff(
     n_d = len(strat_cnt_by_day)
     tot_s = float(strat_cnt_by_day.sum())
     tot_b = float(base_cnt_by_day.sum())
-    if n_d < 5 or tot_s < 2.0 or tot_b < 2.0:
+    bl = int(block_len)
+    if bl < 2 or n_d < 2 * bl or tot_s < 2.0 or tot_b < 2.0:
         return (np.nan, np.nan, np.nan, np.nan)
     point_diff = float(strat_sum_by_day.sum() / tot_s) - float(base_sum_by_day.sum() / tot_b)
-    bl = max(2, min(int(block_len), n_d))
     n_full = n_d // bl
     rem = n_d % bl
 
@@ -854,16 +854,32 @@ def run_monte_carlo_search(
             base_std=float(base_te_std[e_i]), base_n=int(base_te_n[e_i]),
         )
 
-        # Matched (z_hkd, active_days_min) cooldown-deduplicated baseline (Welch SE + paired MBB CI).
+        # Matched (z_hkd, active_days_min) cooldown-deduplicated baseline (Welch SE + exact-length paired MBB CI).
         mb = _get_matched_base_split(int(scfg["z_hkd"]), int(scfg["active_days_min"]), e_i)
         tr_mb_mean, va_mb_mean, te_mb_mean = mb["tr_mean"], mb["va_mean"], mb["te_mean"]
         tr_mexc = (tr_s["gross_mean"] - tr_mb_mean) if (np.isfinite(tr_s["gross_mean"]) and np.isfinite(tr_mb_mean)) else np.nan
         va_mexc = (va_s["gross_mean"] - va_mb_mean) if (np.isfinite(va_s["gross_mean"]) and np.isfinite(va_mb_mean)) else np.nan
         te_mexc = (te_s["gross_mean"] - te_mb_mean) if (np.isfinite(te_s["gross_mean"]) and np.isfinite(te_mb_mean)) else np.nan
 
-        # Exact-length paired circular moving-block bootstrap CI on Holdout Test excess vs wide & matched baselines.
+        # Welch two-sample SE on Train vs matched cooldown-deduplicated baseline (phase shifts -> NOT strict subset).
+        tr_mt_z = np.nan
+        if tr_s["n"] >= 2 and mb["tr_n"] >= 2 and np.isfinite(tr_mexc):
+            tr_vals_m = gret[tr_mask_e & np.isfinite(gret) & (oc > 0)].astype("float64")
+            tr_var_m = float(tr_vals_m.var(ddof=1)) if len(tr_vals_m) > 1 else np.nan
+            mb_var_m = (float(mb["tr_std"]) ** 2) if np.isfinite(mb["tr_std"]) else np.nan
+            if np.isfinite(tr_var_m) and np.isfinite(mb_var_m):
+                se_m = math.sqrt(max(0.0, tr_var_m) / float(tr_s["n"]) + max(0.0, mb_var_m) / float(mb["tr_n"]))
+                tr_mt_z = float(tr_mexc / se_m) if se_m > 1e-12 else np.nan
+
+        # Exact-length paired circular moving-block bootstrap CI (requires >= 2 full blocks of declared block_len).
         ecfg = exit_grid[e_i]
-        if n_te_days >= 5:
+        bl_h = max(5, int(ecfg["horizon"]))
+        if n_te_days < 2 * bl_h:
+            te_boot_se = te_boot_z = te_ci_lo = te_ci_hi = np.nan
+            te_mboot_se = te_mboot_z = te_mci_lo = te_mci_hi = np.nan
+            test_ci_status = "insufficient_test_span"
+            test_mci_status = "insufficient_test_span"
+        else:
             b_pair = te_base_by_exit.get(e_i)
             if b_pair is None:
                 bm = te_ok_mat[:, e_i] & (te_day_id_elig >= 0) & np.isfinite(gret)
@@ -881,22 +897,22 @@ def run_monte_carlo_search(
             s_cnt_d = np.bincount(sd, minlength=n_te_days).astype("float64")
             te_boot_se, te_boot_z, te_ci_lo, te_ci_hi = _paired_moving_block_bootstrap_diff(
                 s_sum_d, s_cnt_d, b_pair[0], b_pair[1],
-                block_len=max(5, int(ecfg["horizon"])),
+                block_len=bl_h,
                 n_boot=n_boot,
                 seed=seed,
             )
+            test_ci_status = "ok" if (np.isfinite(te_ci_lo) and np.isfinite(te_ci_hi)) else "insufficient_signals"
             if mb["te_day_sum"] is not None and mb["te_day_cnt"] is not None:
                 te_mboot_se, te_mboot_z, te_mci_lo, te_mci_hi = _paired_moving_block_bootstrap_diff(
                     s_sum_d, s_cnt_d, mb["te_day_sum"], mb["te_day_cnt"],
-                    block_len=max(5, int(ecfg["horizon"])),
+                    block_len=bl_h,
                     n_boot=n_boot,
                     seed=seed,
                 )
+                test_mci_status = "ok" if (np.isfinite(te_mci_lo) and np.isfinite(te_mci_hi)) else "insufficient_signals"
             else:
                 te_mboot_se = te_mboot_z = te_mci_lo = te_mci_hi = np.nan
-        else:
-            te_boot_se = te_boot_z = te_ci_lo = te_ci_hi = np.nan
-            te_mboot_se = te_mboot_z = te_mci_lo = te_mci_hi = np.nan
+                test_mci_status = "insufficient_signals"
 
         # Yearly consistency across all valid purged/complete rows (post-hoc descriptive).
         all_ok = dedup_elig & (tr_ok_mat[:, e_i] | va_ok_mat[:, e_i] | te_ok_mat[:, e_i])
@@ -911,12 +927,19 @@ def run_monte_carlo_search(
                 if float(rv.mean()) > 0.0:
                     yr_pos += 1
 
-        tv_pos = (
+        # Unified Stage 2 selection criterion: MATCHED (z_hkd, active_days_min) cooldown-deduplicated baseline!
+        # Wide-baseline flags are retained separately for reference.
+        wide_tv_pos = (
             np.isfinite(tr_s["excess_gross"]) and tr_s["excess_gross"] > 0
             and np.isfinite(va_s["excess_gross"]) and va_s["excess_gross"] > 0
         )
-        all_pos = bool(tv_pos and np.isfinite(te_s["excess_gross"]) and te_s["excess_gross"] > 0)
-        passes_mt = bool(np.isfinite(tr_s["t_stat_excess"]) and tr_s["t_stat_excess"] >= mt_bar)
+        wide_passes_mt = bool(np.isfinite(tr_s["t_stat_excess"]) and tr_s["t_stat_excess"] >= mt_bar)
+        tv_pos = (
+            np.isfinite(tr_mexc) and tr_mexc > 0
+            and np.isfinite(va_mexc) and va_mexc > 0
+        )
+        all_pos = bool(tv_pos and np.isfinite(te_mexc) and te_mexc > 0)
+        passes_mt = bool(np.isfinite(tr_mt_z) and tr_mt_z >= mt_bar)
         retention = (
             float(te_s["gross_mean"] / tr_s["gross_mean"])
             if (np.isfinite(tr_s["gross_mean"]) and tr_s["gross_mean"] > 0.001 and np.isfinite(te_s["gross_mean"]))
@@ -953,6 +976,9 @@ def run_monte_carlo_search(
             "train_u_over_ul": tr_s["u_over_ul"],
             "train_timeout_rate": tr_s["timeout_rate"],
             "train_t_stat_excess": tr_s["t_stat_excess"],
+            "train_matched_t_stat_excess": tr_mt_z,
+            "wide_train_val_pos_splits": bool(wide_tv_pos),
+            "wide_passes_mt_bar": wide_passes_mt,
             "passes_mt_bar": passes_mt,
             "val_n": va_s["n"],
             "val_gross_mean": va_s["gross_mean"],
@@ -973,10 +999,12 @@ def run_monte_carlo_search(
             "test_boot_z": te_boot_z,
             "test_ci_lo": te_ci_lo,
             "test_ci_hi": te_ci_hi,
+            "test_ci_status": test_ci_status,
             "test_matched_boot_se": te_mboot_se,
             "test_matched_boot_z": te_mboot_z,
             "test_matched_ci_lo": te_mci_lo,
             "test_matched_ci_hi": te_mci_hi,
+            "test_matched_ci_status": test_mci_status,
             "test_u_over_ul": te_s["u_over_ul"],
             "test_timeout_rate": te_s["timeout_rate"],
             "all_pos_splits": bool(all_pos),
@@ -986,18 +1014,17 @@ def run_monte_carlo_search(
             "params_json": cache_key,
         })
 
-    # Sort STRICTLY on Train+Val (zero Test-set leakage!).
+    # Sort STRICTLY on Train+Val matched baseline metrics (zero Test-set leakage!).
     top_df = pd.DataFrame(top_rows)
     if not top_df.empty:
         top_df = top_df.sort_values(
-            ["source_tag", "train_val_pos_splits", "passes_mt_bar", "val_excess_gross", "train_t_stat_excess"],
+            ["source_tag", "train_val_pos_splits", "passes_mt_bar", "val_matched_excess_gross", "train_matched_t_stat_excess"],
             ascending=[True, False, False, False, False],
             na_position="last",
         ).reset_index(drop=True)
     top_csv = out_dir / "mc_top_strategies.csv"
     top_df.to_csv(top_csv, index=False)
 
-    # Exit frontier across all screened signals.
     frontier_rows: list[dict[str, Any]] = []
     for e_i, ecfg in enumerate(exit_grid):
         cnt = int(exit_cnt[e_i])
@@ -1018,7 +1045,6 @@ def run_monte_carlo_search(
     frontier_csv = out_dir / "mc_exit_frontier.csv"
     frontier_df.to_csv(frontier_csv, index=False)
 
-    # Parameter marginal lift importance across all signals.
     imp_rows: list[dict[str, Any]] = []
     for (param_name, param_val), (cnt, sum_exc, pos_cnt) in param_stats.items():
         if cnt <= 0:
@@ -1039,7 +1065,7 @@ def run_monte_carlo_search(
     if not top_df.empty:
         mc_rob_mask = (top_df["source_tag"] == "mc_discovered") & top_df["train_val_pos_splits"] & top_df["passes_mt_bar"]
         n_robust = int(mc_rob_mask.sum())
-        n_robust_test_pos = int((mc_rob_mask & top_df["test_excess_gross"].gt(0)).sum())
+        n_robust_test_pos = int((mc_rob_mask & top_df["test_matched_excess_gross"].gt(0)).sum())
     else:
         n_robust = 0
         n_robust_test_pos = 0
@@ -1060,11 +1086,12 @@ def run_monte_carlo_search(
         "bonferroni_z_bar": round(mt_bar, 4),
         "bonferroni_method": "heuristic_two_sided_bonferroni_alpha_0.05",
         "baseline_scope": "stage1_wide_300k_act8_stage2_matched_z_hkd_active_days_cooldown_deduped",
+        "stage2_selection_baseline": "matched_z_hkd_active_days_cooldown_deduped",
         "selection_scope": "train_val_only_holdout_clean",
         "stage1_deduped": True,
         "strict_t1_only": bool(strict_t1_only),
         "delayed_resume_excluded_count": int(delayed_resume_cnt) if strict_t1_only else 0,
-        "t_stat_method": "overlap_adjusted_complement_se_heuristic",
+        "t_stat_method": "stage1_overlap_complement_stage2_welch_matched_heuristic",
         "ci_method": "paired_moving_block_bootstrap_exact_length",
         "n_boot": int(n_boot),
         "min_train_signals": int(min_train_signals),
@@ -1095,13 +1122,13 @@ def run_monte_carlo_search(
         f"- 搜索规模：**{n_s:,}** 组因果入场（**第一阶段已去重**） × **{n_e}** 组障碍退出 = **{n_trials_total:,}** 组理论组合（训练集满足 `≥{min_train_signals}` 样本实际评估：**{n_trials_evaluated:,}** 组）",
         f"- 入场口径：`strict_t1_only={bool(strict_t1_only)}`（排除延迟复牌入场：`{summary['delayed_resume_excluded_count']:,}` 行）",
         f"- 时间切分（严格净化 Purge + **仅用 Train/Val 排序选优**）：训练截止 `{train_end}` | 验证 `{val_start} ~ {val_end}` | 留出测试 `{test_start}+`",
-        f"- 基准与启发式初筛：Stage 1 宽基准（`≥30万 & active≥8`）+ 重叠修正补集 SE + 双侧 Bonferroni (`α=0.05`) `z ≥ {mt_bar:.2f}`（**非形式化 FWER=5% 保证**）；Stage 2 额外报告**同 `(z_hkd, active_days_min)` 且同冷却去重**的匹配基准与**精确长度配对区块 Bootstrap 95% CI**（`n_boot={n_boot}`） | Train/Val 双正且过门槛：**{n_robust}** 组（其中测试段正超额：**{n_robust_test_pos}** 组）",
-        "- 口径警示：所有收益均为**纯毛收益（不含佣金/印花税/滑点，存在退市幸存者偏差）**；宽基准超额包含流动性/活跃度差异，请优先对照 `test_matched_excess_gross` 与 `test_matched_ci_lo/hi`；任何发现均需锁定参数后进入 `live_recorded` 前向验证。",
+        f"- 基准与筛选：Stage 1 宽基准（`≥30万 & active≥8`）+ 重叠修正补集 SE；**Stage 2 筛选、排序与 `robust_discovered_count` 已统一基于同 `(z_hkd, active_days_min)` 且同冷却去重的匹配基准**（训练集 Welch 两样本 SE、`z ≥ {mt_bar:.2f}` 双侧 Bonferroni 启发式门槛，非形式化 FWER=5% 保证）；宽基准列保留作对照；测试段提供精确长度配对区块 Bootstrap 95% CI（`n_boot={n_boot}`，要求测试日期数 `≥ 2×block_len` 否则记 `insufficient_test_span`） | Train/Val 匹配双正且过门槛：**{n_robust}** 组（其中测试段匹配超额 > 0：**{n_robust_test_pos}** 组）",
+        "- 口径警示：所有收益均为**纯毛收益（不含佣金/印花税/滑点，存在退市幸存者偏差）**；宽基准超额包含流动性/活跃度差异，决策请优先对照 `train/val/test_matched_excess_gross` 与 `test_matched_ci_lo/hi`；任何发现均需锁定参数后进入 `live_recorded` 前向验证。",
         "",
         "## 与锚点策略对照 & Top 稳健发现",
         "",
-        "| 标签 | 退出障碍 | 关键入场条件 | 训练n/宽超额 | 验证n/宽超额 | 测试n/宽超额 | 匹配超额(测试) | 测试毛均 | 过门槛 |",
-        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |",
+        "| 标签 | 退出障碍 | 关键入场条件 | 训练n/匹配超额 | 验证n/匹配超额 | 测试n/匹配超额 | 宽超额(测试对照) | 测试毛均 | CI状态 | 过门槛 |",
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |",
     ]
     if not top_df.empty:
         anchors_df = top_df[top_df["source_tag"] != "mc_discovered"]
@@ -1114,11 +1141,12 @@ def run_monte_carlo_search(
             )
             md.append(
                 f"| `{r['source_tag']}` | `{r['exit_label']}` | `{cond}` "
-                f"| {int(r['train_n'])}/{_fp(r['train_excess_gross'], True)} "
-                f"| {int(r['val_n'])}/{_fp(r['val_excess_gross'], True)} "
-                f"| {int(r['test_n'])}/{_fp(r['test_excess_gross'], True)} "
-                f"| {_fp(r['test_matched_excess_gross'], True)} "
+                f"| {int(r['train_n'])}/{_fp(r['train_matched_excess_gross'], True)} "
+                f"| {int(r['val_n'])}/{_fp(r['val_matched_excess_gross'], True)} "
+                f"| {int(r['test_n'])}/{_fp(r['test_matched_excess_gross'], True)} "
+                f"| {_fp(r['test_excess_gross'], True)} "
                 f"| {_fp(r['test_gross_mean'], True)} "
+                f"| `{r.get('test_matched_ci_status', '—')}` "
                 f"| {'✅' if bool(r['passes_mt_bar']) else '—'} |"
             )
     report_md = out_dir / "mc_report.md"

@@ -189,7 +189,7 @@ def sync_hkex_quotations(
     try:
         with DuckDBStore(settings.db_path, settings.raw_dir) as store:
             if sessions:
-                store.save_trading_calendar(calendar.build_calendar_frame(start_date, end_date))
+                store.save_trading_calendar(calendar.build_calendar_frame(start_date, end_date, allow_approx=False))
             for session_date in sessions:
                 for board in boards:
                     done_tasks += 1
@@ -341,7 +341,7 @@ def _is_near_action(
 ) -> bool:
     for ex_date in action_dates:
         if abs((trade_date - ex_date).days) <= window_days:
-            if abs(calendar.session_distance(ex_date, trade_date)) <= 2:
+            if abs(calendar.session_distance(ex_date, trade_date, allow_approx=False)) <= 2:
                 return True
     return False
 
@@ -387,7 +387,7 @@ def _is_hkex_nominal_only(row: dict, official: dict | None = None) -> bool:
     amt = _safe_float(row.get("amount"))
     if vol is not None and vol == 0 and (amt is None or amt == 0.0):
         return True
-    if official is not None:
+    if official is not None and (vol is None or vol == 0):
         off_vol = _safe_float(official.get("volume"))
         off_odd = _safe_float(official.get("odd_lot_volume"))
         if (off_vol is None or off_vol == 0) and (off_odd is not None and off_odd > 0):
@@ -472,7 +472,7 @@ def reconcile_bars(
         pbars["trade_date"] = pd.to_datetime(pbars["trade_date"]).dt.date
         codes_present = sorted(pbars["stock_code"].unique().tolist())
         min_d, max_d = pbars["trade_date"].min(), pbars["trade_date"].max()
-        store.save_trading_calendar(calendar.build_calendar_frame(min_d, max_d))
+        store.save_trading_calendar(calendar.build_calendar_frame(min_d, max_d, allow_approx=False))
 
         # When reconciling the entire database (requested_codes is None), avoid building
         # a 17k-parameter IN list against metadata tables; load them directly.
@@ -576,7 +576,7 @@ def reconcile_bars(
             )
             if currency_conflict:
                 skipped_non_hkd += 1
-            is_session = calendar.is_session(tdate)
+            is_session = calendar.is_session(tdate, allow_approx=False)
             if not is_session:
                 skipped_non_session += 1
             board_lot = board_lot_map.get(code, 0)

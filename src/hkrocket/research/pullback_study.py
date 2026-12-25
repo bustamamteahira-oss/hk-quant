@@ -25,8 +25,12 @@ from .surge_study import (
 
 LOG = logging.getLogger(__name__)
 
-PULLBACK_SCHEMA_VERSION = "pullback_study_v2_1_reclaim_strict"
+PULLBACK_SCHEMA_VERSION = "pullback_study_v2_2_reclaim_audited"
 MAX_WAIT_COHORT = 8
+ATR_WINDOW = 14
+ATR_MIN_PERIODS = 10
+VOL20_WINDOW = 20
+VOL20_MIN_PERIODS = 15
 
 _CANCEL_STATUSES = (
     "cancelled_support_break",
@@ -65,7 +69,7 @@ DEFAULT_ENTRY_MODES: tuple[EntryModeSpec, ...] = (
     EntryModeSpec("A_chase_t1_open", "A·次日开盘追入(基准)", "chase_open", max_wait=1),
     EntryModeSpec("B_retest_limit_cons", "B·回踩突破位限价(保守·假设成交区间)", "limit_retest", fill_scenario="conservative"),
     EntryModeSpec("B_retest_limit_base", "B·回踩突破位限价(基准·假设成交区间)", "limit_retest", fill_scenario="base"),
-    EntryModeSpec("B_retest_limit_opt", "B·回踩突破位限价(乐观·假设成交区间)", "limit_retest", fill_scenario="optimistic"),
+    EntryModeSpec("B_retest_limit_opt", "B·回踩突破位限价(乐观·接近限价代理成交，非实际限价成交率)", "limit_retest", fill_scenario="optimistic"),
     EntryModeSpec("C_dryup_reclaim_fixed", "C·缩量回踩+收复确认+次日开盘(固定止损)", "dryup_reclaim", structural_stop=False),
     EntryModeSpec("C_dryup_reclaim_struct", "C·缩量回踩+收复确认+次日开盘(结构止损)", "dryup_reclaim", structural_stop=True),
     EntryModeSpec("D_dryup_no_confirm", "D·缩量回踩未确认+次日开盘(消融对照)", "dryup_no_confirm"),
@@ -90,6 +94,14 @@ def _bar_valid_tradable(o: float, h: float, low: float, c: float, v: float) -> b
     )
 
 
+def _ohlc_valid_positive(o: float, h: float, low: float, c: float) -> bool:
+    return (
+        np.isfinite(o) and np.isfinite(h) and np.isfinite(low) and np.isfinite(c)
+        and o > 0.0 and h > 0.0 and low > 0.0 and c > 0.0
+        and h >= low and h >= max(o, c) and low <= min(o, c)
+    )
+
+
 def _compute_causal_structural_arrays(
     code_id: np.ndarray,
     sidx: np.ndarray,
@@ -97,21 +109,38 @@ def _compute_causal_structural_arrays(
     lows: np.ndarray,
     closes: np.ndarray,
     vols: np.ndarray,
+    opens: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Compute strictly causal ``atr_14`` (through day t) and ``vol_mean_20_prev`` (t-20..t-1)."""
+    """Compute strictly causal ``atr_14`` (min 10/14 valid OHLC TRs) and ``vol_mean_20_prev`` (min 15/20 positive vols)."""
     n = len(code_id)
     atr14 = np.full(n, np.nan, dtype="float64")
     vol_ma20_prev = np.full(n, np.nan, dtype="float64")
     tr = np.full(n, np.nan, dtype="float64")
     for i in range(n):
-        if np.isfinite(highs[i]) and np.isfinite(lows[i]) and highs[i] >= lows[i]:
-            if i > 0 and code_id[i - 1] == code_id[i] and sidx[i] == sidx[i - 1] + 1 and np.isfinite(closes[i - 1]) and closes[i - 1] > 0:
+        if opens is not None:
+            ok_cur = _ohlc_valid_positive(float(opens[i]), float(highs[i]), float(lows[i]), float(closes[i]))
+        else:
+            ok_cur = np.isfinite(highs[i]) and np.isfinite(lows[i]) and np.isfinite(closes[i]) and lows[i] > 0 and highs[i] >= lows[i] and lows[i] <= closes[i] <= highs[i]
+        if ok_cur:
+            prev_ok = (
+                i > 0 and code_id[i - 1] == code_id[i] and sidx[i] == sidx[i - 1] + 1
+                and (
+                    _ohlc_valid_positive(float(opens[i - 1]), float(highs[i - 1]), float(lows[i - 1]), float(closes[i - 1]))
+                    if opens is not None
+                    else (
+                        np.isfinite(highs[i - 1]) and np.isfinite(lows[i - 1]) and np.isfinite(closes[i - 1])
+                        and lows[i - 1] > 0 and highs[i - 1] >= lows[i - 1] and lows[i - 1] <= closes[i - 1] <= highs[i - 1]
+                    )
+                )
+            )
+            if prev_ok:
                 pc = closes[i - 1]
                 tr[i] = max(highs[i] - lows[i], abs(highs[i] - pc), abs(lows[i] - pc))
             else:
                 tr[i] = highs[i] - lows[i]
 
-    s = pd.DataFrame({"c": code_id, "s": sidx, "tr": tr, "v": vols})
+    clean_vols = np.where(np.isfinite(vols) & (vols >= 0.0), vols, np.nan)
+    s = pd.DataFrame({"c": code_id, "s": sidx, "tr": tr, "v": clean_vols})
     for _, grp in s.groupby("c", sort=False):
         idx = grp.index.to_numpy()
         g_s = grp["s"].to_numpy(dtype="int64")
@@ -120,12 +149,12 @@ def _compute_causal_structural_arrays(
         tr_ser = pd.Series(g_tr)
         v_ser = pd.Series(g_v)
         s_ser = pd.Series(g_s)
-        atr_vals = tr_ser.rolling(14, min_periods=10).mean().to_numpy(dtype="float64")
-        atr_ok = (s_ser - s_ser.shift(13)).to_numpy(dtype="float64") == 13.0
+        atr_vals = tr_ser.rolling(ATR_WINDOW, min_periods=ATR_MIN_PERIODS).mean().to_numpy(dtype="float64")
+        atr_ok = (s_ser - s_ser.shift(ATR_WINDOW - 1)).to_numpy(dtype="float64") == float(ATR_WINDOW - 1)
         atr14[idx] = np.where(atr_ok, atr_vals, np.nan)
 
-        v_prev = v_ser.shift(1).rolling(20, min_periods=15).mean().to_numpy(dtype="float64")
-        v_ok = (s_ser - s_ser.shift(20)).to_numpy(dtype="float64") == 20.0
+        v_prev = v_ser.shift(1).rolling(VOL20_WINDOW, min_periods=VOL20_MIN_PERIODS).mean().to_numpy(dtype="float64")
+        v_ok = (s_ser - s_ser.shift(VOL20_WINDOW)).to_numpy(dtype="float64") == float(VOL20_WINDOW)
         vol_ma20_prev[idx] = np.where(v_ok, v_prev, np.nan)
     return atr14, vol_ma20_prev
 
@@ -211,40 +240,37 @@ def _simulate_single_entry(
     horizon: int,
     profit_take: float,
     stop_loss: float,
-) -> tuple[str, dict[str, float] | None]:
+    return_diag: bool = False,
+) -> tuple[Any, ...]:
     """Simulate one causal entry + forward triple barrier with STRICT exit-truncated MAE/MFE.
 
-    Fail-closed contract:
-    - Missing breakout level or ATR -> ``"insufficient_structure_reference"`` (never fabricated).
-    - Missing pre-20d volume mean (for dry-up modes) -> ``"insufficient_volume_reference"``.
-    - Missing retest-day amount (for dry-up modes) -> ``"insufficient_amount_data"``.
-    - Reclaim next-day open gaps > ``max_confirm_gap`` -> ``"cancelled_chase_gap"``;
-      < ``support_floor`` -> ``"cancelled_gap_below_support"``;
-      < ``brk_lvl`` -> ``"cancelled_lost_reclaim_open"``.
-    - ``structural_stop=True`` never silently falls back to wide fixed SL when stop is too tight or invalid.
-    - ``D_dryup_no_confirm`` executes at next session open (eliminating same-day close look-ahead).
-    - Intraday barrier exit bars NEVER pollute ``mfe_until_exit`` / ``mae_until_exit`` with unprovable bar H/L.
+    When ``return_diag=True``, returns ``(status, fill_result_or_none, diag_dict)`` so cohort-level
+    diagnostics like ``retest_seen`` and ``hv_down_after_retest`` cover unfilled/cancelled signals too.
     """
+    diag: dict[str, Any] = {"retest_seen": False, "hv_down_after_retest": False}
+
+    def _ret(status: str, payload: dict[str, Any] | None = None) -> tuple[Any, ...]:
+        return (status, payload, diag) if return_diag else (status, payload)
+
     n_tot = len(code_id)
     sig_c = int(code_id[sig_pos])
     sig_s = int(sidx[sig_pos])
     sig_close = float(closes[sig_pos])
     sig_vol = float(vols[sig_pos])
     if not (np.isfinite(sig_close) and sig_close > 0.0 and np.isfinite(sig_vol) and sig_vol > 0.0):
-        return "gap_or_bad", None
+        return _ret("gap_or_bad")
 
-    # Fail closed on missing structural reference for all pullback/control modes (except pure chase_open).
     raw_brk = float(brk_levels[sig_pos]) if np.isfinite(brk_levels[sig_pos]) else np.nan
     raw_atr = float(atr14_arr[sig_pos]) if np.isfinite(atr14_arr[sig_pos]) else np.nan
     if spec.kind != "chase_open":
         if not (np.isfinite(raw_brk) and raw_brk > 0.0 and np.isfinite(raw_atr) and raw_atr > 0.0):
-            return "insufficient_structure_reference", None
+            return _ret("insufficient_structure_reference")
     brk_lvl = raw_brk
     atr = raw_atr
 
     pre_vol20 = float(vol_ma20_prev_arr[sig_pos]) if np.isfinite(vol_ma20_prev_arr[sig_pos]) and vol_ma20_prev_arr[sig_pos] > 0 else np.nan
     if spec.kind in ("dryup_reclaim", "dryup_no_confirm") and not (np.isfinite(pre_vol20) and pre_vol20 > 0.0):
-        return "insufficient_volume_reference", None
+        return _ret("insufficient_volume_reference")
 
     tol = spec.support_atr_mult * atr if np.isfinite(atr) else np.nan
     support_floor = (brk_lvl - tol) if (np.isfinite(brk_lvl) and np.isfinite(tol)) else np.nan
@@ -258,36 +284,37 @@ def _simulate_single_entry(
     pb_vol_vs_sig = np.nan
     pb_vol_vs_pre20 = np.nan
     entry_gap_after_confirm = np.nan
-    hv_down_after_retest = False
     max_w = max(1, int(spec.max_wait))
 
     if spec.kind == "chase_open":
         p = sig_pos + 1
         if p >= n_tot or int(code_id[p]) != sig_c or int(sidx[p]) != sig_s + 1:
-            return "gap_or_bad", None
+            return _ret("gap_or_bad")
         if not _bar_valid_tradable(opens[p], highs[p], lows[p], closes[p], vols[p]):
-            return "gap_or_bad", None
+            return _ret("gap_or_bad")
         fill_pos = p
         fill_px = float(opens[p])
         wait_s = 1
         entry_gap_after_confirm = float(opens[p] / sig_close - 1.0)
     elif spec.kind == "limit_retest":
-        # Passive assumed-fill sensitivity scenarios around breakout level (NOT guaranteed real fills!).
+        # Passive assumed-fill sensitivity proxy around breakout level (NOT guaranteed real fills!).
+        # Note: in "optimistic" mode trig_px = limit_px * 1.005 (> limit_px) — an optimistic near-limit
+        # proxy assumption, NOT a literal limit-order touch trigger.
         limit_px = brk_lvl * 1.005
         trig_mult = 0.995 if spec.fill_scenario == "conservative" else (1.005 if spec.fill_scenario == "optimistic" else 1.000)
         trig_px = limit_px * trig_mult
         for w in range(1, max_w + 1):
             p = sig_pos + w
             if p >= n_tot or int(code_id[p]) != sig_c or int(sidx[p]) != sig_s + w:
-                return "gap_or_bad", None
+                return _ret("gap_or_bad")
             if not _bar_valid_tradable(opens[p], highs[p], lows[p], closes[p], vols[p]):
-                return "gap_or_bad", None
+                return _ret("gap_or_bad")
             if closes[p] < support_floor:
-                return "cancelled_support_break", None
+                return _ret("cancelled_support_break")
             if lows[p] <= trig_px:
                 fill_px = float(min(opens[p], limit_px))
                 if fill_px < support_floor:
-                    return "cancelled_gap_below_support", None
+                    return _ret("cancelled_gap_below_support")
                 fill_pos = p
                 wait_s = w
                 pb_low = float(lows[p])
@@ -296,19 +323,18 @@ def _simulate_single_entry(
                 pb_vol_vs_pre20 = float(vols[p] / pre_vol20) if np.isfinite(pre_vol20) else np.nan
                 break
         if fill_pos < 0:
-            return "unfilled", None
+            return _ret("unfilled")
     elif spec.kind in ("dryup_reclaim", "dryup_no_confirm"):
         retest_pos = -1
         retest_vol = np.nan
         for w in range(1, max_w + 1):
             p = sig_pos + w
             if p >= n_tot or int(code_id[p]) != sig_c or int(sidx[p]) != sig_s + w:
-                return "gap_or_bad", None
+                return _ret("gap_or_bad")
             if not _bar_valid_tradable(opens[p], highs[p], lows[p], closes[p], vols[p]):
-                return "gap_or_bad", None
-            # Hard invalidation: decisive close below breakout support cancels setup immediately!
+                return _ret("gap_or_bad")
             if closes[p] < support_floor:
-                return "cancelled_support_break", None
+                return _ret("cancelled_support_break")
 
             depth_p = float((sig_close - lows[p]) / sig_close)
             in_zone = (lows[p] <= support_zone_top) and (depth_p >= spec.min_pullback_depth)
@@ -318,27 +344,27 @@ def _simulate_single_entry(
             if retest_pos < 0:
                 if in_zone and dry_vs_sig and dry_vs_pre20:
                     if not np.isfinite(amts[p]):
-                        return "insufficient_amount_data", None
+                        return _ret("insufficient_amount_data")
                     if amts[p] < spec.min_retest_amount:
                         continue
                     retest_pos = p
+                    diag["retest_seen"] = True
                     retest_vol = float(vols[p])
                     pb_low = float(lows[p])
                     pb_depth = depth_p
                     pb_vol_vs_sig = float(vols[p] / sig_vol)
                     pb_vol_vs_pre20 = float(vols[p] / pre_vol20)
                     if spec.kind == "dryup_no_confirm":
-                        # Next-session open execution (NO same-day close look-ahead!).
                         nxt = p + 1
                         if nxt >= n_tot or int(code_id[nxt]) != sig_c or int(sidx[nxt]) != int(sidx[p]) + 1:
-                            return "gap_or_bad", None
+                            return _ret("gap_or_bad")
                         if not _bar_valid_tradable(opens[nxt], highs[nxt], lows[nxt], closes[nxt], vols[nxt]):
-                            return "gap_or_bad", None
+                            return _ret("gap_or_bad")
                         gap_ret = float(opens[nxt] / closes[p] - 1.0)
                         if gap_ret > spec.max_confirm_gap:
-                            return "cancelled_chase_gap", None
+                            return _ret("cancelled_chase_gap")
                         if opens[nxt] < support_floor:
-                            return "cancelled_gap_below_support", None
+                            return _ret("cancelled_gap_below_support")
                         fill_pos = nxt
                         fill_px = float(opens[nxt])
                         wait_s = w + 1
@@ -354,40 +380,38 @@ def _simulate_single_entry(
                 if broke_prev_high and reclaimed_lvl and mild_vol:
                     nxt = p + 1
                     if nxt >= n_tot or int(code_id[nxt]) != sig_c or int(sidx[nxt]) != int(sidx[p]) + 1:
-                        return "gap_or_bad", None
+                        return _ret("gap_or_bad")
                     if not _bar_valid_tradable(opens[nxt], highs[nxt], lows[nxt], closes[nxt], vols[nxt]):
-                        return "gap_or_bad", None
+                        return _ret("gap_or_bad")
                     gap_ret = float(opens[nxt] / closes[p] - 1.0)
                     if gap_ret > spec.max_confirm_gap:
-                        return "cancelled_chase_gap", None
+                        return _ret("cancelled_chase_gap")
                     if opens[nxt] < support_floor:
-                        return "cancelled_gap_below_support", None
+                        return _ret("cancelled_gap_below_support")
                     if opens[nxt] < brk_lvl:
-                        return "cancelled_lost_reclaim_open", None
+                        return _ret("cancelled_lost_reclaim_open")
                     fill_pos = nxt
                     fill_px = float(opens[nxt])
                     wait_s = w + 1
                     entry_gap_after_confirm = gap_ret
                     break
-                # Track post-retest high-volume down bars that did not break support.
                 if (not dry_vs_sig or not dry_vs_pre20) and closes[p] < closes[p - 1]:
-                    hv_down_after_retest = True
+                    diag["hv_down_after_retest"] = True
         if fill_pos < 0:
-            return "unfilled", None
+            return _ret("unfilled")
     elif spec.kind == "failed_retest":
-        # Counterexample control: enter next open ONLY when support breaks decisively (knife-catching cost).
         for w in range(1, max_w + 1):
             p = sig_pos + w
             if p >= n_tot or int(code_id[p]) != sig_c or int(sidx[p]) != sig_s + w:
-                return "gap_or_bad", None
+                return _ret("gap_or_bad")
             if not _bar_valid_tradable(opens[p], highs[p], lows[p], closes[p], vols[p]):
-                return "gap_or_bad", None
+                return _ret("gap_or_bad")
             if closes[p] < support_floor:
                 nxt = p + 1
                 if nxt >= n_tot or int(code_id[nxt]) != sig_c or int(sidx[nxt]) != int(sidx[p]) + 1:
-                    return "gap_or_bad", None
+                    return _ret("gap_or_bad")
                 if not _bar_valid_tradable(opens[nxt], highs[nxt], lows[nxt], closes[nxt], vols[nxt]):
-                    return "gap_or_bad", None
+                    return _ret("gap_or_bad")
                 fill_pos = nxt
                 fill_px = float(opens[nxt])
                 wait_s = w + 1
@@ -395,32 +419,28 @@ def _simulate_single_entry(
                 pb_depth = float((sig_close - lows[p]) / sig_close)
                 break
         if fill_pos < 0:
-            return "unfilled", None
+            return _ret("unfilled")
     else:
         raise ValueError(f"Unknown entry mode kind: {spec.kind}")
 
     if not (np.isfinite(fill_px) and fill_px > 0.0):
-        return "gap_or_bad", None
+        return _ret("gap_or_bad")
 
-    # Effective stop-loss: structural mode NEVER silently widens back to fixed SL when stop is invalid/too tight!
     eff_sl = float(stop_loss)
     if spec.structural_stop:
         if not (np.isfinite(pb_low) and pb_low > 0.0 and np.isfinite(atr) and atr > 0.0):
-            return "cancelled_invalid_struct_stop", None
+            return _ret("cancelled_invalid_struct_stop")
         struct_px = pb_low - 0.5 * atr
         struct_sl = struct_px / fill_px - 1.0
         if not np.isfinite(struct_sl) or struct_sl >= 0.0:
-            return "cancelled_invalid_struct_stop", None
+            return _ret("cancelled_invalid_struct_stop")
         if struct_sl > -float(spec.min_struct_sl_pct):
-            return "cancelled_struct_stop_too_tight", None
+            return _ret("cancelled_struct_stop_too_tight")
         eff_sl = max(float(stop_loss), float(struct_sl))
 
     upper = fill_px * (1.0 + profit_take)
     lower = fill_px * (1.0 + eff_sl)
 
-    # Forward barrier window (strictly contiguous, positive-volume XHKG sessions).
-    # - A / C / D / E enter at OPEN of fill_pos -> [fill_pos, fill_pos+horizon-1]
-    # - B (limit_retest) enters intraday on fill_pos -> conservative stop check on fill_pos (NO upside!), then [fill_pos+1, fill_pos+horizon]
     enters_at_open = spec.kind in ("chase_open", "dryup_reclaim", "dryup_no_confirm", "failed_retest")
     start_offset = 0 if enters_at_open else 1
     end_offset = start_offset + horizon - 1
@@ -430,7 +450,7 @@ def _simulate_single_entry(
         or int(code_id[last_needed_pos]) != sig_c
         or int(sidx[last_needed_pos]) != int(sidx[fill_pos]) + end_offset
     ):
-        return "gap_or_bad", None
+        return _ret("gap_or_bad")
 
     mfe_until = 0.0
     mae_until = 0.0
@@ -440,8 +460,10 @@ def _simulate_single_entry(
     exit_ambig = False
     outcome = 0
     gret = np.nan
+    fw_contiguous = True
+    fw_bad_after_exit = False
+    fw_obs_ok = 0
 
-    # Conservative intraday stop-out check on assumed limit fill bar (never credit same-bar upside!).
     if spec.kind == "limit_retest":
         lo_r0 = float(lows[fill_pos] / fill_px - 1.0)
         hi_r0 = float(highs[fill_pos] / fill_px - 1.0)
@@ -459,15 +481,19 @@ def _simulate_single_entry(
         pk = fill_pos + k
         if not _bar_valid_tradable(opens[pk], highs[pk], lows[pk], closes[pk], vols[pk]):
             if outcome == 0:
-                return "gap_or_bad", None
+                return _ret("gap_or_bad")
+            fw_bad_after_exit = True
+            fw_contiguous = False
             continue
         hi_r = float(highs[pk] / fill_px - 1.0)
         lo_r = float(lows[pk] / fill_px - 1.0)
         op_r = float(opens[pk] / fill_px - 1.0)
-        if hi_r > mfe_full:
-            mfe_full = hi_r
-        if lo_r < mae_full:
-            mae_full = lo_r
+        if fw_contiguous:
+            if hi_r > mfe_full:
+                mfe_full = hi_r
+            if lo_r < mae_full:
+                mae_full = lo_r
+            fw_obs_ok += 1
 
         if outcome != 0:
             continue
@@ -475,7 +501,6 @@ def _simulate_single_entry(
         hit_up = highs[pk] >= upper
         hit_dn = lows[pk] <= lower
         check_gap = (k > 0)
-        # Open-gap exits execute instantaneously at open: exclude post-open H/L from until_exit!
         if check_gap and opens[pk] >= upper:
             mfe_until = max(mfe_until, op_r)
             mae_until = min(mae_until, op_r)
@@ -490,14 +515,12 @@ def _simulate_single_entry(
             outcome = OUTCOME_LOWER_HIT
             gret = op_r
         elif hit_up and hit_dn:
-            # Intraday dual touch: conservative stop exit; NEVER fold unprovable exit-bar H/L into until_exit!
             mfe_until = max(mfe_until, eff_sl)
             mae_until = min(mae_until, eff_sl)
             exit_ambig = True
             outcome = OUTCOME_AMBIGUOUS
             gret = eff_sl
         elif hit_up:
-            # Intraday profit-take: only confirmed pre-exit extremes + barrier price `profit_take`!
             mfe_until = max(mfe_until, float(profit_take))
             mae_until = min(mae_until, float(profit_take))
             u_any_until = True
@@ -505,14 +528,12 @@ def _simulate_single_entry(
             outcome = OUTCOME_UPPER_HIT
             gret = float(profit_take)
         elif hit_dn:
-            # Intraday stop-loss: only confirmed pre-exit extremes + barrier price `eff_sl`!
             mfe_until = max(mfe_until, eff_sl)
             mae_until = min(mae_until, eff_sl)
             exit_ambig = bool(hi_r > mfe_until or lo_r < mae_until)
             outcome = OUTCOME_LOWER_HIT
             gret = eff_sl
         else:
-            # Complete non-exit session: full bar H/L strictly occurred prior to exit.
             mfe_until = max(mfe_until, hi_r)
             mae_until = min(mae_until, lo_r)
 
@@ -520,22 +541,30 @@ def _simulate_single_entry(
         outcome = OUTCOME_TIMEOUT
         gret = float(closes[last_needed_pos] / fill_px - 1.0)
 
-    return "filled", {
+    if fw_bad_after_exit:
+        fw_status = "bad_bar_after_exit"
+    elif fw_obs_ok < horizon:
+        fw_status = "partial_after_exit"
+    else:
+        fw_status = "complete"
+
+    return _ret("filled", {
         "gross_return": gret,
         "outcome": float(outcome),
         "mfe_until_exit": float(mfe_until),
         "mae_until_exit": float(mae_until),
         "mfe_full_window": float(mfe_full) if np.isfinite(mfe_full) else np.nan,
         "mae_full_window": float(mae_full) if np.isfinite(mae_full) else np.nan,
+        "full_window_status": fw_status,
         "upper_hit_any_until_exit": 1.0 if u_any_until else 0.0,
         "exit_day_path_ambiguous": 1.0 if exit_ambig else 0.0,
-        "hv_down_after_retest": 1.0 if hv_down_after_retest else 0.0,
+        "hv_down_after_retest": 1.0 if diag["hv_down_after_retest"] else 0.0,
         "wait_sessions": float(wait_s),
         "pullback_depth": float(pb_depth) if np.isfinite(pb_depth) else np.nan,
         "pb_vol_vs_sig": float(pb_vol_vs_sig) if np.isfinite(pb_vol_vs_sig) else np.nan,
         "pb_vol_vs_pre20": float(pb_vol_vs_pre20) if np.isfinite(pb_vol_vs_pre20) else np.nan,
         "entry_gap_after_confirm": float(entry_gap_after_confirm) if np.isfinite(entry_gap_after_confirm) else np.nan,
-    }
+    })
 
 
 def run_pullback_study(
@@ -587,7 +616,7 @@ def run_pullback_study(
     vols = pd.to_numeric(panel["volume"], errors="coerce").to_numpy(dtype="float64")
     amts = pd.to_numeric(panel["amount"], errors="coerce").to_numpy(dtype="float64")
 
-    atr14_arr, vol_ma20_prev_arr = _compute_causal_structural_arrays(code_id, sidx, highs, lows, closes, vols)
+    atr14_arr, vol_ma20_prev_arr = _compute_causal_structural_arrays(code_id, sidx, highs, lows, closes, vols, opens=opens)
 
     train_end, val_start, val_end, test_start, raw_tr, raw_va, raw_te = _make_chronological_splits(
         trade_dates, train_frac=train_frac, val_frac=val_frac,
@@ -626,21 +655,28 @@ def run_pullback_study(
             cohort_n = len(cohort_idx)
 
             for spec in entry_modes:
-                filled: list[dict[str, float]] = []
+                filled: list[dict[str, Any]] = []
                 counts: dict[str, int] = {
                     "unfilled": 0,
                     **{s: 0 for s in _CANCEL_STATUSES},
                     **{s: 0 for s in _INSUFFICIENT_STATUSES},
                     "gap_or_bad": 0,
                 }
+                retest_seen_n = 0
+                hv_down_all_retest_n = 0
                 for sp in cohort_idx:
-                    st, res = _simulate_single_entry(
+                    st, res, diag = _simulate_single_entry(
                         code_id, sidx, opens, highs, lows, closes, vols, amts,
                         brk_levels, atr14_arr, vol_ma20_prev_arr, sp, spec,
                         horizon=horizon,
                         profit_take=float(rspec["profit_take"]),
                         stop_loss=float(rspec["stop_loss"]),
+                        return_diag=True,
                     )
+                    if diag["retest_seen"] and st not in _INSUFFICIENT_STATUSES and st != "gap_or_bad":
+                        retest_seen_n += 1
+                        if diag["hv_down_after_retest"]:
+                            hv_down_all_retest_n += 1
                     if st == "filled" and res is not None:
                         filled.append(res)
                     else:
@@ -657,10 +693,10 @@ def run_pullback_study(
                 insuff_n = sum(counts[s] for s in _INSUFFICIENT_STATUSES)
                 gap_bad_n = counts["gap_or_bad"]
 
-                # Honest denominator: exclude unknown/missing-data signals from fill rate and event mean!
                 valid_obs_n = filled_n + unfilled_n + cancelled_n
                 fill_rate_valid = (filled_n / valid_obs_n) if valid_obs_n > 0 else np.nan
                 data_missing_rate = ((gap_bad_n + insuff_n) / cohort_n) if cohort_n > 0 else np.nan
+                hv_down_all_rate = (hv_down_all_retest_n / retest_seen_n) if retest_seen_n > 0 else np.nan
 
                 if filled_n > 0:
                     r_arr = np.array([f["gross_return"] for f in filled], dtype="float64")
@@ -670,6 +706,7 @@ def run_pullback_study(
                     mae_f = np.array([f["mae_full_window"] for f in filled], dtype="float64")
                     amb_e = np.array([f["exit_day_path_ambiguous"] for f in filled], dtype="float64")
                     hvd_e = np.array([f["hv_down_after_retest"] for f in filled], dtype="float64")
+                    fw_comp_rate = float(np.mean([f["full_window_status"] == "complete" for f in filled]))
                     wt_arr = np.array([f["wait_sessions"] for f in filled], dtype="float64")
                     dp_arr = np.array([f["pullback_depth"] for f in filled], dtype="float64")
                     vp_arr = np.array([f["pb_vol_vs_pre20"] for f in filled], dtype="float64")
@@ -685,21 +722,25 @@ def run_pullback_study(
                     mae_u_p10 = float(np.nanpercentile(mae_u[np.isfinite(mae_u)], 10)) if np.isfinite(mae_u).any() else np.nan
                     mae_f_med = float(np.nanmedian(mae_f)) if np.isfinite(mae_f).any() else np.nan
                     ambig_rate = float(amb_e.mean())
-                    hv_down_rate = float(hvd_e.mean())
+                    hv_down_filled_rate = float(hvd_e.mean())
                     avg_wait = float(wt_arr.mean())
                     avg_depth = float(np.nanmean(dp_arr)) if np.isfinite(dp_arr).any() else np.nan
                     avg_vp20 = float(np.nanmean(vp_arr)) if np.isfinite(vp_arr).any() else np.nan
                 else:
                     filled_mean = u_rate = l_rate = a_rate = t_rate = np.nan
                     mfe_u_med = mae_u_med = mae_u_p10 = mae_f_med = np.nan
-                    ambig_rate = hv_down_rate = avg_wait = avg_depth = avg_vp20 = np.nan
+                    ambig_rate = hv_down_filled_rate = fw_comp_rate = avg_wait = avg_depth = avg_vp20 = np.nan
                     opp_mean = 0.0 if valid_obs_n > 0 else np.nan
 
-                fill_assumption = (
-                    "assumed_fill_sensitivity_range"
-                    if spec.kind == "limit_retest"
-                    else "next_session_open"
-                )
+                if spec.kind == "limit_retest":
+                    fill_assumption = (
+                        "assumed_fill_proxy_above_limit"
+                        if spec.fill_scenario == "optimistic"
+                        else "assumed_fill_sensitivity_range"
+                    )
+                else:
+                    fill_assumption = "next_session_open"
+
                 rows.append({
                     "rule": rname,
                     "rule_label_zh": rspec["label_zh"],
@@ -739,8 +780,12 @@ def run_pullback_study(
                     "mae_until_exit_med": mae_u_med,
                     "mae_until_exit_p10": mae_u_p10,
                     "mae_full_window_med": mae_f_med,
+                    "full_window_complete_rate": fw_comp_rate,
                     "exit_day_ambig_rate": ambig_rate,
-                    "hv_down_after_retest_rate": hv_down_rate,
+                    "retest_seen_n": retest_seen_n,
+                    "hv_down_after_retest_rate": hv_down_all_rate,
+                    "hv_down_after_retest_rate_all_retests": hv_down_all_rate,
+                    "hv_down_after_retest_rate_filled": hv_down_filled_rate,
                     "avg_wait_sessions": avg_wait,
                     "avg_pullback_depth": avg_depth,
                     "avg_pb_vol_vs_pre20": avg_vp20,
@@ -761,6 +806,9 @@ def run_pullback_study(
         "common_cohort_enforced": True,
         "denominator_scope": "valid_observation_n_excludes_gap_and_insufficient",
         "d_mode_execution": "next_session_open",
+        "atr_coverage_rule": f"min_{ATR_MIN_PERIODS}_of_{ATR_WINDOW}_valid_ohlc_tr_contiguous_xhkg",
+        "vol20_coverage_rule": f"min_{VOL20_MIN_PERIODS}_of_{VOL20_WINDOW}_prev_vols_contiguous_xhkg",
+        "hv_down_denominator": "all_valid_retests_plus_filled_conditional",
         "train_end_date": str(train_end),
         "val_start_date": str(val_start),
         "val_end_date": str(val_end),
@@ -777,18 +825,19 @@ def run_pullback_study(
         return f"{float(v) * 100:+.2f}%" if signed else f"{float(v) * 100:.1f}%"
 
     md = [
-        "# 放量突破 vs 缩量回踩确认入场 对照研究报告（v2.1 · 严格状态机 + 退出日无污染 MAE/MFE）",
+        "# 放量突破 vs 缩量回踩确认入场 对照研究报告（v2.2 · 审计闭环版）",
         "",
         f"- 数据包：`{bname}` (`{policy_ver}` / `{summary['code_commit']}`) | 耗时：**{elapsed}s** | 去重冷却：`{cooldown_sessions}` 交易日",
         f"- **严格同队列（Common Cohort）**：所有入场模式 A/B/C/D/E 使用完全相同的 `(rule, split)` 原始信号集合（统一预留 `max_wait={MAX_WAIT_COHORT} + 1 + horizon`）。",
+        f"- 结构参考覆盖规则：ATR 须满足连续 `XHKG` 14 日内至少 **{ATR_MIN_PERIODS}** 根完整合法 OHLC（`low <= O/C <= high`）；前 20 日均量须满足连续 20 日内至少 **{VOL20_MIN_PERIODS}** 根有效成交量。",
         f"- 时间切分（严格 Purge，不做自动 Test 选优）：训练截止 `{train_end}` | 验证 `{val_start} ~ {val_end}` | 测试 `{test_start}+`",
         "- **口径与风险提醒**：",
-        "  1. `fill_rate_valid` 与 `opportunity_adjusted_event_mean` 的分母均为 **`valid_observation_n`**（排除缺口/坏 K 线/缺失基准等未知样本，不把数据缺失当 0%）；同时单列 `data_missing_rate`。",
+        "  1. `fill_rate_valid` 与 `opportunity_adjusted_event_mean` 的分母均为 **`valid_observation_n`**（排除缺口/坏 K 线/缺失基准等未知样本，不把数据缺失当 0%）；同时单列 `data_missing_rate` 与 `full_window_complete_rate`。",
         "  2. `opportunity_adjusted_event_mean` 是**每信号机会事件均值**（有效观察中未成交/取消记 `0%`），**不是**受资金容量与仓位重叠约束的真实组合收益率。",
-        "  3. B 组限价回踩属于日线 OHLC 的 **`assumed_fill_sensitivity_range`（假设成交敏感性区间）**，不含挂单队列/成交量分布，不可与 A/C/D/E 次日开盘执行率直接等同。",
-        "  4. C/D/E 全部在确认或失效后的**次日开盘价**执行（C 额外要求：高开 ≤ `+3%`、低开不跌破支撑且不低于突破位；D 已改为次日开盘消除收盘前视）；`C_struct` 结构止损过紧（`<1%`）或无效时直接取消，**不**静默退回宽固定止损。",
-        "  5. `MAE/MFE until_exit` 仅含**退出日前完整 K 线极值 + 确认退出价**（开盘跳空退出不计当日盘后高低；日内触障退出不计退出日无法排序的高低极值）；全窗口参考另列 `mae_full_window_med`。",
-        "  6. 全部结果均为**纯毛收益（不含佣金/印花税/滑点，存在退市幸存者偏差）**；锁定规则后仍须进入 `live_recorded` 前向验证。",
+        "  3. B 组保守/基准档为日线 OHLC 的 **`assumed_fill_sensitivity_range`（假设成交敏感性区间）**；**乐观档 `trig_px > limit_px` 属接近限价代理成交（`assumed_fill_proxy_above_limit`）**，不可当成实际限价单成交概率。",
+        "  4. C/D/E 全部在确认或失效后的**次日开盘价**执行（C 额外要求：高开 ≤ `+3%`、低开不跌破支撑且不低于突破位；D 已改为次日开盘消除收盘前视）；`C_struct` 止损过紧（`<1%`）或无效时直接取消，不退回宽固定止损。",
+        "  5. `hv_down_after_retest_rate` 现以**全部有效回踩样本（`retest_seen_n`，含最终未收复/取消）**为分母，另列 `hv_down_after_retest_rate_filled` 作条件比例。",
+        "  6. `MAE/MFE until_exit` 仅含退出日前完整 K 线极值 + 确认退出价；全窗口参考附 `full_window_complete_rate` 表明完整性。全部结果均为**纯毛收益（不含佣金/印花税/滑点，存在退市幸存者偏差）**。",
         "",
     ]
     for rspec in PULLBACK_RULE_SPECS:
@@ -796,7 +845,7 @@ def run_pullback_study(
         md.extend([
             f"## {rspec['label_zh']}（`{rname}` | 支撑基准 `{rspec['level_col']}` | {rspec['horizon']}日 +{int(round(rspec['profit_take']*100))}%/{int(round(rspec['stop_loss']*100))}%）",
             "",
-            "| 切分 | 模式 | 同队列n | 有效n | 缺失率 | 成交 | 取消 | 有效成交率 | 成交毛均 | 事件均值(有效分母) | 确认前MAE中位 | 退出日模糊率 | 放量回踩占比 |",
+            "| 切分 | 模式 | 同队列n | 有效n | 缺失率 | 成交 | 取消 | 有效成交率 | 成交毛均 | 事件均值(有效分母) | 确认前MAE中位 | 全窗完整率 | 放量回踩(全回踩) |",
             "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ])
         sub = df[df["rule"] == rname]
@@ -806,7 +855,7 @@ def run_pullback_study(
                 f"| {_fp(r['data_missing_rate'])} | {int(r['filled_n'])} | {int(r['cancelled_n'])} "
                 f"| {_fp(r['fill_rate_valid'])} | {_fp(r['filled_gross_mean'], True)} "
                 f"| **{_fp(r['opportunity_adjusted_event_mean'], True)}** "
-                f"| {_fp(r['mae_until_exit_med'], True)} | {_fp(r['exit_day_ambig_rate'])} "
+                f"| {_fp(r['mae_until_exit_med'], True)} | {_fp(r['full_window_complete_rate'])} "
                 f"| {_fp(r['hv_down_after_retest_rate'])} |"
             )
         md.append("")

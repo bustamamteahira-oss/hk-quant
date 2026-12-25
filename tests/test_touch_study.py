@@ -210,7 +210,7 @@ def test_touch_study_zero_test_leakage_and_dedup_parity(tmp_path: Path) -> None:
     top_b = pd.read_csv(out_b / "touch_top_strategies.csv")
     cols_key = ["source_tag", "xy_label", "params_json"]
     assert top_a[cols_key].equals(top_b[cols_key])
-    for col in ("train_matched_base_rate", "train_matched_excess_pp", "test_matched_base_rate", "test_ci_lo", "test_ci_hi"):
+    for col in ("train_matched_base_rate", "train_matched_excess_pp", "test_matched_base_rate", "test_ci_lo", "test_ci_hi", "test_ci_status"):
         assert col in top_a.columns
 
     best_a = pd.read_csv(out_a / "touch_best_by_xy.csv")
@@ -237,3 +237,37 @@ def test_touch_study_strict_t1_excludes_delayed_resume() -> None:
     fwd_strict = _compute_forward_mfe_matrices(panel, sidx_to_date, (1,), elig, max_entry_session_gap=1)
     assert bool(fwd_strict["is_valid"][0, 0]) is False
 
+
+def test_select_stage1_baseline_and_se_atomic_fallback() -> None:
+    from hkrocket.research.touch_study import _select_stage1_baseline_and_se
+
+    hits = np.array([4.0, 2.0], dtype="float64")
+    rates = hits / 10.0
+    b_wide = np.array([0.15, 0.08], dtype="float64")
+
+    # (a) nb_matched == n_h_v must switch BOTH mean AND n atomically to wide_fallback.
+    b_row, nb_v, exc, z_row, scope = _select_stage1_baseline_and_se(
+        hits, rates, 10, np.array([0.40, 0.20]), 10, b_wide, 200,
+    )
+    assert scope == "wide_fallback"
+    assert nb_v == 200
+    np.testing.assert_allclose(b_row, b_wide)
+    np.testing.assert_allclose(exc, rates - b_wide)
+    assert np.isfinite(z_row).all()
+
+    # (b) Partial NaN in b_matched must switch ALL elements atomically (never element-wise mixing!).
+    b_row2, nb_v2, _, z_row2, scope2 = _select_stage1_baseline_and_se(
+        hits, rates, 10, np.array([0.35, np.nan]), 150, b_wide, 300,
+    )
+    assert scope2 == "wide_fallback"
+    assert nb_v2 == 300
+    np.testing.assert_allclose(b_row2, b_wide)
+    assert np.isfinite(z_row2).all()
+
+    # (c) Neither pool has enough complement -> unavailable and NaN z.
+    b_row3, nb_v3, exc3, z_row3, scope3 = _select_stage1_baseline_and_se(
+        hits, rates, 10, np.array([0.35, 0.15]), 11, np.array([0.20, 0.10]), 11,
+    )
+    assert scope3 == "unavailable"
+    assert nb_v3 == 0
+    assert np.isnan(b_row3).all() and np.isnan(exc3).all() and np.isnan(z_row3).all()

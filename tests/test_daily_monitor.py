@@ -718,4 +718,33 @@ def test_ledger_exit_truncated_mae_mfe_and_entry_timing():
     bars_delayed = pd.DataFrame([_bar(3, o=10.0, h=10.2, low=9.9, c=10.1)])
     r5 = _evaluate_ledger_row_forward(base_row, bars_delayed, date_to_sidx, dates[9])
     assert r5["entry_timing"] == "delayed_resume_entry"
+    assert r1["full_window_status"] == "complete"
 
+    # 6) Bad bar and missing gap AFTER clean exit must stop full_contiguous and flag explicit status.
+    bars_bad_after = pd.DataFrame([
+        _bar(1, o=10.0, h=10.1, low=9.9, c=10.0),
+        _bar(2, o=10.2, h=11.7, low=10.1, c=11.6),  # PT hit on day 2
+        _bar(3, o=11.6, h=11.8, low=11.5, c=11.7, vol=0.0),  # zero-vol bad bar AFTER exit
+        _bar(4, o=11.7, h=12.0, low=11.5, c=11.9),
+    ])
+    r6 = _evaluate_ledger_row_forward(base_row, bars_bad_after, date_to_sidx, dates[6])
+    assert r6["tb_status"] == "complete_upper_hit"
+    assert r6["full_window_status"] == "bad_bar_after_exit"
+
+    bars_gap_after = pd.DataFrame([
+        _bar(1, o=10.0, h=10.1, low=9.9, c=10.0),
+        _bar(2, o=10.2, h=11.7, low=10.1, c=11.6),  # PT hit on day 2
+        _bar(4, o=11.7, h=12.0, low=11.5, c=11.9),  # day 3 missing gap AFTER exit
+    ])
+    r6b = _evaluate_ledger_row_forward(base_row, bars_gap_after, date_to_sidx, dates[6])
+    assert r6b["tb_status"] == "complete_upper_hit"
+    assert r6b["full_window_status"] == "gap_after_exit"
+
+    # 7) Split invalid_entry_data (zero-vol / bad open on entry bar) vs gap_entry (entry_gap > 5).
+    bars_bad_entry = pd.DataFrame([_bar(1, o=10.0, h=10.2, low=9.9, c=10.1, vol=0.0)])
+    r7a = _evaluate_ledger_row_forward(base_row, bars_bad_entry, date_to_sidx, dates[6])
+    assert r7a["entry_timing"] == "invalid_entry_data"
+
+    bars_gap_entry = pd.DataFrame([_bar(7, o=10.0, h=10.2, low=9.9, c=10.1)])
+    r7b = _evaluate_ledger_row_forward(base_row, bars_gap_entry, date_to_sidx, dates[10])
+    assert r7b["entry_timing"] == "gap_entry"
