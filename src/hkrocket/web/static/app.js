@@ -164,6 +164,7 @@
     watchSort: { key: "default", dir: "desc" },
     ledPage: 1,
     ledFilteredRows: [],
+    mlPosOffset: 0,
     customEval: null,
     autoQuoteTimer: null,
     fundamentals: {},
@@ -1227,6 +1228,9 @@
     try {
       const bundle = await apiGet(`/api/study-bundle?dir=${encodeURIComponent(dirName)}`);
       state.activeMlDir = bundle.dir;
+      state.mlPosOffset = 0;
+      if ($("mlPosStratSelect")) $("mlPosStratSelect").innerHTML = `<option value="">全部策略</option>`;
+      $("mlPosPager")?.classList.add("hidden");
       if ($("mlDirSelect")) $("mlDirSelect").value = bundle.dir;
       const files = bundle.files || {};
       state.mlData = {};
@@ -2944,8 +2948,12 @@
         const hasLegacy = trigSet.some((x) => x === "ML_ENSEMBLE_TOP5" || x === "ML_LGBM_TOP5" || x === "ML_SKLEARN_TOP5" || x === "ML_LINEAR_TOP5");
         if (fRule === "ML_CH_GROUP") {
           if (!hasCh || String(r.exit_mode || "") !== "ratchet_chandelier") return false;
+        } else if (fRule && fRule.startsWith("ML_CH_")) {
+          if (!trigSet.includes(fRule) || String(r.exit_mode || "") !== "ratchet_chandelier") return false;
         } else if (fRule === "ML_TB_GROUP") {
           if (!hasTb || hasLegacy || String(r.exit_mode || "") === "ratchet_chandelier") return false;
+        } else if (fRule && fRule.startsWith("ML_TB_")) {
+          if (!trigSet.includes(fRule) || hasLegacy || String(r.exit_mode || "") === "ratchet_chandelier") return false;
         } else if (fRule === "ML_LEGACY_GROUP") {
           if (!hasLegacy || String(r.exit_mode || "") === "ratchet_chandelier") return false;
         } else if (fRule && !trigSet.includes(fRule)) {
@@ -2982,16 +2990,19 @@
       "complete_upper_hit", "complete_lower_hit", "complete_ambiguous_same_day", "complete_timeout",
       "complete_chandelier_exit", "complete_ratchet_exit", "complete_initial_stop",
     ]);
+    const winStatuses = new Set(["complete_upper_hit", "complete_chandelier_exit", "complete_ratchet_exit"]);
+    const lossStatuses = new Set(["complete_lower_hit", "complete_initial_stop"]);
     const calcSliceStats = (arr) => {
       const closed = arr.filter((r) => closedStatuses.has(r.tb_status));
       const tBase = arr.filter((r) => r.entry_date && r.tb_status !== "pending_entry");
       const tHit = tBase.filter((r) => r.upper_hit_any_so_far === true).length;
-      const u = arr.filter((r) => r.tb_status === "complete_upper_hit").length;
-      const lo = arr.filter((r) => r.tb_status === "complete_lower_hit").length;
+      const u = arr.filter((r) => winStatuses.has(r.tb_status)).length;
+      const lo = arr.filter((r) => lossStatuses.has(r.tb_status)).length;
       const t = arr.filter((r) => r.tb_status === "complete_timeout").length;
+      const amb = arr.filter((r) => r.tb_status === "complete_ambiguous_same_day").length;
       const rv = closed.map((r) => r.tb_exit_ret).filter(isFiniteNum);
       const mean = rv.length ? rv.reduce((s, v) => s + v, 0) / rv.length : null;
-      return { n: arr.length, closedN: closed.length, tBaseN: tBase.length, tHit, u, lo, t, mean };
+      return { n: arr.length, closedN: closed.length, tBaseN: tBase.length, tHit, u, lo, t, amb, mean };
     };
     const liveRows = filtered.filter((r) => r.record_mode === "live_recorded");
     const replayRows = filtered.filter((r) => r.record_mode === "seeded_replay");
@@ -3001,7 +3012,8 @@
       if (!st.n) return `<b>${label} 0</b>`;
       const meanHtml = isFiniteNum(st.mean) ? `<b class="${st.mean >= 0 ? "pos" : "neg"}">${fmtPct(st.mean, 2, true)}</b>` : "—";
       const touchTxt = st.tBaseN ? `${((st.tHit / st.tBaseN) * 100).toFixed(1)}% (${st.tHit}/${st.tBaseN})` : "—";
-      return `<b>${label} ${st.n}</b>（已结${st.closedN} · 曾摸${touchTxt} · 盈${st.u}/损${st.lo}/期${st.t} · 毛均${meanHtml}）`;
+      const ambTxt = st.amb ? `/双${st.amb}` : "";
+      return `<b>${label} ${st.n}</b>（已结${st.closedN} · 曾摸${touchTxt} · 盈/移止${st.u}/损${st.lo}/期${st.t}${ambTxt} · 毛均${meanHtml}）`;
     };
     const statsEl = $("autoPaperFilterStats");
     if (statsEl) {
@@ -3756,8 +3768,12 @@
         { key: "included_rows", label: "纳入行", type: "int" },
         { key: "pre_exit_gap_n", label: "退前断档", type: "int" },
         { key: "pre_exit_bad_bar_n", label: "退前坏K", type: "int" },
+        { key: "incomplete_window_n", label: "窗未满", type: "int" },
         { key: "tail_right_censored_n", label: "尾部删失", type: "int" },
+        { key: "other_excluded_n", label: "其他", type: "int" },
+        { key: "bucket_closure_diff", label: "闭合差", type: "int" },
         { key: "pre_exit_data_excl_rate", label: "退前排除率", type: "pct" },
+        { key: "total_excl_rate", label: "总排除率", type: "pct" },
         { key: "post_gap_retained_n", label: "退后停牌保留", type: "int" },
         { key: "post_bad_retained_n", label: "退后坏K保留", type: "int" },
         { key: "resumed_halt_sensitivity_n", label: "复牌敏感性n", type: "int" },
@@ -3818,27 +3834,37 @@
     renderPullbackSection();
   }
 
-  async function loadMlPositionPnl() {
+  async function loadMlPositionPnl(resetOffset = false) {
     const tag = $("mlPosStatusTag");
     const tbl = $("mlPosPnlTable");
+    const pagerEl = $("mlPosPager");
     if (!tbl) return;
     if (!state.backendOnline) {
       tbl.innerHTML = `<div class="chart-empty">请通过 hkrocket serve 启动本地工作台以分页查询 ml_daily_position_pnl.csv</div>`;
+      pagerEl?.classList.add("hidden");
       return;
     }
     const dirName = state.activeMlDir || $("mlDirSelect")?.value || "";
     if (!dirName) {
       tbl.innerHTML = `<div class="chart-empty">请先选择一个 AI 研究报告目录</div>`;
+      pagerEl?.classList.add("hidden");
       return;
     }
+    const limit = 200;
+    if (resetOffset) state.mlPosOffset = 0;
+    const offset = Math.max(0, Number(state.mlPosOffset) || 0);
     const strat = $("mlPosStratSelect")?.value || "";
     const q = ($("mlPosSearch")?.value || "").trim();
     if (tag) tag.textContent = "加载中…";
     try {
-      const qs = new URLSearchParams({ dir: dirName, limit: "200", offset: "0" });
+      const qs = new URLSearchParams({ dir: dirName, limit: String(limit), offset: String(offset) });
       if (strat) qs.set("strategy", strat);
       if (q) qs.set("q", q);
       const data = await apiGet(`/api/ml-position-pnl?${qs.toString()}`);
+      const matched = Number(data.matched_rows) || 0;
+      const gotRows = Array.isArray(data.rows) ? data.rows : [];
+      const curOffset = Number(data.offset) || 0;
+      state.mlPosOffset = curOffset;
       const sel = $("mlPosStratSelect");
       if (sel && Array.isArray(data.strategies)) {
         const cur = sel.value;
@@ -3851,8 +3877,19 @@
         });
         sel.value = cur;
       }
-      if (tag) tag.textContent = `显示 ${(data.rows || []).length} / 匹配 ${data.matched_rows || 0}（总 ${data.total_rows || 0}）`;
-      tbl.innerHTML = tableHtml(data.rows || [], [
+      const startRow = gotRows.length ? curOffset + 1 : 0;
+      const endRow = curOffset + gotRows.length;
+      if (tag) tag.textContent = `显示 ${startRow}-${endRow} / 匹配 ${matched}（总 ${data.total_rows || 0}）`;
+      const totalPages = Math.max(1, Math.ceil(matched / limit));
+      const curPage = Math.min(totalPages, Math.floor(curOffset / limit) + 1);
+      if (pagerEl) {
+        if (matched > limit || curOffset > 0) pagerEl.classList.remove("hidden");
+        else pagerEl.classList.add("hidden");
+      }
+      if ($("mlPosPageInfo")) $("mlPosPageInfo").textContent = `第 ${curPage} / ${totalPages} 页（匹配 ${matched} 条）`;
+      if ($("mlPosPrevBtn")) $("mlPosPrevBtn").disabled = curOffset <= 0;
+      if ($("mlPosNextBtn")) $("mlPosNextBtn").disabled = curOffset + limit >= matched;
+      tbl.innerHTML = tableHtml(gotRows, [
         { key: "trade_date", label: "估值日" },
         { key: "strategy", label: "策略" },
         { key: "stock_code", label: "代码" },
@@ -3868,6 +3905,7 @@
       ], "无匹配记录");
     } catch (err) {
       if (tag) tag.textContent = "加载失败";
+      pagerEl?.classList.add("hidden");
       tbl.innerHTML = `<div class="chart-empty">${esc(err.message)}</div>`;
     }
   }
@@ -4518,10 +4556,18 @@
       state.ledPage = 1;
       renderAutoPaper();
     });
-    $("mlPosLoadBtn")?.addEventListener("click", () => loadMlPositionPnl());
-    $("mlPosStratSelect")?.addEventListener("change", () => loadMlPositionPnl());
+    $("mlPosLoadBtn")?.addEventListener("click", () => loadMlPositionPnl(true));
+    $("mlPosStratSelect")?.addEventListener("change", () => loadMlPositionPnl(true));
     $("mlPosSearch")?.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter") loadMlPositionPnl();
+      if (ev.key === "Enter") loadMlPositionPnl(true);
+    });
+    $("mlPosPrevBtn")?.addEventListener("click", () => {
+      state.mlPosOffset = Math.max(0, (Number(state.mlPosOffset) || 0) - 200);
+      loadMlPositionPnl(false);
+    });
+    $("mlPosNextBtn")?.addEventListener("click", () => {
+      state.mlPosOffset = Math.max(0, (Number(state.mlPosOffset) || 0) + 200);
+      loadMlPositionPnl(false);
     });
     $("customEvalBtn")?.addEventListener("click", async () => {
       if (!state.backendOnline) { toast("请先启动本地后端服务 hkrocket serve"); return; }

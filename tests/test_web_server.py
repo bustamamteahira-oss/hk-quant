@@ -606,6 +606,13 @@ def test_http_v3_bars_clear_host_and_post_fundamentals(tmp_path: Path, monkeypat
         assert pnl_j["total_rows"] == 2
         assert pnl_j["matched_rows"] == 1
         assert pnl_j["rows"][0]["stock_code"] == "00939"
+        p1_code, p1_raw = _http_req(f"{base}/api/ml-position-pnl?dir=ml_alpha_demo&offset=0&limit=1")
+        p2_code, p2_raw = _http_req(f"{base}/api/ml-position-pnl?dir=ml_alpha_demo&offset=1&limit=1")
+        assert p1_code == 200 and p2_code == 200
+        p1, p2 = json.loads(p1_raw), json.loads(p2_raw)
+        assert p1["total_rows"] == 2 and p1["matched_rows"] == 2 and p1["offset"] == 0 and p1["limit"] == 1
+        assert p2["total_rows"] == 2 and p2["matched_rows"] == 2 and p2["offset"] == 1 and p2["limit"] == 1
+        assert p1["rows"][0]["stock_code"] != p2["rows"][0]["stock_code"]
         bad_code, _ = _http_req(f"{base}/api/ml-position-pnl?dir=..")
         assert bad_code == 400
 

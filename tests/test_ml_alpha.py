@@ -402,14 +402,41 @@ def test_run_ml_alpha_study_backend_all_produces_v2_audit_files(tmp_path: Path) 
     assert rb["distribution_scope"] == "historical_oos_random_selection_not_ci"
     assert rb["rep_seed_replay_exact"] is True
     assert rb["rep_seed_replay_abs_diff"] < 1e-8
+    assert rb["rep_seed_replay_abs_diff_ret"] < 1e-8
+    assert rb["rep_seed_replay_abs_diff_dd"] < 1e-8
+    assert rb["rep_seed_replay_abs_diff_sharpe"] < 1e-8
     rb_tb = summary["random_baseline_200seed_fixed_tb"]
     assert rb_tb["seeds"] == 200
     assert rb_tb["rep_seed_replay_exact"] is True
-    assert rb_tb["rep_seed_replay_abs_diff"] < 1e-8
+    assert rb_tb["rep_seed_replay_abs_diff_ret"] < 1e-8
+    assert rb_tb["rep_seed_replay_abs_diff_dd"] < 1e-8
+    assert rb_tb["rep_seed_replay_abs_diff_sharpe"] < 1e-8
+    for rb_key in ("random_baseline_200seed_rule_g_order_fixed_tb", "random_baseline_200seed_cap_matched_fixed_tb"):
+        rb_x = summary[rb_key]
+        if rb_x:
+            assert rb_x["seeds"] == 200
+            assert rb_x["rep_seed_replay_exact"] is True
+            assert rb_x["rep_seed_replay_abs_diff_ret"] < 1e-8
+            assert rb_x["rep_seed_replay_abs_diff_dd"] < 1e-8
+            assert rb_x["rep_seed_replay_abs_diff_sharpe"] < 1e-8
+    assert summary["exclusion_audit_closed_all"] is True
+    assert "incomplete_window_excluded_count" in summary
+    assert "other_excluded_count" in summary
+    assert summary["fixed_tb_selection_timing"] == "rank_topk_first_then_drop_invalid_label"
+    assert {"ML_TopK_FixedTB", "Rule_G_FixedTB", "Rule_G_TopK_FixedTB"}.issubset(set(summary["fixed_tb_label_audit"].keys()))
+    assert summary["rule_g_decomposed_comparison"]["rule_g_queue_policy"] == "full_eligible_queue_no_daily_topk_cap"
     assert summary["nav_bridge_all_passed"] is True
     assert "portfolio_block_bootstrap" in summary
     assert "Rule_G_FixedTB" in summary["portfolio_block_bootstrap"]
+    bb_g = summary["portfolio_block_bootstrap"]["Rule_G_FixedTB"]
+    assert {"10", "20", "30", "60"}.issubset(set(bb_g["status_by_block"].keys()))
+    if bb_g["status"] == "ok":
+        assert bb_g["n_boot"] == 2000
     assert "Rule_G_FixedTB" in summary["model_minus_random_fixed_tb"]
+    assert "paired_block_bootstrap_diff" in summary
+    assert {"ML_TopK_Chandelier", "Rule_G_FixedTB", "Rule_G_FixedTB_vs_order_perm", "Rule_G_TopK_FixedTB"}.issubset(set(summary["paired_block_bootstrap_diff"].keys()))
+    assert summary["paired_block_bootstrap_diff"]["Rule_G_FixedTB"]["conditional_note"] == "conditional_on_single_median_seed_path"
+    assert summary["paired_block_bootstrap_diff"]["Rule_G_FixedTB"]["benchmark_name"] == "Pool_Capacity_Matched_Random_FixedTB"
     assert "market_regime_comparison" in summary
     assert "ci95_by_block" in summary["daily_ic_summary"]
     assert "missing_features" in summary
@@ -428,8 +455,15 @@ def test_run_ml_alpha_study_backend_all_produces_v2_audit_files(tmp_path: Path) 
     assert "mtm_applied" in comp.columns
     port_rows = comp[comp["portfolio_trades"] > 0]
     assert not port_rows.empty and bool(port_rows["mtm_applied"].all()) is True
-    assert "Pool_Random_TopK_Chandelier" in set(comp["strategy"])
-    assert "Pool_All_Event_Stats" in set(comp["strategy"])
+    assert {
+        "Pool_Random_TopK_Chandelier",
+        "Pool_Random_TopK_FixedTB",
+        "Rule_G_TopK_Chandelier",
+        "Rule_G_TopK_FixedTB",
+        "Rule_G_Pool_Random_Order_FixedTB",
+        "Pool_Capacity_Matched_Random_FixedTB",
+        "Pool_All_Event_Stats",
+    }.issubset(set(comp["strategy"]))
     rep_tot = float(comp.loc[comp["strategy"] == "Pool_Random_TopK_Chandelier", "portfolio_total_gross_ret"].iloc[0])
     assert rep_tot == pytest.approx(float(rb["total_gross_ret_median_seed"]), abs=1e-6)
 
@@ -449,6 +483,10 @@ def test_run_ml_alpha_study_backend_all_produces_v2_audit_files(tmp_path: Path) 
 
     trades = pd.read_csv(out_dir / "ml_oos_trades.csv")
     assert len(trades) == summary["oos_audit_trade_count"]
+    td_aud = summary["trade_dedup_audit"]
+    assert td_aud["total_trade_rows"] == len(trades)
+    assert td_aud["unique_signal_code_pairs"] <= td_aud["total_trade_rows"]
+    assert "pairwise_trade_overlap" in td_aud
     assert {
         "fold", "stock_code", "signal_date", "exit_date", "exit_price", "exit_reason",
         "full_window_status", "gross_return", "mfe_until_exit", "mae_until_exit",
@@ -487,7 +525,11 @@ def test_run_ml_alpha_study_backend_all_produces_v2_audit_files(tmp_path: Path) 
     excl = pd.read_csv(out_dir / "ml_data_exclusion_audit.csv")
     assert not excl.empty
     assert "overall" in set(excl["dimension"])
-    assert {"pre_exit_gap_n", "tail_right_censored_n", "strict_cond_gross_mean", "combined_sensitivity_gross_mean"}.issubset(excl.columns)
+    assert {
+        "pre_exit_gap_n", "incomplete_window_n", "other_excluded_n", "bucket_closure_diff",
+        "total_excl_rate", "tail_right_censored_n", "strict_cond_gross_mean", "combined_sensitivity_gross_mean",
+    }.issubset(excl.columns)
+    assert bool((excl["bucket_closure_diff"] == 0).all()) is True
 
     liq = pd.read_csv(out_dir / "ml_liquidity_tiers.csv")
     assert {"liq_1m", "liq_3m", "liq_10m"}.issubset(set(liq["liquidity_tier"].unique()))
