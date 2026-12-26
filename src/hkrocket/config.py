@@ -42,17 +42,32 @@ def hong_kong_today() -> date:
 
 def completed_hk_date(
     now_hk: datetime | None = None,
-    cutoff_hour: int = 16,
-    cutoff_minute: int = 30,
+    cutoff_hour: int | None = None,
+    cutoff_minute: int | None = None,
+    *,
+    cas_buffer_minutes: int | None = None,
 ) -> date:
-    """Return the latest completed XHKG trading date (after ``cutoff_hour:cutoff_minute`` HKT)."""
+    """Return the latest completed XHKG trading date.
+
+    By default uses authoritative ``exchange_calendars:XHKG`` session close
+    times plus ``DEFAULT_CAS_BUFFER_MINUTES`` (10 min) so half-day sessions
+    (12:00 HKT -> 12:10 HKT) and full-day sessions (16:00 HKT -> 16:10 HKT)
+    match the freshness guard. Passing ``cutoff_hour`` or ``cutoff_minute``
+    explicitly preserves a fixed HKT wall-clock cutoff.
+    """
+    from .calendar import DEFAULT_CAS_BUFFER_MINUTES, get_hkex_calendar
+
     ts = now_hk if now_hk is not None else hong_kong_now()
     if ts.tzinfo is not None:
         ts = ts.astimezone(ZoneInfo("Asia/Hong_Kong"))
-    cap = ts.date() - timedelta(days=1) if (ts.hour, ts.minute) < (cutoff_hour, cutoff_minute) else ts.date()
-    from .calendar import get_hkex_calendar
-
     cal = get_hkex_calendar()
+    if cutoff_hour is None and cutoff_minute is None:
+        buf = DEFAULT_CAS_BUFFER_MINUTES if cas_buffer_minutes is None else int(cas_buffer_minutes)
+        return cal.latest_closed_session(now_hk=ts, cas_buffer_minutes=buf)
+
+    eff_hour = 16 if cutoff_hour is None else int(cutoff_hour)
+    eff_min = 30 if cutoff_minute is None else int(cutoff_minute)
+    cap = ts.date() - timedelta(days=1) if (ts.hour, ts.minute) < (eff_hour, eff_min) else ts.date()
     sessions = cal.sessions_in_range(cap - timedelta(days=30), cap, allow_approx=False)
     if not sessions:
         raise RuntimeError(f"No authoritative XHKG trading sessions found in range [{cap - timedelta(days=30)}, {cap}]")

@@ -983,6 +983,21 @@ def test_bundle_freshness_halfday_and_failure_boundaries():
     assert res_old["earliest_missing"] in res_old["message"]
     assert res_old["latest_missing"] in res_old["message"]
 
+    # Future sessions, holidays/weekends, and out-of-horizon dates MUST fail closed as unverified (never fresh).
+    unverified_cases = [
+        (date(2026, 12, 25), datetime(2026, 12, 26, 5, 53, tzinfo=hk), "not an authoritative XHKG trading session"),
+        (date(2026, 12, 28), datetime(2026, 12, 26, 5, 53, tzinfo=hk), "later than latest closed XHKG session"),
+        (date(2030, 1, 1), datetime(2026, 12, 26, 5, 53, tzinfo=hk), "outside authoritative"),
+        (date(2026, 12, 20), datetime(2026, 12, 26, 5, 53, tzinfo=hk), "not an authoritative XHKG trading session"),
+        (date(1999, 1, 1), datetime(2026, 12, 26, 5, 53, tzinfo=hk), "outside authoritative"),
+    ]
+    for tgt, now_dt, exp_err_sub in unverified_cases:
+        res_u = check_bundle_freshness(tgt, now_hk=now_dt, calendar=cal)
+        assert res_u["status"] == "unverified", f"{tgt} @ {now_dt}: {res_u}"
+        assert res_u["latest_closed_session"] is None
+        assert "unverified" in res_u["message"]
+        assert exp_err_sub in res_u["error"]
+
     # Failures MUST return unverified with explicit warning (never silent).
     res_none = check_bundle_freshness(None, now_hk=datetime(2026, 12, 26, 5, 53, tzinfo=hk), calendar=cal)
     assert res_none["status"] == "unverified" and "unverified" in res_none["message"]
@@ -1033,14 +1048,15 @@ def test_write_paper_summary_emits_stale_and_unverified_warnings(tmp_path):
     assert "数据新鲜度：`stale`" in txt_stale
     assert "`a682a81`: 1" in txt_stale
 
-    # Out-of-horizon date MUST emit unverified warning rather than silently passing.
-    _, _, sum_md2 = _write_paper_summary_files(
-        df, out_dir, lpath, date(1999, 1, 1), "v_old", "policy_v2", "testsha",
-        0, ("G_HYBRID_FRESH_IGNITION",), 1,
-        now_hk=datetime(2026, 12, 24, 13, 0, tzinfo=hk),
-    )
-    txt_unv = sum_md2.read_text(encoding="utf-8")
-    assert "数据时点无法验证（unverified）" in txt_unv
-    assert "数据新鲜度：`unverified`" in txt_unv
+    # Past out-of-horizon, holiday, future session, and future out-of-horizon dates MUST emit unverified.
+    for bad_dt in (date(1999, 1, 1), date(2026, 12, 25), date(2026, 12, 28), date(2030, 1, 1)):
+        _, _, sum_md_u = _write_paper_summary_files(
+            df, out_dir, lpath, bad_dt, "v_bad", "policy_v2", "testsha",
+            0, ("G_HYBRID_FRESH_IGNITION",), 1,
+            now_hk=datetime(2026, 12, 26, 5, 53, tzinfo=hk),
+        )
+        txt_unv = sum_md_u.read_text(encoding="utf-8")
+        assert "数据时点无法验证（unverified）" in txt_unv, bad_dt
+        assert "数据新鲜度：`unverified`" in txt_unv, bad_dt
 
 

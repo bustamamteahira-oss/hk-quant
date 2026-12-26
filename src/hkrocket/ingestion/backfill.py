@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from ..calendar import HKEXCalendar
+from ..calendar import DEFAULT_CAS_BUFFER_MINUTES, HKEXCalendar, get_hkex_calendar
 from ..config import Settings, completed_hk_date, hong_kong_today
 from ..providers.base import ProviderChainError, RateLimitError
 from ..storage.duckdb_store import DuckDBStore
@@ -43,15 +43,26 @@ def _to_naive_utc_datetime(value) -> datetime | None:
     return ts.to_pydatetime()
 
 
-def _req_end_written_after_close(req_end: date, updated_at_utc: datetime | None) -> bool:
-    """Return True if updated_at_utc is at or after req_end's 16:30 HKT close cutoff."""
+def _req_end_written_after_close(
+    req_end: date,
+    updated_at_utc: datetime | None,
+    *,
+    calendar: HKEXCalendar | None = None,
+) -> bool:
+    """Return True if updated_at_utc is at or after req_end's XHKG close (+ CAS buffer).
+
+    Uses authoritative ``exchange_calendars:XHKG`` session close times (half-days
+    12:00 HKT -> 12:10 HKT, full days 16:00 HKT -> 16:10 HKT). Falls back to
+    16:30 HKT only when ``req_end`` is outside the authoritative session set.
+    """
     if updated_at_utc is None:
         return False
-    close_utc = (
-        datetime(req_end.year, req_end.month, req_end.day, 16, 30, tzinfo=_HK_TZ)
-        .astimezone(timezone.utc)
-        .replace(tzinfo=None)
-    )
+    cal = calendar if calendar is not None else get_hkex_calendar()
+    if cal.is_authoritative_date(req_end) and cal.is_session(req_end, allow_approx=False):
+        close_dt = cal.session_close_hkt(req_end, cas_buffer_minutes=DEFAULT_CAS_BUFFER_MINUTES)
+    else:
+        close_dt = datetime(req_end.year, req_end.month, req_end.day, 16, 30, tzinfo=_HK_TZ)
+    close_utc = close_dt.astimezone(timezone.utc).replace(tzinfo=None)
     return updated_at_utc >= close_utc
 
 
@@ -69,8 +80,8 @@ def backfill_bars(
     """Backfill daily bars with resumable coverage checks.
 
     Note: ``requested_start_date`` / ``requested_end_date`` track the *requested*
-    date range (capped at the latest completed HKEX close cutoff, 16:30 HKT), not
-    a day-by-day completeness guarantee against silent partial provider responses.
+    date range (capped at the latest completed XHKG session close + 10m CAS buffer),
+    not a day-by-day completeness guarantee against silent partial provider responses.
     """
     source = normalize_source_name(source)
     end_date = end_date or hong_kong_today()
@@ -157,7 +168,7 @@ def backfill_bars(
                         if req_start is not None and req_end is not None:
                             covered = req_start <= expected_first and req_end >= expected_last
                             if covered and req_end >= expected_last and completed_cap >= expected_last:
-                                if not _req_end_written_after_close(expected_last, state_updated):
+                                if not _req_end_written_after_close(expected_last, state_updated, calendar=cal):
                                     covered = False
                         else:
                             # Legacy row without requested_start/end: require both ledger and
@@ -199,7 +210,7 @@ def backfill_bars(
                         and req_end >= expected_last
                         and (
                             completed_cap < expected_last
-                            or _req_end_written_after_close(expected_last, state_updated)
+                            or _req_end_written_after_close(expected_last, state_updated, calendar=cal)
                         )
                     ):
                         counts["skipped"] += 1

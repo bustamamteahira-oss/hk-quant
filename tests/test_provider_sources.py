@@ -851,3 +851,36 @@ def test_tencent_extract_corporate_action_separates_buyback_from_bonus_or_rights
     rights = _extract_corporate_action("00700", "2026-12-18", {"HGcontent": "每10股供1股"})
     assert rights is not None
     assert rights["action_type"] == "bonus_or_rights"
+
+
+def test_completed_hk_date_and_backfill_cutoff_follow_halfday_schedule():
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+
+    from hkrocket.config import completed_hk_date
+    from hkrocket.ingestion.backfill import _req_end_written_after_close
+
+    hk = ZoneInfo("Asia/Hong_Kong")
+    # Full day (Dec 23): 16:00 HKT close + 10m CAS buffer = 16:10 HKT.
+    assert completed_hk_date(datetime(2026, 12, 23, 16, 9, tzinfo=hk)) == date(2026, 12, 22)
+    assert completed_hk_date(datetime(2026, 12, 23, 16, 10, tzinfo=hk)) == date(2026, 12, 23)
+    # Half-days (Dec 24, Dec 31): 12:00 HKT close + 10m CAS buffer = 12:10 HKT.
+    assert completed_hk_date(datetime(2026, 12, 24, 12, 9, tzinfo=hk)) == date(2026, 12, 23)
+    assert completed_hk_date(datetime(2026, 12, 24, 12, 10, tzinfo=hk)) == date(2026, 12, 24)
+    assert completed_hk_date(datetime(2026, 12, 24, 13, 0, tzinfo=hk)) == date(2026, 12, 24)
+    assert completed_hk_date(datetime(2026, 12, 31, 12, 11, tzinfo=hk)) == date(2026, 12, 31)
+    # Explicit fixed override remains honored when callers pass cutoff_hour/cutoff_minute.
+    assert completed_hk_date(datetime(2026, 12, 24, 13, 0, tzinfo=hk), cutoff_hour=16, cutoff_minute=30) == date(2026, 12, 23)
+
+    def _to_utc(dt: datetime) -> datetime:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+
+    assert not _req_end_written_after_close(date(2026, 12, 23), _to_utc(datetime(2026, 12, 23, 16, 9, tzinfo=hk)))
+    assert _req_end_written_after_close(date(2026, 12, 23), _to_utc(datetime(2026, 12, 23, 16, 10, tzinfo=hk)))
+    assert not _req_end_written_after_close(date(2026, 12, 24), _to_utc(datetime(2026, 12, 24, 12, 9, tzinfo=hk)))
+    assert _req_end_written_after_close(date(2026, 12, 24), _to_utc(datetime(2026, 12, 24, 12, 10, tzinfo=hk)))
+    assert _req_end_written_after_close(date(2026, 12, 24), _to_utc(datetime(2026, 12, 24, 13, 0, tzinfo=hk)))
+    # Non-session fallback keeps conservative 16:30 HKT cutoff.
+    assert not _req_end_written_after_close(date(2026, 12, 25), _to_utc(datetime(2026, 12, 25, 16, 29, tzinfo=hk)))
+    assert _req_end_written_after_close(date(2026, 12, 25), _to_utc(datetime(2026, 12, 25, 16, 30, tzinfo=hk)))
+    assert not _req_end_written_after_close(date(2026, 12, 24), None)

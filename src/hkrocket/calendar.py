@@ -301,12 +301,26 @@ def check_bundle_freshness(
         t_date = target_date if isinstance(target_date, date) and not isinstance(target_date, datetime) else pd.Timestamp(target_date).date()
         cal = calendar if calendar is not None else get_hkex_calendar()
         latest_closed = cal.latest_closed_session(now_hk=now_hk, cas_buffer_minutes=cas_buffer_minutes)
-        if not cal.is_authoritative_range(t_date, latest_closed):
+        if not cal.is_authoritative_date(latest_closed):
             raise ValueError(
-                f"Date range {t_date}..{latest_closed} extends outside authoritative "
+                f"Latest closed session {latest_closed} is outside authoritative "
                 f"exchange_calendars XHKG horizon ({cal.first_session}..{cal.last_session})"
             )
-        if t_date >= latest_closed:
+        if not cal.is_authoritative_date(t_date):
+            raise ValueError(
+                f"Bundle target_date {t_date} is outside authoritative "
+                f"exchange_calendars XHKG horizon ({cal.first_session}..{cal.last_session})"
+            )
+        if not cal.is_session(t_date, allow_approx=False):
+            raise ValueError(
+                f"Bundle target_date {t_date} is not an authoritative XHKG trading session (holiday or weekend)"
+            )
+        if t_date > latest_closed:
+            raise ValueError(
+                f"Bundle target_date {t_date} is later than latest closed XHKG session {latest_closed} "
+                "(future session or clock skew)"
+            )
+        if t_date == latest_closed:
             return {
                 "status": "fresh",
                 "target_date": t_date,
@@ -320,17 +334,9 @@ def check_bundle_freshness(
             }
         missing = cal.sessions_in_range(t_date + timedelta(days=1), latest_closed, allow_approx=False)
         if not missing:
-            return {
-                "status": "fresh",
-                "target_date": t_date,
-                "latest_closed_session": latest_closed,
-                "missing_sessions": [],
-                "missing_count": 0,
-                "earliest_missing": None,
-                "latest_missing": None,
-                "error": "",
-                "message": "",
-            }
+            raise RuntimeError(
+                f"Expected at least one missing XHKG session between {t_date} and {latest_closed}"
+            )
         miss_strs = [str(d) for d in missing]
         if len(miss_strs) <= max_listed_dates:
             miss_desc = f"`{', '.join(miss_strs)}`"
