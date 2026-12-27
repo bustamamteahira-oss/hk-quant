@@ -302,12 +302,29 @@ def run_rule_g_study(
         bdir, manifest = validate_bundle_dir(bundle_dir)
         dataset_version = bdir.name
         policy_version = str(manifest.get("policy_version") or "unknown")
+        cal_df = pd.read_parquet(bdir / "trading_calendar.parquet")
+        cal_df = cal_df[cal_df["exchange"] == "XHKG"].sort_values("session_index")
+        cal_df["trade_date"] = pd.to_datetime(cal_df["trade_date"]).dt.date
+        sidx_to_date = dict(zip(cal_df["session_index"].astype(int), cal_df["trade_date"]))
         _prog(1, f"加载数据包并构建严格 XHKG 特征 ({dataset_version})...")
-        panel, sidx_to_date = build_unified_surge_features(bdir, ca_proximity_sessions=5)
+        panel = build_unified_surge_features(bdir, ca_proximity_sessions=5)
+        if panel.empty:
+            raise ValueError(f"Feature panel is empty for bundle {bdir}")
+        panel = panel.sort_values(["stock_code", "session_index"]).reset_index(drop=True)
+        panel["trade_date"] = pd.to_datetime(panel["trade_date"]).dt.date
         regime_daily = compute_causal_market_regime(panel)
 
     _prog(2, "补充因果市场状态与流动性/资金流特征...")
+    panel["trade_date"] = pd.to_datetime(panel["trade_date"]).dt.date
+    if not regime_daily.empty and "trade_date" in regime_daily.columns:
+        regime_daily = regime_daily.copy()
+        regime_daily["trade_date"] = pd.to_datetime(regime_daily["trade_date"]).dt.date
     panel, _, _ = _enrich_ml_features(panel, regime_daily, strict_feature_schema=False)
+    if not regime_daily.empty and "regime_on_dual" in regime_daily.columns:
+        rmap = regime_daily.set_index("trade_date")
+        panel["regime_on_dual"] = panel["trade_date"].map(rmap["regime_on_dual"]).fillna(False).astype(bool)
+    elif "regime_on_dual" not in panel.columns:
+        panel["regime_on_dual"] = False
     panel = panel.sort_values(["stock_code", "session_index"]).reset_index(drop=True)
     panel["trade_date"] = pd.to_datetime(panel["trade_date"]).dt.date
     code_commit = _current_git_commit()

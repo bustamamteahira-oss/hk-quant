@@ -145,3 +145,62 @@ def test_run_rule_g_study_outputs_and_purged_split(tmp_path):
     assert "未修改任何实盘/冻结规则" in md
     assert "Stage A：Rule G" in md
     assert res["report_md"].endswith("rule_g_study_report.md")
+
+
+def test_run_rule_g_study_real_bundle_no_override(tmp_path):
+    from hkrocket.calendar import HKEXCalendar
+    from hkrocket.config import load_settings
+    from hkrocket.data_product import export_data_product
+    from hkrocket.storage.duckdb_store import DuckDBStore
+
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        f'data_dir: "{tmp_path / "data"}"\nreports_dir: "{tmp_path / "reports"}"\nprovider:\n  name: canonical\n  adjustment: raw\n',
+        encoding="utf-8",
+    )
+    settings = load_settings(cfg)
+    cal = HKEXCalendar()
+    sessions = cal.sessions_in_range(date(2025, 1, 2), date(2026, 6, 30))[:110]
+    rows = []
+    for code, amt_base in (("00001", 2_000_000.0), ("00002", 6_000_000.0), ("00003", 15_000_000.0)):
+        for i, d in enumerate(sessions):
+            px = 2.0 + 0.005 * i
+            vol = amt_base / px * (3.0 if i in (70, 71, 72) else 1.0)
+            amt = amt_base * (3.0 if i in (70, 71, 72) else 1.0)
+            c = px * (1.03 if i == 70 else 1.002)
+            rows.append({
+                "stock_code": code, "trade_date": d,
+                "open": px, "high": max(px, c) * 1.01, "low": min(px, c) * 0.99, "close": c,
+                "volume": vol, "amount": amt, "turnover_rate": 0.2,
+            })
+    df_all = pd.DataFrame(rows)
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        store.save_universe(
+            pd.DataFrame({
+                "stock_code": ["00001", "00002", "00003"],
+                "name": ["S1", "S2", "S3"],
+                "board": ["Main Board", "Main Board", "Main Board"],
+                "currency": ["HKD", "HKD", "HKD"],
+                "board_lot": pd.Series([1000, 1000, 1000], dtype="Int64"),
+                "instrument_type": ["ordinary", "ordinary", "ordinary"],
+            }),
+            sessions[-1], "hkex_securities_list", "current_survivors_backfill",
+        )
+        store.save_trading_calendar(cal.build_calendar_frame(sessions[0], sessions[-1]))
+        store.save_bars(df_all, "canonical", "raw", provider_used="tencent_finance", currency="HKD", policy_version="policy_v2")
+        tr_df = df_all.copy()
+        tr_df["currency"] = "HKD"
+        tr_df["provider_used"] = "tr_verified_qfq"
+        store.replace_adjusted_daily_bars_scope(tr_df, adjustment_type="tr_verified", source="canonical", policy_version="policy_v2")
+    bdir = export_data_product(settings, output_dir=tmp_path / "dist", version="v_rgs", policy_version="policy_v2")["bundle_dir"]
+
+    out_dir = tmp_path / "rgs_bundle_out"
+    res = run_rule_g_study(
+        bdir, output_dir=out_dir, horizon=10, discovery_frac=0.75,
+        block_len=5, n_boot=50, n_random_seeds=10, seed=7,
+    )
+    assert res["summary"]["dataset_version"] == "v_rgs"
+    assert res["summary"]["panel_rows"] == 330
+    assert (out_dir / "rule_g_study_report.md").exists()
+    assert (out_dir / "rule_g_high_liq_candidates.csv").exists()
+
