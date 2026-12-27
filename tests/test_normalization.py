@@ -206,3 +206,39 @@ def test_classify_instrument_excludes_non_ordinary_counters_from_ordinary_candid
         "ordinary_candidate",
     ]
 
+
+def test_hkex_suffix_classification_drs_ss_pf_s_sw():
+    from hkrocket.normalization import is_public_float_shortfall_name, is_secondary_listing_name
+
+    # -DRS / -DR MUST be excluded from ordinary_candidate even when category claims Ordinary Share / Equity.
+    assert classify_instrument("MERDEKAGOLD-DRS", "06228", "Ordinary Share", board="Main Board", currency="HKD") == "depositary_receipt"
+    assert classify_instrument("FAST RETAIL-DRS", "06288", "Equity", board="Main Board", currency="HKD") == "depositary_receipt"
+    assert classify_instrument("PT Merdeka Gold Resources Tbk - DRS", "06228", "Ordinary Share") == "depositary_receipt"
+    assert classify_instrument("EXAMPLE-DR", "06200", "Equity") == "depositary_receipt"
+    assert classify_instrument("EXAMPLE CORP", "06201", "Depositary Receipt") == "depositary_receipt"
+    assert classify_instrument("EXAMPLE-DRS-PF", "06202", "Ordinary Share") == "depositary_receipt"
+    assert is_public_float_shortfall_name("EXAMPLE-DRS-PF") is True
+    assert is_secondary_listing_name("MERDEKAGOLD-DRS") is True
+
+    # -SS (Stapled Securities) MUST be excluded as stapled_security even without 'PREFERENCE' in category.
+    assert classify_instrument("HKT-SS", "06823", "Equity", board="Main Board", currency="HKD") == "stapled_security"
+    assert classify_instrument("LANGHAM-SS", "01270", "Equity", board="Main Board", currency="HKD") == "stapled_security"
+    assert classify_instrument("HKELECTRIC-SS", "02638", "Equity", board="Main Board", currency="HKD") == "stapled_security"
+    assert classify_instrument("TRUST UNIT", "06899", "Share Stapled Units") == "stapled_security"
+    assert is_secondary_listing_name("HKT-SS") is False
+
+    # -PF is a time-varying public float shortfall status, NOT a non-ordinary product type.
+    assert classify_instrument("CHINASHENGMU-PF", "01432", "Ordinary Shares", board="Main Board", currency="HKD") == "ordinary_candidate"
+    assert classify_instrument("DIDA INC-PF", "02559", "Ordinary Shares", board="Main Board", currency="HKD") == "ordinary_candidate"
+    assert is_public_float_shortfall_name("CHINASHENGMU-PF") is True
+    assert is_public_float_shortfall_name("DIDA INC-PF") is True
+    assert is_public_float_shortfall_name("TENCENT") is False
+
+    # -S and -SW (secondary listing) stay ordinary_candidate and are flagged secondary_listing=True.
+    assert classify_instrument("EXAMPLE-S", "09901", "Equity", board="Main Board", currency="HKD") == "ordinary_candidate"
+    assert classify_instrument("BABA-SW", "09988", "Equity", board="Main Board", currency="HKD") == "ordinary_candidate"
+    assert is_secondary_listing_name("EXAMPLE-S") is True
+    assert is_secondary_listing_name("BABA-SW") is True
+    assert is_secondary_listing_name("TENCENT") is False
+
+

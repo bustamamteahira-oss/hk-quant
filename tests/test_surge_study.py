@@ -218,10 +218,24 @@ def test_build_features_emits_instrument_type_and_strict_bundle_validation(tmp_p
         validate_bundle_dir(bdir)
 
     t_redir = json.loads(json.dumps(tbls))
-    t_redir["securities"]["file"] = "daily_bars_raw.parquet"
+    t_redir["securities"]["file"] = "other_securities.parquet"
     mp.write_text(json.dumps({**good_m, "tables": t_redir}), encoding="utf-8")
     with pytest.raises(ValueError, match="must reference"):
         validate_bundle_dir(bdir)
+
+    t_alias = json.loads(json.dumps(tbls))
+    t_alias["extra_alias"] = {"file": "securities.parquet", "sha256": tbls["securities"]["sha256"]}
+    mp.write_text(json.dumps({**good_m, "tables": t_alias}), encoding="utf-8")
+    with pytest.raises(ValueError, match="reuses filename"):
+        validate_bundle_dir(bdir)
+
+    (bdir / "subdir_entry").mkdir()
+    t_dir = json.loads(json.dumps(tbls))
+    t_dir["extra_dir"] = {"file": "subdir_entry", "sha256": "a" * 64}
+    mp.write_text(json.dumps({**good_m, "tables": t_dir}), encoding="utf-8")
+    with pytest.raises(ValueError, match="not a regular file"):
+        validate_bundle_dir(bdir)
+
 
 
 

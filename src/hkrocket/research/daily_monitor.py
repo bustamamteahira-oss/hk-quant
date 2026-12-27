@@ -2184,12 +2184,25 @@ def run_daily_scan(
         )
         if c in latest.columns
     ]
+    from ..normalization import is_public_float_shortfall_name
+
+    pf_map: dict[str, bool] = {}
+    sec_pq = bdir / "securities.parquet"
+    if sec_pq.exists():
+        sec_cols_df = pd.read_parquet(sec_pq)
+        for sr in sec_cols_df.to_dict(orient="records"):
+            sc = str(sr.get("stock_code", "")).zfill(5)
+            cur_pf = sr.get("public_float_shortfall_current")
+            pf_map[sc] = bool(cur_pf) if pd.notna(cur_pf) else is_public_float_shortfall_name(sr.get("name"))
+    latest["public_float_shortfall_current"] = [
+        bool(pf_map.get(str(sc).zfill(5), False)) for sc in latest["stock_code"]
+    ]
     keep_cols = [
         "stock_code", "trade_date", "board", "raw_close", "board_lot_notional", "amount",
         "active_days_20", "win_cov_20_status", "vr20_mean", "vr20_med", "vr40_mean", "ar20_med",
         *extra_mc_cols,
         "ret_5d", "ret_20d", "rv_20_prev", "close_pos", "breakout_10", "breakout_20", "breakout_40",
-        "range_20_prev", "persist_amt_5d", "ca_prev_5s", "is_post_resume",
+        "range_20_prev", "persist_amt_5d", "ca_prev_5s", "is_post_resume", "public_float_shortfall_current",
         "mkt_breadth_pos20", "mkt_breadth_above_ma20", "regime_ew_ma60", "regime_on_dual",
         "surge_score", "surge_rank", "score_valid_components", "score_is_complete",
         "surge_score_v2", "score_v2_is_complete",
@@ -2252,6 +2265,8 @@ def run_daily_scan(
         for _, r in df.iterrows():
             rtags = ",".join([lbl for lbl, col in tag_defs if bool(r[col])])
             warns = []
+            if bool(r.get("public_float_shortfall_current", False)):
+                warns.append("公众持股量不足(-PF)")
             if bool(r["ca_prev_5s"]):
                 warns.append("近5日除权/公告")
             if bool(r["is_post_resume"]):

@@ -25,8 +25,9 @@ def _make_mc_bundle(tmp_path: Path, n_stocks: int = 12, n_sessions: int = 220) -
     cfg = tmp_path / "config.yaml"
     cfg.write_text(
         f"""
-data_dir: "{tmp_path / 'data'}"
-reports_dir: "{tmp_path / 'reports'}"
+data:
+  directory: "{tmp_path / 'data'}"
+  reports_directory: "{tmp_path / 'reports'}"
 provider:
   name: canonical
   adjustment: raw

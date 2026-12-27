@@ -11,6 +11,11 @@ from pathlib import Path
 import pandas as pd
 
 from .config import Settings
+from .normalization import (
+    classify_instrument,
+    is_public_float_shortfall_name,
+    is_secondary_listing_name,
+)
 from .storage.duckdb_store import DuckDBStore
 
 LOG = logging.getLogger(__name__)
@@ -182,6 +187,32 @@ def export_data_product(
                 or 0
             )
 
+            if ordinary_only:
+                sec_check = store.query_df(
+                    """
+                    SELECT stock_code, name, board, security_category, currency, instrument_type
+                    FROM security_master
+                    WHERE instrument_type IN ('ordinary', 'ordinary_candidate')
+                    ORDER BY stock_code
+                    """
+                )
+                bad_ord = []
+                for sr in sec_check.itertuples(index=False):
+                    rc = classify_instrument(
+                        str(sr.name or ""),
+                        str(sr.stock_code),
+                        None if pd.isna(sr.security_category) else str(sr.security_category),
+                        board=None if pd.isna(sr.board) else str(sr.board),
+                        currency=None if pd.isna(sr.currency) else str(sr.currency),
+                    )
+                    if rc in {"depositary_receipt", "stapled_security"}:
+                        bad_ord.append(f"{sr.stock_code}({sr.name})->{rc}")
+                if bad_ord:
+                    raise ValueError(
+                        "Refusing ordinary_only export: stale security_master contains non-ordinary "
+                        f"DR/SS securities {bad_ord[:10]}. Run 'hkrocket reclassify-securities' first."
+                    )
+
             if staging_dir.exists():
                 shutil.rmtree(staging_dir)
             staging_dir.mkdir(parents=True, exist_ok=True)
@@ -191,16 +222,32 @@ def export_data_product(
                 if ordinary_only
                 else ""
             )
-            tables["securities"] = _copy_query_to_parquet(
-                conn,
+            sec_raw = store.query_df(
                 f"""
                 SELECT stock_code, name, board, instrument_type, security_category,
-                       board_lot, isin, currency, first_seen, last_seen, source
+                       board_lot, isin, currency, first_seen, last_seen, source,
+                       is_secondary_listing, public_float_shortfall_current
                 FROM security_master {sec_filter}
                 ORDER BY stock_code
-                """,
-                staging_dir / "securities.parquet",
+                """
             )
+            sec_raw["is_secondary_listing"] = [
+                bool(cur) if pd.notna(cur) else is_secondary_listing_name(nm)
+                for cur, nm in zip(sec_raw["is_secondary_listing"], sec_raw["name"])
+            ]
+            sec_raw["public_float_shortfall_current"] = [
+                bool(cur) if pd.notna(cur) else is_public_float_shortfall_name(nm)
+                for cur, nm in zip(sec_raw["public_float_shortfall_current"], sec_raw["name"])
+            ]
+            sec_dest = staging_dir / "securities.parquet"
+            sec_raw.to_parquet(sec_dest, index=False, compression="zstd")
+            tables["securities"] = {
+                "file": sec_dest.name,
+                "row_count": int(len(sec_raw)),
+                "size_bytes": int(sec_dest.stat().st_size),
+                "sha256": _sha256_file(sec_dest),
+                "columns": [{"name": str(c), "type": str(t)} for c, t in sec_raw.dtypes.items()],
+            }
             tables["trading_calendar"] = _copy_query_to_parquet(
                 conn,
                 """

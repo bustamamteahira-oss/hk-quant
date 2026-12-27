@@ -212,3 +212,72 @@ def test_export_data_product_atomic_overwrite_and_allow_missing_tr_readme(tmp_pa
     manifest_after = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
     assert "tr_verified_coverage" not in manifest_after["tables"]
 
+
+def test_reclassify_and_export_excludes_drs_ss_keeps_pf_and_s(tmp_path):
+    settings = _settings(tmp_path)
+    out_root = tmp_path / "dist" / "hk_market_data"
+    d1 = date(2026, 12, 14)
+    cal = HKEXCalendar()
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        # Simulate stale security_master where -DRS and -SS were wrongly stored as ordinary_candidate.
+        store.save_universe(
+            pd.DataFrame({
+                "stock_code": ["06228", "06823", "01432", "09988"],
+                "name": ["MERDEKAGOLD-DRS", "HKT-SS", "CHINASHENGMU-PF", "BABA-SW"],
+                "board": ["Main Board"] * 4,
+                "security_category": ["Ordinary Share", "Equity", "Ordinary Shares", "Equity"],
+                "instrument_type": ["ordinary_candidate"] * 4,
+                "board_lot": pd.Series([100, 1000, 1000, 100], dtype="Int64"),
+                "currency": ["HKD"] * 4,
+            }),
+            d1, "hkex_securities_list", "current_survivors_backfill",
+        )
+        store.save_trading_calendar(cal.build_calendar_frame(d1, d1))
+        bars = pd.DataFrame([
+            {
+                "stock_code": c, "trade_date": d1,
+                "open": 10.0, "high": 10.5, "low": 9.8, "close": 10.2,
+                "volume": 10000, "amount": 100000.0, "turnover_rate": 0.1,
+            }
+            for c in ("06228", "06823", "01432", "09988")
+        ])
+        store.save_bars(bars, "canonical", "raw", provider_used="tencent_finance", currency="HKD", policy_version="policy_v2")
+
+    # Export MUST fail closed before reclassify-securities runs.
+    with pytest.raises(ValueError, match="reclassify-securities"):
+        export_data_product(
+            settings, output_dir=out_root, version="vbad", policy_version="policy_v2",
+            require_tr_verified=False, ordinary_only=True,
+        )
+
+    with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+        dry = store.reclassify_security_master(dry_run=True)
+        assert dry["type_changes_count"] == 2
+        assert dry["rows_updated"] == 0
+        applied = store.reclassify_security_master(dry_run=False)
+        assert applied["type_changes_count"] == 2
+        assert applied["rows_updated"] == 2
+        sm = store.query_df("SELECT stock_code, instrument_type, is_secondary_listing, public_float_shortfall_current FROM security_master ORDER BY stock_code")
+        assert len(sm) == 4  # Audit preservation: nothing deleted!
+        type_map = dict(zip(sm["stock_code"], sm["instrument_type"]))
+        assert type_map == {
+            "01432": "ordinary_candidate",
+            "06228": "depositary_receipt",
+            "06823": "stapled_security",
+            "09988": "ordinary_candidate",
+        }
+
+    res = export_data_product(
+        settings, output_dir=out_root, version="vclean", policy_version="policy_v2",
+        require_tr_verified=False, ordinary_only=True,
+    )
+    from pathlib import Path
+
+    sec_df = pd.read_parquet(Path(res["bundle_dir"]) / "securities.parquet")
+    assert set(sec_df["stock_code"]) == {"01432", "09988"}
+    pf_map = dict(zip(sec_df["stock_code"], sec_df["public_float_shortfall_current"]))
+    sl_map = dict(zip(sec_df["stock_code"], sec_df["is_secondary_listing"]))
+    assert pf_map == {"01432": True, "09988": False}
+    assert sl_map == {"01432": False, "09988": True}
+
+

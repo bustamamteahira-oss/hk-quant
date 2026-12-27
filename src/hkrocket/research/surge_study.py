@@ -136,6 +136,7 @@ def validate_bundle_dir(
             raise ValueError(
                 f"Bundle manifest {manifest_path} is missing required table SHA256 entries: {missing_tables}"
             )
+        seen_files: dict[str, str] = {}
         for tname, meta in tables.items():
             if not isinstance(meta, dict):
                 raise ValueError(f"Bundle manifest table entry '{tname}' must be an object")
@@ -143,6 +144,11 @@ def validate_bundle_dir(
             exp_sha = meta.get("sha256")
             if not isinstance(fname, str) or not fname.strip() or Path(fname).name != fname:
                 raise ValueError(f"Bundle manifest table '{tname}' has missing or invalid filename: {fname!r}")
+            if fname in seen_files:
+                raise ValueError(
+                    f"Bundle manifest table '{tname}' reuses filename {fname!r} already mapped to '{seen_files[fname]}'"
+                )
+            seen_files[fname] = tname
             if tname in required_table_files and fname != required_table_files[tname]:
                 raise ValueError(
                     f"Bundle manifest table '{tname}' must reference {required_table_files[tname]!r}, got {fname!r}"
@@ -154,6 +160,8 @@ def validate_bundle_dir(
             fpath = bdir / fname
             if not fpath.exists():
                 raise FileNotFoundError(f"Bundle table '{tname}' listed in manifest is missing: {fpath}")
+            if not fpath.is_file():
+                raise ValueError(f"Bundle table '{tname}' path is not a regular file: {fpath}")
             actual_sha = _sha256_file(fpath)
             if actual_sha.lower() != exp_sha.strip().lower():
                 raise ValueError(
@@ -217,9 +225,14 @@ def build_unified_surge_features(
         sec_cols = {
             str(r[0]) for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet({sec_p})").fetchall()
         }
+        raw_cols = {
+            str(r[0]) for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet({raw_p})").fetchall()
+        }
         sec_it_sel = ", instrument_type" if "instrument_type" in sec_cols else ""
         joined_it_sel = ",\n                sec.instrument_type" if "instrument_type" in sec_cols else ""
         final_it_sel = ",\n            p.instrument_type" if "instrument_type" in sec_cols else ""
+        joined_prov_sel = ",\n                r.provider_used" if "provider_used" in raw_cols else ""
+        final_prov_sel = ",\n            p.provider_used" if "provider_used" in raw_cols else ""
         query = f"""
         WITH cal AS (
             SELECT trade_date, CAST(session_index AS BIGINT) AS session_index
@@ -249,7 +262,7 @@ def build_unified_surge_features(
                 r.trade_date,
                 cal.session_index,
                 sec.board,
-                sec.board_lot{joined_it_sel},
+                sec.board_lot{joined_it_sel}{joined_prov_sel},
                 CAST(r.open AS DOUBLE) AS raw_open,
                 CAST(r.high AS DOUBLE) AS raw_high,
                 CAST(r.low AS DOUBLE) AS raw_low,
@@ -395,7 +408,7 @@ def build_unified_surge_features(
             p.stock_code,
             p.trade_date,
             CAST(p.session_index AS INTEGER) AS session_index,
-            p.board{final_it_sel},
+            p.board{final_it_sel}{final_prov_sel},
             CAST(p.board_lot AS DOUBLE) AS board_lot,
             p.raw_open,
             p.raw_high,

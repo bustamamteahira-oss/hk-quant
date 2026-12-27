@@ -20,8 +20,9 @@ def _make_monitor_bundle(tmp_path: Path, n_sessions: int = 110) -> tuple[Path, l
     cfg = tmp_path / "config.yaml"
     cfg.write_text(
         f"""
-data_dir: "{tmp_path / 'data'}"
-reports_dir: "{tmp_path / 'reports'}"
+data:
+  directory: "{tmp_path / 'data'}"
+  reports_directory: "{tmp_path / 'reports'}"
 provider:
   name: canonical
   adjustment: raw
@@ -246,8 +247,9 @@ def test_parallel_h30_exit_profiles_and_mc2m_rule(tmp_path):
     cfg = tmp_path / "config_p.yaml"
     cfg.write_text(
         f"""
-data_dir: "{tmp_path / 'data_p'}"
-reports_dir: "{tmp_path / 'reports_p'}"
+data:
+  directory: "{tmp_path / 'data_p'}"
+  reports_directory: "{tmp_path / 'reports_p'}"
 provider:
   name: canonical
   adjustment: raw

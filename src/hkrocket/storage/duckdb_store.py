@@ -11,7 +11,12 @@ from typing import Any
 import duckdb
 import pandas as pd
 
-from ..normalization import is_hkd_currency
+from ..normalization import (
+    classify_instrument,
+    is_hkd_currency,
+    is_public_float_shortfall_name,
+    is_secondary_listing_name,
+)
 
 
 def _sha256_file(path_str: Any, cache: dict[str, str | None]) -> str | None:
@@ -485,6 +490,8 @@ class DuckDBStore:
         self._ensure_column("security_master", "board_lot", "BIGINT")
         self._ensure_column("security_master", "isin", "VARCHAR")
         self._ensure_column("security_master", "currency", "VARCHAR")
+        self._ensure_column("security_master", "is_secondary_listing", "BOOLEAN")
+        self._ensure_column("security_master", "public_float_shortfall_current", "BOOLEAN")
         self._ensure_column("universe_snapshot", "security_category", "VARCHAR")
         self._ensure_column("universe_snapshot", "board_lot", "BIGINT")
         self._ensure_column("universe_snapshot", "isin", "VARCHAR")
@@ -682,6 +689,8 @@ class DuckDBStore:
         for column, default in optional_defaults.items():
             if column not in snap.columns:
                 snap[column] = default
+        snap["is_secondary_listing"] = snap["name"].map(is_secondary_listing_name).astype(bool)
+        snap["public_float_shortfall_current"] = snap["name"].map(is_public_float_shortfall_name).astype(bool)
         snap["snapshot_date"] = snapshot_date
         snap["source"] = source
         snap["universe_mode"] = universe_mode
@@ -711,6 +720,8 @@ class DuckDBStore:
                     board_lot = COALESCE(u.board_lot, sm.board_lot),
                     isin = COALESCE(u.isin, sm.isin),
                     currency = COALESCE(u.currency, sm.currency),
+                    is_secondary_listing = u.is_secondary_listing,
+                    public_float_shortfall_current = u.public_float_shortfall_current,
                     last_seen = ?, source = ?, updated_at = ?
                 FROM _universe_df AS u
                 WHERE sm.stock_code = u.stock_code
@@ -718,11 +729,13 @@ class DuckDBStore:
             self.conn.execute("""
                 INSERT INTO security_master (
                     stock_code, name, board, instrument_type, first_seen, last_seen, source,
-                    updated_at, security_category, board_lot, isin, currency
+                    updated_at, security_category, board_lot, isin, currency,
+                    is_secondary_listing, public_float_shortfall_current
                 )
                 SELECT
                     u.stock_code, u.name, u.board, u.instrument_type, ?, ?, ?, ?,
-                    u.security_category, u.board_lot, u.isin, u.currency
+                    u.security_category, u.board_lot, u.isin, u.currency,
+                    u.is_secondary_listing, u.public_float_shortfall_current
                 FROM _universe_df AS u
                 WHERE NOT EXISTS (SELECT 1 FROM security_master sm WHERE sm.stock_code = u.stock_code)
             """, [snapshot_date, snapshot_date, source, now])
@@ -732,6 +745,82 @@ class DuckDBStore:
             raise
         finally:
             self.conn.unregister("_universe_df")
+
+    def reclassify_security_master(self, *, dry_run: bool = False) -> dict[str, Any]:
+        """Re-apply current ``classify_instrument`` and listing-status rules to ``security_master``.
+
+        Never deletes rows: non-ordinary securities (e.g. ``depositary_receipt``,
+        ``stapled_security``) stay in ``security_master`` for full auditability, and
+        ``-PF`` stays ordinary with ``public_float_shortfall_current=True``.
+        """
+        df = self.query_df(
+            """
+            SELECT stock_code, name, board, instrument_type, security_category, currency,
+                   is_secondary_listing, public_float_shortfall_current
+            FROM security_master
+            ORDER BY stock_code
+            """
+        )
+        changes: list[dict[str, Any]] = []
+        pf_codes: list[str] = []
+        sec_list_codes: list[str] = []
+        updates: list[tuple[str, bool, bool, str]] = []
+        for row in df.itertuples(index=False):
+            code = str(row.stock_code)
+            new_type = classify_instrument(
+                str(row.name or ""),
+                code,
+                None if pd.isna(row.security_category) else str(row.security_category),
+                board=None if pd.isna(row.board) else str(row.board),
+                currency=None if pd.isna(row.currency) else str(row.currency),
+            )
+            new_sec = is_secondary_listing_name(row.name)
+            new_pf = is_public_float_shortfall_name(row.name)
+            if new_sec:
+                sec_list_codes.append(code)
+            if new_pf:
+                pf_codes.append(code)
+            old_type = "" if pd.isna(row.instrument_type) else str(row.instrument_type)
+            old_sec = None if pd.isna(row.is_secondary_listing) else bool(row.is_secondary_listing)
+            old_pf = None if pd.isna(row.public_float_shortfall_current) else bool(row.public_float_shortfall_current)
+            if new_type != old_type or old_sec is not new_sec or old_pf is not new_pf:
+                updates.append((new_type, new_sec, new_pf, code))
+                if new_type != old_type:
+                    changes.append({
+                        "stock_code": code,
+                        "name": str(row.name or ""),
+                        "old_type": old_type,
+                        "new_type": new_type,
+                        "is_secondary_listing": new_sec,
+                        "public_float_shortfall_current": new_pf,
+                    })
+        if updates and not dry_run:
+            now = datetime.now(timezone.utc).replace(tzinfo=None)
+            self.conn.execute("BEGIN TRANSACTION")
+            try:
+                self.conn.executemany(
+                    """
+                    UPDATE security_master
+                    SET instrument_type = ?, is_secondary_listing = ?,
+                        public_float_shortfall_current = ?, updated_at = ?
+                    WHERE stock_code = ?
+                    """,
+                    [(nt, ns, npf, now, code) for nt, ns, npf, code in updates],
+                )
+                self.conn.execute("COMMIT")
+            except Exception:
+                self.conn.execute("ROLLBACK")
+                raise
+        return {
+            "total_checked": int(len(df)),
+            "rows_updated": 0 if dry_run else int(len(updates)),
+            "rows_needing_update": int(len(updates)),
+            "type_changes_count": int(len(changes)),
+            "type_changes": changes,
+            "secondary_listing_codes": sec_list_codes,
+            "public_float_shortfall_codes": pf_codes,
+            "dry_run": bool(dry_run),
+        }
 
     def save_historical_security_listings(
         self, frame: pd.DataFrame, source: str = "webbsite_ccby"

@@ -44,7 +44,7 @@ from .surge_study import (
 
 LOG = logging.getLogger(__name__)
 
-RULE_G_STUDY_SCHEMA_VERSION = "2.1.1"
+RULE_G_STUDY_SCHEMA_VERSION = "2.2.0"
 
 GAP_BUCKET_ORDER: tuple[str, ...] = (
     "gap_down_lt_-5pct",
@@ -639,8 +639,8 @@ def _diagnose_bad_bars(
     fixed_pt: float,
     fixed_sl: float,
     price_prefix: str = "tr_",
-) -> tuple[pd.DataFrame, list[dict]]:
-    """Diagnose exact root causes and worst dates behind ``invalid_future_prices`` / ``bad_future_bar``.
+) -> tuple[pd.DataFrame, pd.DataFrame, list[dict]]:
+    """Diagnose exact root causes, unique bad bars vs window hits, and worst dates.
 
     Strictly indexes forward bars by XHKG ``session_index`` within ``[sig_sidx + 1, sig_sidx + horizon]``
     (never crossing suspension gaps by raw row offset). Also evaluates a strictly observational
@@ -653,7 +653,16 @@ def _diagnose_bad_bars(
     highs = _safe_num_col(panel, f"{price_prefix}high")
     lows = _safe_num_col(panel, f"{price_prefix}low")
     closes = _safe_num_col(panel, f"{price_prefix}close")
+    raw_opens = _safe_num_col(panel, "raw_open")
+    raw_highs = _safe_num_col(panel, "raw_high")
+    raw_lows = _safe_num_col(panel, "raw_low")
+    raw_closes = _safe_num_col(panel, "raw_close")
     vols = _safe_num_col(panel, "volume")
+    prov_arr = (
+        panel["provider_used"].fillna("").astype(str).to_numpy()
+        if "provider_used" in panel.columns
+        else np.full(n, "", dtype=object)
+    )
     sidx = panel["session_index"].to_numpy(dtype="int64")
     dates = panel["trade_date"].to_numpy()
     codes = panel["stock_code"].astype(str).to_numpy()
@@ -715,32 +724,77 @@ def _diagnose_bad_bars(
         return float(last_c / eo - 1.0) if math.isfinite(last_c) else None
 
     bad_sig_mask = rule_g_dedup & ((tb_st == STATUS_BAD_FUTURE) | (ch_lab_st == CH_BAD_FUTURE))
-    date_counter: Counter[str] = Counter()
+    date_hit_counter: Counter[str] = Counter()
+    date_unique_bars: dict[str, set[tuple[str, str]]] = {}
+    detail_map: dict[tuple[str, str, str], dict] = {}
     rows: list[dict] = []
 
     for sp_name, sp_mask in split_masks:
         for tier_name, lo_t, hi_t in (("all", 1_000_000.0, math.inf), *LIQ_TIERS_DISJOINT):
             sub_idx = np.flatnonzero(bad_sig_mask & sp_mask & _tier_mask(amt, lo_t, hi_t))
             bar_counts: Counter[str] = Counter()
+            unique_bars_by_rsn: dict[str, set[tuple[str, str]]] = {}
             sig_counts: Counter[str] = Counter()
+            sig_only_counts: Counter[str] = Counter()
             clamped_rets: list[float] = []
             for pos in sub_idx.tolist():
                 seen_reasons: set[str] = set()
                 sig_code = codes[pos]
                 sig_s = int(sidx[pos])
+                is_tb_bad = bool(tb_st[pos] == STATUS_BAD_FUTURE)
+                is_ch_bad = bool(ch_lab_st[pos] == CH_BAD_FUTURE)
                 end_p = min(n, pos + horizon + 1)
                 for p in range(pos + 1, end_p):
                     if codes[p] != sig_code or (int(sidx[p]) - sig_s) > horizon:
                         break
                     rsn = _bar_reason(opens[p], highs[p], lows[p], closes[p], vols[p])
                     if rsn != "valid":
+                        dt_s = str(dates[p])
                         bar_counts[rsn] += 1
+                        unique_bars_by_rsn.setdefault(rsn, set()).add((sig_code, dt_s))
                         seen_reasons.add(rsn)
-                        if tier_name == "all" and rsn != "zero_volume":
-                            date_counter[f"{dates[p]}:{rsn}"] += 1
+                        if tier_name == "all":
+                            dkey = (sig_code, dt_s, rsn)
+                            rec = detail_map.get(dkey)
+                            if rec is None:
+                                rec = {
+                                    "stock_code": sig_code,
+                                    "trade_date": dt_s,
+                                    "bad_bar_reason": rsn,
+                                    "splits": {sp_name},
+                                    "raw_open": raw_opens[p],
+                                    "raw_high": raw_highs[p],
+                                    "raw_low": raw_lows[p],
+                                    "raw_close": raw_closes[p],
+                                    "tr_open": opens[p],
+                                    "tr_high": highs[p],
+                                    "tr_low": lows[p],
+                                    "tr_close": closes[p],
+                                    "volume": vols[p],
+                                    "amount": amt[p],
+                                    "provider_used": str(prov_arr[p]),
+                                    "rule_g_window_hits": 0,
+                                    "n_tb_bad_future_windows": 0,
+                                    "n_ch_bad_future_windows": 0,
+                                }
+                                detail_map[dkey] = rec
+                            else:
+                                rec["splits"].add(sp_name)
+                            rec["rule_g_window_hits"] += 1
+                            if is_tb_bad:
+                                rec["n_tb_bad_future_windows"] += 1
+                            if is_ch_bad:
+                                rec["n_ch_bad_future_windows"] += 1
+                            if rsn != "zero_volume":
+                                k_dr = f"{dt_s}:{rsn}"
+                                date_hit_counter[k_dr] += 1
+                                date_unique_bars.setdefault(k_dr, set()).add((sig_code, dt_s))
                 for rsn in seen_reasons:
                     sig_counts[rsn] += 1
-                if seen_reasons == {"close_outside_hl_le_1pct"} and tb_st[pos] == STATUS_BAD_FUTURE:
+                if len(seen_reasons) == 1:
+                    only_r = next(iter(seen_reasons))
+                    sig_only_counts[only_r] += 1
+                if seen_reasons == {"close_outside_hl_le_1pct"} and is_tb_bad:
                     rc = _sim_tb_clamped(pos)
                     if rc is not None and math.isfinite(rc):
                         clamped_rets.append(rc)
@@ -762,6 +816,8 @@ def _diagnose_bad_bars(
                     "bad_bar_reason": rsn,
                     "total_bad_signals_in_slice": total_bad,
                     "signals_affected": int(sig_counts[rsn]),
+                    "signals_affected_only_this_reason": int(sig_only_counts[rsn]),
+                    "unique_bad_bars": int(len(unique_bars_by_rsn.get(rsn, set()))),
                     "bad_bars_encountered": int(bar_counts[rsn]),
                     "close_clamp_1pct_only_recoverable_n": int(len(clamped_rets)) if rsn == "close_outside_hl_le_1pct" else 0,
                     "close_clamp_1pct_only_tb_mean": (
@@ -771,11 +827,52 @@ def _diagnose_bad_bars(
                     ),
                 })
 
-    worst_dates = [
-        {"date_and_reason": k, "bad_bar_hits_in_rule_g": int(v)}
-        for k, v in date_counter.most_common(15)
+    detail_rows: list[dict] = []
+    for rec in detail_map.values():
+        detail_rows.append({
+            "stock_code": rec["stock_code"],
+            "trade_date": rec["trade_date"],
+            "bad_bar_reason": rec["bad_bar_reason"],
+            "splits": ",".join(sorted(rec["splits"])),
+            "raw_open": rec["raw_open"],
+            "raw_high": rec["raw_high"],
+            "raw_low": rec["raw_low"],
+            "raw_close": rec["raw_close"],
+            "tr_open": rec["tr_open"],
+            "tr_high": rec["tr_high"],
+            "tr_low": rec["tr_low"],
+            "tr_close": rec["tr_close"],
+            "volume": rec["volume"],
+            "amount": rec["amount"],
+            "provider_used": rec["provider_used"],
+            "rule_g_window_hits": int(rec["rule_g_window_hits"]),
+            "n_tb_bad_future_windows": int(rec["n_tb_bad_future_windows"]),
+            "n_ch_bad_future_windows": int(rec["n_ch_bad_future_windows"]),
+        })
+    detail_cols = [
+        "stock_code", "trade_date", "bad_bar_reason", "splits",
+        "raw_open", "raw_high", "raw_low", "raw_close",
+        "tr_open", "tr_high", "tr_low", "tr_close",
+        "volume", "amount", "provider_used",
+        "rule_g_window_hits", "n_tb_bad_future_windows", "n_ch_bad_future_windows",
     ]
-    return pd.DataFrame(rows), worst_dates
+    bad_bar_rows_df = (
+        pd.DataFrame(detail_rows, columns=detail_cols)
+        .sort_values(["rule_g_window_hits", "trade_date", "stock_code"], ascending=[False, False, True])
+        .reset_index(drop=True)
+        if detail_rows
+        else pd.DataFrame(columns=detail_cols)
+    )
+
+    worst_dates = [
+        {
+            "date_and_reason": k,
+            "unique_bad_bars": int(len(date_unique_bars.get(k, set()))),
+            "bad_bar_hits_in_rule_g": int(v),
+        }
+        for k, v in date_hit_counter.most_common(15)
+    ]
+    return pd.DataFrame(rows), bad_bar_rows_df, worst_dates
 
 
 def _sha256_file(path: Path) -> str:
@@ -856,21 +953,25 @@ def run_rule_g_study(
     _sidx_to_date_override: dict[int, date] | None = None,
     _regime_override: pd.DataFrame | None = None,
 ) -> dict:
-    """Stage A v2.1.0 Rule G attribution, label-status audit, ADV20 matrix, and template study.
+    """Stage A v2.2.0 Rule G attribution, label-status audit, ADV20 matrix, and template study.
 
-    Key statistical invariants (fixes v2.0.0 audit findings):
+    Key statistical invariants (preserves v2.1.1 fixes plus v2.2.0 audit upgrades):
     - Pure calendar-horizon Discovery purge (``sidx + horizon < holdout_sidx``), eliminating the
       asymmetric ``full_window_end_date=None`` drop bias on pre-Holdout bad/gap bars.
     - Full mutually exclusive label-status reconciliation (``n_unclassified == 0`` asserted for
-      every slice across BOTH Fixed-TB and Chandelier) + bad-bar root-cause diagnostics.
+      every slice across BOTH Fixed-TB and Chandelier), dual bad-bar counting (unique bad bars
+      vs window exposure hits), and row-level ``rule_g_bad_bar_rows.csv`` attribution.
     - Circular moving-block bootstrap with shared draw batch, split ``p_min_centered`` vs
-      ``p_min_equal_tailed`` resolution fields, and zero hardcoded ``p=1.0`` placeholders.
-    - Cooldown-constrained random baseline reported alongside legacy unconstrained baseline.
+      ``p_min_equal_tailed`` resolution fields, separate ``n_boot_valid_tb`` / ``n_boot_valid_ch``
+      diagnostics, and zero hardcoded ``p=1.0`` placeholders.
+    - Cooldown-constrained random baseline reported alongside legacy unconstrained baseline,
+      with ``overlap_share`` and ``fill_rate`` surfaced directly in Markdown report tables.
     - Structural pre-signal ``amount_median_20`` (ADV20) x signal-day ``amount`` matrix.
     - Clean multiple-testing families: ``H8_RULE_G_REF`` excluded from candidate selection/F4;
-      ``leave_one_out`` and ``single_condition`` BH q-values computed separately.
-    - Atomic staging-directory promotion with ``0o644`` file perms, ``-dirty`` git marker,
-      and bundle SHA256 verification.
+      ``leave_one_out`` and ``single_condition`` BH q-values computed separately and both shown
+      in Markdown alongside disjoint-tier F3 Discovery gap results.
+    - Atomic staging-directory promotion with ``0o644`` file perms, ``-dirty`` git marker
+      (ignoring untracked files), and fail-closed bundle SHA256 verification.
     """
     t0 = time.perf_counter()
     rng = np.random.default_rng(int(seed))
@@ -1145,6 +1246,7 @@ def run_rule_g_study(
                             "n_common_days_tb": int(d_tb["n_days"]),
                             "n_calendar_days": int(d_tb["n_calendar_days"]),
                             "n_boot_valid_tb": int(d_tb["n_boot_valid"]),
+                            "n_boot_valid_ch": int(d_ch["n_boot_valid"]),
                             **stats,
                             "diff_vs_flat_tb_mean": d_tb["diff_mean"],
                             "diff_vs_flat_tb_event_mean": d_tb["event_diff_mean"],
@@ -1233,6 +1335,7 @@ def run_rule_g_study(
                     "n_common_days_tb": int(d_tb["n_days"]),
                     "n_calendar_days": int(d_tb["n_calendar_days"]),
                     "n_boot_valid_tb": int(d_tb["n_boot_valid"]),
+                    "n_boot_valid_ch": int(d_ch["n_boot_valid"]),
                     **stats,
                     "loo_keep_gain_tb": loo_gain_tb,
                     "loo_keep_gain_ch": loo_gain_ch,
@@ -1439,7 +1542,7 @@ def run_rule_g_study(
         adv20_df = pd.DataFrame(adv_rows)
 
         # Bad-bar root-cause diagnostics (strictly observational, does NOT mutate frozen exits.py!).
-        bad_bar_df, worst_bad_bar_dates = _diagnose_bad_bars(
+        bad_bar_df, bad_bar_rows_df, worst_bad_bar_dates = _diagnose_bad_bars(
             panel, rule_g_dedup, tb_st, ch_lab_st, split_masks, amt,
             horizon=int(horizon), fixed_pt=float(fixed_pt), fixed_sl=float(fixed_sl),
         )
@@ -1545,6 +1648,7 @@ def run_rule_g_study(
                         "n_common_days_tb": int(d_tb["n_days"]),
                         "n_calendar_days": int(d_tb["n_calendar_days"]),
                         "n_boot_valid_tb": int(d_tb["n_boot_valid"]),
+                        "n_boot_valid_ch": int(d_ch["n_boot_valid"]),
                         **stats,
                         "matched_rand_tb_mean": rm_tb["mean"],
                         "emp_pct_vs_rand_tb": rm_tb["empirical_pct"],
@@ -1651,6 +1755,7 @@ def run_rule_g_study(
         csv_targets: dict[str, pd.DataFrame] = {
             "rule_g_label_status_audit.csv": status_audit_df,
             "rule_g_bad_bar_diagnostics.csv": bad_bar_df,
+            "rule_g_bad_bar_rows.csv": bad_bar_rows_df,
             "rule_g_gap_buckets.csv": gap_df,
             "rule_g_condition_ablation.csv": ablation_df,
             "rule_g_interactions.csv": inter_df,
@@ -1666,17 +1771,25 @@ def run_rule_g_study(
         # Multiple-testing families counting ONLY actual finite non-NaN hypothesis test p-values!
         p_min_centered = float(1.0 / (int(n_boot) + 1.0))
         p_min_equal_tailed = float(2.0 / (int(n_boot) + 1.0))
-        valid_boot_parts = [
-            df_p["n_boot_valid_tb"]
-            for df_p in (gap_df, ablation_df, liq_df, hl_df)
-            if (not df_p.empty) and ("n_boot_valid_tb" in df_p.columns)
-        ]
-        if valid_boot_parts:
-            vb_all = pd.to_numeric(pd.concat(valid_boot_parts, ignore_index=True), errors="coerce")
-            vb_pos = vb_all[np.isfinite(vb_all) & (vb_all > 0)]
-            min_n_boot_valid = int(vb_pos.min()) if not vb_pos.empty else 0
-        else:
-            min_n_boot_valid = 0
+
+        def _min_pos_boot(dfs: tuple[pd.DataFrame, ...], col: str, split_filter: str | None = None) -> int:
+            parts = []
+            for df_p in dfs:
+                if df_p.empty or col not in df_p.columns:
+                    continue
+                sub = df_p[df_p["split"] == split_filter] if (split_filter is not None and "split" in df_p.columns) else df_p
+                if not sub.empty:
+                    parts.append(sub[col])
+            if not parts:
+                return 0
+            vals = pd.to_numeric(pd.concat(parts, ignore_index=True), errors="coerce")
+            pos = vals[np.isfinite(vals) & (vals > 0)]
+            return int(pos.min()) if not pos.empty else 0
+
+        min_n_boot_valid = _min_pos_boot((gap_df, ablation_df, liq_df, hl_df), "n_boot_valid_tb")
+        min_n_boot_valid_tb_disc = _min_pos_boot((gap_df, ablation_df, liq_df, hl_df), "n_boot_valid_tb", "discovery")
+        min_n_boot_valid_tb_ho = _min_pos_boot((gap_df, ablation_df, liq_df, hl_df), "n_boot_valid_tb", "holdout")
+        min_n_boot_valid_ch_disc = _min_pos_boot((gap_df, ablation_df, hl_df), "n_boot_valid_ch", "discovery")
         p_min_equal_tailed_worst_case = (
             float(2.0 / (min_n_boot_valid + 1.0)) if min_n_boot_valid > 0 else float("nan")
         )
@@ -1723,10 +1836,10 @@ def run_rule_g_study(
             f"- 对账核验：`reconciliation_ok={reconciliation_ok}` | `label_status_reconciliation_ok={label_status_reconciliation_ok}` | Discovery `{reconciliation_checks['discovery']}` | Holdout `{reconciliation_checks['holdout']}`",
             f"- Purged 切分：Discovery 严格按固定交易日历 `sidx + {horizon} < holdout_sidx`（`holdout_start={holdout_start}`）；实际边界 purge `{disc_purged_boundary_n}` 条（旧版 `full_window_end_date=None` 会误丢 `{legacy_dropped_pre_ho_n}` 条 pre-Holdout 坏K/缺口样本，现已消除！）。",
             f"- **样本局限警告**：`current_survivors_backfill`（无退市股，存在幸存者偏差）；当前切分点 `{holdout_start}` 在多轮审计中已被多次查看，不再属于盲测 Holdout（本报告称作「历史 Holdout 复核（非盲测）」，后续 Stage A3 应使用多折 Purged Walk-Forward 或前向台账验证）。",
-            f"- Bootstrap 精度：Circular MBB `block_len={block_len}`, `n_boot={n_boot:,}`（单批共享抽样）| 理论 `p_min_equal_tailed={p_min_equal_tailed:.6f}` | 实测最差 `min_n_boot_valid={min_n_boot_valid}`（`p_min_worst={worst_p_str}`，实际能否分辨主族 Bonferroni：`{bootstrap_resolves_primary_bonf_actual}`）| `p_min_centered={p_min_centered:.6f}` | 理论能否分辨主族 Bonferroni：`{bootstrap_resolves_primary_bonf}` | 理论能否分辨全表 Bonferroni：`{bootstrap_resolves_all_cells}`",
+            f"- Bootstrap 精度：Circular MBB `block_len={block_len}`, `n_boot={n_boot:,}`（单批共享抽样）| 理论 `p_min_equal_tailed={p_min_equal_tailed:.6f}` | 实测最差 TB `min_n_boot_valid={min_n_boot_valid}`（Disc `{min_n_boot_valid_tb_disc}` / HO `{min_n_boot_valid_tb_ho}`，`p_min_worst={worst_p_str}`，实际能否分辨主族 Bonferroni：`{bootstrap_resolves_primary_bonf_actual}`）| CH Disc 最差 `{min_n_boot_valid_ch_disc}` | `p_min_centered={p_min_centered:.6f}` | 理论能否分辨主族 Bonferroni：`{bootstrap_resolves_primary_bonf}` | 理论能否分辨全表 Bonferroni：`{bootstrap_resolves_all_cells}`",
             f"- 多重检验分族（仅计非空实际检验，不含 NaN 与参考占位行）：主筛选族 `{primary_disc_n}`（F1_LOO `{f1_loo_n}` / F1b_Single `{f1_single_n}` / F2_MidHigh_H1-H7 `{f2_n}` / F3_Gap（含 `Rule_G` 与 `Base_Liquid_Pool` 的 `all` 与互斥三层）`{f3_n}`，`0.05/N={bonf_primary_disc:.6f}`）| F4 历史 Holdout 复核（非盲测） `{f4_n}` | 次要 Chandelier `{f_sec_ch_n}` | 全表非空 p 值单元格 `{total_pval_cells}`",
             f"- 拆股成交量检查：`vr20 >= 2` 但 `adj_vr20 < 2` 冲突信号 `{split_vol_mismatch_n}` 条（见消融表 `RULE_G_WITH_ADJ_VR20` 对照）。",
-            "- 说明：本报告为纯研究诊断，**未修改任何实盘/冻结规则**；高开 `>+5%` 亦未硬拦截；`exits.py` 严格 OHLCV 校验未放宽（坏 K 根因与仅将越界 `close` 钳位至 `[low, high]` 的观测敏感性见 `rule_g_bad_bar_diagnostics.csv`）；`rule_g_cost_sensitivity.csv` 采用保守口径（仅对策略扣双边成本，基准池按零成本计）。",
+            f"- 说明：本报告为纯研究诊断，**未修改任何实盘/冻结规则**；高开 `>+5%` 亦未硬拦截；`exits.py` 严格 OHLCV 校验未放宽（坏 K 双口径汇总见 `rule_g_bad_bar_diagnostics.csv`，逐棒明细共 `{len(bad_bar_rows_df)}` 根见 `rule_g_bad_bar_rows.csv`）；`rule_g_cost_sensitivity.csv` 采用保守口径（仅对策略扣双边成本，基准池按零成本计）。",
             "",
             "## 1. 开盘跳空分档（Rule G 与 Base_Liquid_Pool，全流动性 `amt>=1m`）",
             "",
@@ -1741,6 +1854,22 @@ def run_rule_g_study(
                 f"| `{r['population']}` | `{r['split']}` | `{r['entry_gap_bucket']}` | {int(r['n_tb'])}/{int(r['n_signals'])} | {int(r['n_right_censored_tb'])} | {int(r['n_common_days_tb'])} "
                 f"| {_pct(r['touch_30_rate'])} | {_pct(r['fixed_tb_gross_mean'], True)} "
                 f"| {_pct(r['chandelier_gross_mean'], True)} | {ci} | {pv} |"
+            )
+
+        md.extend([
+            "",
+            "### 1b. 开盘跳空分档 — Discovery 互斥成交额层（补齐 F3 全部声明检验；Holdout 分层见 `rule_g_gap_buckets.csv`）",
+            "",
+            "| 样本池 | 分层 | 跳空区间 | 有效TB/信号 | 共同日 | TB毛均 | 相对平开TB日均差(95%CI) | p(eq-tail) |",
+            "| --- | --- | --- | ---: | ---: | ---: | --- | ---: |",
+        ])
+        g_disj = gap_df[(gap_df["split"] == "discovery") & (gap_df["liquidity_tier"] != "all")]
+        for _, r in g_disj.iterrows():
+            ci = f"{_pct(r['diff_vs_flat_tb_mean'], True)} [{_pct(r['diff_vs_flat_tb_ci95_lo'], True)}, {_pct(r['diff_vs_flat_tb_ci95_hi'], True)}]"
+            pv = "—" if pd.isna(r["diff_vs_flat_tb_p"]) else f"{float(r['diff_vs_flat_tb_p']):.4f}"
+            md.append(
+                f"| `{r['population']}` | `{r['liquidity_tier']}` | `{r['entry_gap_bucket']}` | {int(r['n_tb'])}/{int(r['n_signals'])} | {int(r['n_common_days_tb'])} "
+                f"| {_pct(r['fixed_tb_gross_mean'], True)} | {ci} | {pv} |"
             )
 
         md.extend([
@@ -1762,26 +1891,45 @@ def run_rule_g_study(
 
         md.extend([
             "",
-            "## 3. 流动性互斥分层（信号日成交额）与双随机对照（含覆盖率）",
+            "### 2b. 单条件反事实归因（完整呈现 F1b 独立 BH 家族：满足该条件减对照池不满足该条件）",
             "",
-            "| 切分 | 成交额分层 | 池n | 有效TB/RuleG (覆盖) | 右删失TB/CH | RuleG TB毛均 | 无约束随机 | 冷却匹配随机 | CH毛均 | GEM占比 | 波动中位 |",
-            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            "| 切分 | 条件 | 有效TB/信号 | 条件组TB毛均 | 单条件相对完整G | 共同日 | 日均配对差(有-无) | p(eq-tail) | BH q(F1b) |",
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ])
+        ab_sc = ablation_df[(ablation_df["mode"] == "single_condition") & ablation_df["split"].isin(("discovery", "holdout"))]
+        for _, r in ab_sc.iterrows():
+            qv = "—" if pd.isna(r.get("bh_q_value_single_tb")) else f"{float(r['bh_q_value_single_tb']):.4f}"
+            pv = "—" if pd.isna(r.get("excess_tb_p")) else f"{float(r['excess_tb_p']):.4f}"
+            md.append(
+                f"| `{r['split']}` | `{r['condition']}` | {int(r['n_tb'])}/{int(r['n_signals'])} | {_pct(r['fixed_tb_gross_mean'], True)} "
+                f"| {_pct(r['single_vs_full_delta_tb'], True)} | {int(r['n_common_days_tb'])} "
+                f"| {_pct(r['excess_tb_vs_ref'], True)} | {pv} | {qv} |"
+            )
+
+        md.extend([
+            "",
+            "## 3. 流动性互斥分层（信号日成交额）与双随机对照（含覆盖率、重叠率与填充率）",
+            "",
+            "| 切分 | 成交额分层 | 池n | 有效TB/RuleG (覆盖) | 右删失TB/CH | RuleG TB毛均 | 无约束随机 | 冷却匹配随机 | 重叠率(G/随机) | 填充率 | CH毛均 | GEM占比 | 波动中位 |",
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ])
         lq_sub = liq_df[liq_df["band_type"] == "disjoint"]
         for _, r in lq_sub.iterrows():
+            ov_s = f"{_pct(r['rule_g_overlap_share'])}/{_pct(r['constrained_rand_overlap_share'])}"
             md.append(
                 f"| `{r['split']}` | `{r['liquidity_tier']}` | {int(r['pool_n'])} | {int(r['n_tb'])}/{int(r['rule_g_n'])} ({_pct(r['tb_coverage_rate'])}) "
                 f"| {int(r['n_right_censored_tb'])}/{int(r['n_right_censored_ch'])} "
                 f"| {_pct(r['rule_g_tb_mean'], True)} | {_pct(r['matched_rand_tb_mean'], True)} | {_pct(r['constrained_rand_tb_mean'], True)} "
+                f"| {ov_s} | {_pct(r['constrained_rand_fill_rate'])} "
                 f"| {_pct(r['rule_g_ch_mean'], True)} | {_pct(r['gem_share'])} | {_pct(r['median_rv20'])} |"
             )
 
         md.extend([
             "",
-            "## 4. 异构启动模板（主族 F2：H1-H7 × `amt_3m_10m` / `amt_>=10m` -> 历史 Holdout 复核（非盲测）；含 `amt_1m_3m` 与 `H8` 对照列）",
+            "## 4. 异构启动模板（主族 F2：H1-H7 × `amt_3m_10m` / `amt_>=10m` -> 历史 Holdout 复核（非盲测）；含 `amt_1m_3m`、`H8` 与重叠率）",
             "",
-            "| 模板 | 分层 | 切分 | 有效TB/信号 (覆盖) | TB毛均 | CH毛均 | 相对同池TB超额(95%CI) | p(eq-tail) | 主族入选 | q(Disc F2) | q(Disc全3层) | q(HO复核F4) |",
-            "| --- | --- | --- | ---: | ---: | ---: | --- | ---: | --- | ---: | ---: | ---: |",
+            "| 模板 | 分层 | 切分 | 有效TB/信号 (覆盖) | TB毛均 | CH毛均 | 相对同池TB超额(95%CI) | 重叠率(模板/随机) | 填充率 | p(eq-tail) | 主族入选 | q(Disc F2) | q(Disc全3层) | q(HO复核F4) |",
+            "| --- | --- | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: |",
         ])
         for _, r in hl_df.iterrows():
             q_f2 = "—" if pd.isna(r.get("bh_q_value_disc_mid_high_tb")) else f"{float(r['bh_q_value_disc_mid_high_tb']):.4f}"
@@ -1790,21 +1938,22 @@ def run_rule_g_study(
             pv = "—" if pd.isna(r.get("excess_tb_p")) else f"{float(r['excess_tb_p']):.4f}"
             sel = "COMP" if bool(r.get("is_comparator", False)) else ("YES" if bool(r.get("selected_on_discovery", False)) else "no")
             ci = f"{_pct(r['excess_tb_daily_mean'], True)} [{_pct(r['excess_tb_ci95_lo'], True)}, {_pct(r['excess_tb_ci95_hi'], True)}]"
+            ov_s = f"{_pct(r['arch_overlap_share'])}/{_pct(r['constrained_rand_overlap_share'])}"
             md.append(
                 f"| `{r['archetype']}` | `{r['liquidity_tier']}` | `{r['split']}` | {int(r['n_tb'])}/{int(r['n_signals'])} ({_pct(r['tb_coverage_rate'])}) "
-                f"| {_pct(r['fixed_tb_gross_mean'], True)} | {_pct(r['chandelier_gross_mean'], True)} | {ci} | {pv} | {sel} | {q_f2} | {q_all} | {q_ho} |"
+                f"| {_pct(r['fixed_tb_gross_mean'], True)} | {_pct(r['chandelier_gross_mean'], True)} | {ci} | {ov_s} | {_pct(r['constrained_rand_fill_rate'])} | {pv} | {sel} | {q_f2} | {q_all} | {q_ho} |"
             )
 
         if worst_bad_bar_dates:
             md.extend([
                 "",
-                "## 5. Rule G 未来窗口坏 K 集中异常日（Top 10，不含 zero_volume）",
+                "## 5. Rule G 未来窗口坏 K 集中异常日（Top 10，不含 zero_volume；双口径，逐棒明细见 `rule_g_bad_bar_rows.csv`）",
                 "",
-                "| 日期:原因 | 命中次数 |",
-                "| --- | ---: |",
+                "| 日期:原因 | 唯一异常K | 窗口命中数 |",
+                "| --- | ---: | ---: |",
             ])
             for item in worst_bad_bar_dates[:10]:
-                md.append(f"| `{item['date_and_reason']}` | {item['bad_bar_hits_in_rule_g']} |")
+                md.append(f"| `{item['date_and_reason']}` | {item['unique_bad_bars']} | {item['bad_bar_hits_in_rule_g']} |")
 
         report_stage_path = stage_dir / "rule_g_study_report.md"
         _atomic_write_text(report_stage_path, "\n".join(md) + "\n")
@@ -1840,6 +1989,9 @@ def run_rule_g_study(
             "block_len": int(block_len),
             "n_boot": int(n_boot),
             "min_n_boot_valid": int(min_n_boot_valid),
+            "min_n_boot_valid_tb_disc": int(min_n_boot_valid_tb_disc),
+            "min_n_boot_valid_tb_ho": int(min_n_boot_valid_tb_ho),
+            "min_n_boot_valid_ch_disc": int(min_n_boot_valid_ch_disc),
             "p_min_centered": p_min_centered,
             "p_min_equal_tailed": p_min_equal_tailed,
             "p_min_equal_tailed_worst_case": p_min_equal_tailed_worst_case if math.isfinite(p_min_equal_tailed_worst_case) else None,
@@ -1848,6 +2000,7 @@ def run_rule_g_study(
             "panel_rows": int(len(panel)),
             "rule_g_dedup_signals": int(rule_g_dedup.sum()),
             "split_vol_mismatch_n": split_vol_mismatch_n,
+            "bad_bar_unique_rows_n": int(len(bad_bar_rows_df)),
             "reconciliation_ok": reconciliation_ok,
             "label_status_reconciliation_ok": label_status_reconciliation_ok,
             "reconciliation_checks": reconciliation_checks,

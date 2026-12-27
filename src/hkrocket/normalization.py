@@ -132,6 +132,29 @@ def normalize_universe(frame: pd.DataFrame) -> pd.DataFrame:
     return output
 
 
+def is_public_float_shortfall_name(name: Any) -> bool:
+    """Return True if an HKEX short name carries the current ``-PF`` status marker.
+
+    Under HKEX Rule 13.32F, ``-PF`` denotes a significant public float shortfall
+    (a time-varying listing status, NOT a non-ordinary security type). Never apply
+    the current flag retroactively to exclude historical research data.
+    """
+    if name is None or pd.isna(name):
+        return False
+    return str(name).upper().strip().endswith(("-PF", " PF"))
+
+
+def is_secondary_listing_name(name: Any) -> bool:
+    """Return True if an HKEX short name carries a secondary-listing marker (``-S``, ``-SW``, ``-DRS``).
+
+    Does NOT match ``-SS`` (Stapled Securities).
+    """
+    if name is None or pd.isna(name):
+        return False
+    upper = re.sub(r"(?:-|\s+)PF$", "", str(name).upper().strip()).strip()
+    return upper.endswith(("-S", " S", "-SW", " SW", "-DRS", " DRS"))
+
+
 def classify_instrument(
     name: str,
     stock_code: str | None = None,
@@ -140,11 +163,13 @@ def classify_instrument(
     board: str | None = None,
     currency: str | None = None,
 ) -> str:
-    """Bilingual name classifier plus HKEX board, code, and dual-counter rules.
+    """Bilingual name classifier plus HKEX board, code, suffix, and dual-counter rules.
 
-    Separates non-ordinary equity counters (``trading_only``, ``temporary_counter``,
-    ``investment_company``, ``dual_counter_rmb``) out of ``ordinary_candidate``
-    while keeping every security in ``security_master`` for full auditability.
+    Separates non-ordinary equity counters (``depositary_receipt``, ``stapled_security``,
+    ``trading_only``, ``temporary_counter``, ``investment_company``, ``dual_counter_rmb``)
+    out of ``ordinary_candidate`` while keeping every security in ``security_master`` for
+    full auditability. Preserves ``-S`` / ``-SW`` (secondary listing) and ``-PF`` (HKEX
+    time-varying public float shortfall status) as ordinary equity when applicable.
     """
     category_raw = (
         ""
@@ -157,6 +182,7 @@ def classify_instrument(
     currency_raw = "" if currency is None or pd.isna(currency) else str(currency)
     currency_norm = currency_raw.upper().strip()
     name_upper = str(name).upper().strip()
+    base_name = re.sub(r"(?:-|\s+)PF$", "", name_upper).strip()
     digits = re.sub(r"\D", "", str(stock_code or ""))
     code_num = int(digits) if digits else None
 
@@ -167,8 +193,17 @@ def classify_instrument(
             return "etf"
         if "REIT" in category or "REALESTATEINVESTMENTTRUST" in category:
             return "reit"
+        if any(token in category for token in ("DEPOSITARYRECEIPT", "DEPOSITORYRECEIPT")):
+            return "depositary_receipt"
+        if "STAPLED" in category:
+            return "stapled_security"
         if any(token in category for token in ("BOND", "DEBT", "PREFERENCE", "DEBENTURE")):
             return "other"
+
+    if base_name.endswith(("-DRS", " DRS", "-DR", " DR")):
+        return "depositary_receipt"
+    if base_name.endswith(("-SS", " SS")):
+        return "stapled_security"
 
     if board_norm == "TRADINGONLYSECURITIES":
         return "trading_only"

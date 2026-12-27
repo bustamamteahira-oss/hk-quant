@@ -161,7 +161,7 @@ def test_run_rule_g_study_real_bundle_no_override(tmp_path):
 
     cfg = tmp_path / "config.yaml"
     cfg.write_text(
-        f'data_dir: "{tmp_path / "data"}"\nreports_dir: "{tmp_path / "reports"}"\nprovider:\n  name: canonical\n  adjustment: raw\n',
+        f'data:\n  directory: "{tmp_path / "data"}"\n  reports_directory: "{tmp_path / "reports"}"\nprovider:\n  name: canonical\n  adjustment: raw\n',
         encoding="utf-8",
     )
     settings = load_settings(cfg)
@@ -207,13 +207,14 @@ def test_run_rule_g_study_real_bundle_no_override(tmp_path):
     )
     assert res["summary"]["dataset_version"] == "v_rgs"
     assert res["summary"]["panel_rows"] == 330
-    assert res["summary"]["schema_version"] == "2.1.1"
+    assert res["summary"]["schema_version"] == "2.2.0"
     assert res["summary"]["sha256_verified"] is True
     assert res["summary"]["reconciliation_ok"] is True
     assert res["summary"]["label_status_reconciliation_ok"] is True
     assert (out_dir / "rule_g_study_report.md").exists()
     assert (out_dir / "rule_g_label_status_audit.csv").exists()
     assert (out_dir / "rule_g_bad_bar_diagnostics.csv").exists()
+    assert (out_dir / "rule_g_bad_bar_rows.csv").exists()
     assert (out_dir / "rule_g_adv20_matrix.csv").exists()
     assert (out_dir / "rule_g_cost_sensitivity.csv").exists()
     assert (out_dir / "rule_g_high_liq_candidates.csv").exists()
@@ -287,7 +288,7 @@ def test_rule_g_study_v21_invariants_provenance_and_bootstrap(tmp_path):
     # Inject a pre-Holdout bad bar inside a stock window to verify calendar purge does NOT drop it asymmetrically!
     panel, s2d = _make_synthetic_panel(n_stocks=16, n_days=130)
     panel.loc[(panel["stock_code"] == "00001") & (panel["session_index"] == 30), "volume"] = 0.0
-    out_dir = tmp_path / "rgs_v21"
+    out_dir = tmp_path / "rgs_v22"
     n_boot = 200
     res = run_rule_g_study(
         tmp_path / "synthetic_bundle",
@@ -302,7 +303,7 @@ def test_rule_g_study_v21_invariants_provenance_and_bootstrap(tmp_path):
         _sidx_to_date_override=s2d,
     )
     summary = json.loads((out_dir / "rule_g_study_summary.json").read_text(encoding="utf-8"))
-    assert summary["schema_version"] == "2.1.1"
+    assert summary["schema_version"] == "2.2.0"
     assert summary["reconciliation_ok"] is True
     assert summary["label_status_reconciliation_ok"] is True
     assert summary["seed"] == 99
@@ -310,8 +311,12 @@ def test_rule_g_study_v21_invariants_provenance_and_bootstrap(tmp_path):
     assert abs(summary["p_min_equal_tailed"] - (2.0 / (n_boot + 1.0))) < 1e-12
     assert summary["p_min_resolution"] == summary["p_min_equal_tailed"]
     assert summary["min_n_boot_valid"] > 0
+    assert summary["min_n_boot_valid_tb_disc"] > 0
+    assert summary["min_n_boot_valid_tb_ho"] > 0
+    assert summary["min_n_boot_valid_ch_disc"] > 0
     assert abs(summary["p_min_equal_tailed_worst_case"] - (2.0 / (summary["min_n_boot_valid"] + 1.0))) < 1e-12
     assert "bootstrap_resolves_primary_bonf_actual" in summary
+    assert "bad_bar_unique_rows_n" in summary
     assert summary["total_pvalue_cells_emitted"] > 0
     for fam in ("F1_disc_ablation_loo_tb", "F1b_disc_ablation_single_tb", "F2_disc_mid_high_liq_tb", "F3_disc_gap_tb", "F4_holdout_confirm_tb", "F_secondary_chandelier"):
         assert fam in summary["hypothesis_families"]
@@ -333,6 +338,7 @@ def test_rule_g_study_v21_invariants_provenance_and_bootstrap(tmp_path):
     # Reference flat gap bucket MUST emit NaN p-values (no hardcoded p=1.0 placeholders).
     gap_df = pd.read_csv(out_dir / "rule_g_gap_buckets.csv")
     assert "n_boot_valid_tb" in gap_df.columns
+    assert "n_boot_valid_ch" in gap_df.columns
     assert "n_mfe_full" in gap_df.columns
     flat_g = gap_df[gap_df["entry_gap_bucket"] == "flat_-2_to_+2pct"]
     assert flat_g["diff_vs_flat_tb_p"].isna().all()
@@ -345,7 +351,7 @@ def test_rule_g_study_v21_invariants_provenance_and_bootstrap(tmp_path):
 
     # H8 comparator MUST be excluded from primary F2, selection, and F4.
     hl_df = pd.read_csv(out_dir / "rule_g_high_liq_candidates.csv")
-    for col in ("n_mfe_full", "n_boot_valid_tb", "constrained_rand_target_valid_n", "constrained_rand_fill_rate", "arch_overlap_share"):
+    for col in ("n_mfe_full", "n_boot_valid_tb", "n_boot_valid_ch", "constrained_rand_target_valid_n", "constrained_rand_fill_rate", "arch_overlap_share"):
         assert col in hl_df.columns
     h8 = hl_df[hl_df["archetype"] == "H8_RULE_G_REF"]
     assert h8["is_comparator"].all()
@@ -363,13 +369,18 @@ def test_rule_g_study_v21_invariants_provenance_and_bootstrap(tmp_path):
     md_txt = (out_dir / "rule_g_study_report.md").read_text(encoding="utf-8")
     assert "历史 Holdout 复核（非盲测）" in md_txt
     assert "Holdout 独立确认" not in md_txt
+    assert "### 1b. 开盘跳空分档" in md_txt
+    assert "### 2b. 单条件反事实归因" in md_txt
+    assert "重叠率(G/随机)" in md_txt
+    assert "重叠率(模板/随机)" in md_txt
+    assert "rule_g_bad_bar_rows.csv" in md_txt
 
     # Reconciliation: disjoint liquidity tiers sum EXACTLY to RULE_G_FULL and direct dedup count on each split.
     liq_df = pd.read_csv(out_dir / "rule_g_liquidity_tiers.csv")
     for col in ("n_mfe_full", "n_boot_valid_tb", "constrained_rand_target_valid_n", "constrained_rand_fill_rate", "rule_g_overlap_share"):
         assert col in liq_df.columns
     ab_df = pd.read_csv(out_dir / "rule_g_condition_ablation.csv")
-    assert "n_mfe_full" in ab_df.columns and "n_boot_valid_tb" in ab_df.columns
+    assert "n_mfe_full" in ab_df.columns and "n_boot_valid_tb" in ab_df.columns and "n_boot_valid_ch" in ab_df.columns
     for sp in ("discovery", "holdout"):
         disj_sum = int(liq_df[(liq_df["split"] == sp) & (liq_df["band_type"] == "disjoint")]["rule_g_n"].sum())
         abl_full = int(ab_df[(ab_df["split"] == sp) & (ab_df["condition"] == "RULE_G_FULL")]["n_signals"].iloc[0])
@@ -395,34 +406,44 @@ def test_diagnose_bad_bars_session_index_and_true_close_clamp():
     base_d = date(2025, 1, 2)
     rows = [
         # Stock 00001: signal at sidx=0, then suspension jump from sidx=2 to sidx=50 (bad bar far past horizon=3).
-        {"stock_code": "00001", "session_index": 0, "trade_date": base_d, "tr_open": 1.0, "tr_high": 1.02, "tr_low": 0.99, "tr_close": 1.0, "volume": 1000.0},
-        {"stock_code": "00001", "session_index": 1, "trade_date": base_d + timedelta(days=1), "tr_open": 1.0, "tr_high": 1.05, "tr_low": 0.98, "tr_close": 1.01, "volume": 1000.0},
-        {"stock_code": "00001", "session_index": 2, "trade_date": base_d + timedelta(days=2), "tr_open": 1.01, "tr_high": 1.04, "tr_low": 0.99, "tr_close": 1.02, "volume": 1000.0},
-        {"stock_code": "00001", "session_index": 50, "trade_date": base_d + timedelta(days=50), "tr_open": 2.0, "tr_high": 1.5, "tr_low": 1.0, "tr_close": 1.2, "volume": 1000.0},
-        # Stock 00002: close_outside_hl_le_1pct (close=1.302 > high=1.29, (1.302-1.29)/1.29=0.0093 <= 1%).
+        {"stock_code": "00001", "session_index": 0, "trade_date": base_d, "raw_open": 1.0, "raw_high": 1.02, "raw_low": 0.99, "raw_close": 1.0, "tr_open": 1.0, "tr_high": 1.02, "tr_low": 0.99, "tr_close": 1.0, "volume": 1000.0, "provider_used": "tencent_finance"},
+        {"stock_code": "00001", "session_index": 1, "trade_date": base_d + timedelta(days=1), "raw_open": 1.0, "raw_high": 1.05, "raw_low": 0.98, "raw_close": 1.01, "tr_open": 1.0, "tr_high": 1.05, "tr_low": 0.98, "tr_close": 1.01, "volume": 1000.0, "provider_used": "tencent_finance"},
+        {"stock_code": "00001", "session_index": 2, "trade_date": base_d + timedelta(days=2), "raw_open": 1.01, "raw_high": 1.04, "raw_low": 0.99, "raw_close": 1.02, "tr_open": 1.01, "tr_high": 1.04, "tr_low": 0.99, "tr_close": 1.02, "volume": 1000.0, "provider_used": "tencent_finance"},
+        {"stock_code": "00001", "session_index": 50, "trade_date": base_d + timedelta(days=50), "raw_open": 2.0, "raw_high": 1.5, "raw_low": 1.0, "raw_close": 1.2, "tr_open": 2.0, "tr_high": 1.5, "tr_low": 1.0, "tr_close": 1.2, "volume": 1000.0, "provider_used": "akshare_sina"},
+        # Stock 00002: two overlapping Rule G signals (sidx=0 and sidx=1) hitting the SAME bad bars at sidx=2 and sidx=3.
         # Original high=1.29 < 1.30 PT barrier -> MUST NOT trigger +30% PT; timeout uses clamped close=1.29 (+0.29).
-        {"stock_code": "00002", "session_index": 0, "trade_date": base_d, "tr_open": 1.0, "tr_high": 1.02, "tr_low": 0.99, "tr_close": 1.0, "volume": 1000.0},
-        {"stock_code": "00002", "session_index": 1, "trade_date": base_d + timedelta(days=1), "tr_open": 1.0, "tr_high": 1.05, "tr_low": 0.98, "tr_close": 1.01, "volume": 1000.0},
-        {"stock_code": "00002", "session_index": 2, "trade_date": base_d + timedelta(days=2), "tr_open": 1.01, "tr_high": 1.29, "tr_low": 0.90, "tr_close": 1.302, "volume": 1000.0},
-        {"stock_code": "00002", "session_index": 3, "trade_date": base_d + timedelta(days=3), "tr_open": 1.05, "tr_high": 1.29, "tr_low": 0.90, "tr_close": 1.302, "volume": 1000.0},
+        {"stock_code": "00002", "session_index": 0, "trade_date": base_d, "raw_open": 1.0, "raw_high": 1.02, "raw_low": 0.99, "raw_close": 1.0, "tr_open": 1.0, "tr_high": 1.02, "tr_low": 0.99, "tr_close": 1.0, "volume": 1000.0, "provider_used": "tencent_finance"},
+        {"stock_code": "00002", "session_index": 1, "trade_date": base_d + timedelta(days=1), "raw_open": 1.0, "raw_high": 1.05, "raw_low": 0.98, "raw_close": 1.01, "tr_open": 1.0, "tr_high": 1.05, "tr_low": 0.98, "tr_close": 1.01, "volume": 1000.0, "provider_used": "tencent_finance"},
+        {"stock_code": "00002", "session_index": 2, "trade_date": base_d + timedelta(days=2), "raw_open": 1.01, "raw_high": 1.29, "raw_low": 0.90, "raw_close": 1.302, "tr_open": 1.01, "tr_high": 1.29, "tr_low": 0.90, "tr_close": 1.302, "volume": 1000.0, "provider_used": "akshare_sina"},
+        {"stock_code": "00002", "session_index": 3, "trade_date": base_d + timedelta(days=3), "raw_open": 1.05, "raw_high": 1.29, "raw_low": 0.90, "raw_close": 1.302, "tr_open": 1.05, "tr_high": 1.29, "tr_low": 0.90, "tr_close": 1.302, "volume": 1000.0, "provider_used": "akshare_sina"},
     ]
     panel = pd.DataFrame(rows)
-    rule_g_dedup = np.array([True, False, False, False, True, False, False, False])
-    tb_st = np.array([STATUS_BAD_FUTURE, "", "", "", STATUS_BAD_FUTURE, "", "", ""], dtype=object)
+    rule_g_dedup = np.array([True, False, False, False, True, True, False, False])
+    tb_st = np.array([STATUS_BAD_FUTURE, "", "", "", STATUS_BAD_FUTURE, STATUS_BAD_FUTURE, "", ""], dtype=object)
     ch_st = np.array(["", "", "", "", "", "", "", ""], dtype=object)
     amt = np.full(len(panel), 5_000_000.0, dtype="float64")
 
-    diag_df, worst_dates = _diagnose_bad_bars(
+    diag_df, bad_rows_df, worst_dates = _diagnose_bad_bars(
         panel, rule_g_dedup, tb_st, ch_st, [("holdout", np.ones(len(panel), dtype=bool))], amt,
         horizon=3, fixed_pt=0.30, fixed_sl=-0.15,
     )
     sub_all = diag_df[(diag_df["split"] == "holdout") & (diag_df["liquidity_tier"] == "all")]
     open_out_row = sub_all[sub_all["bad_bar_reason"] == "open_outside_hl"].iloc[0]
     assert int(open_out_row["bad_bars_encountered"]) == 0
+    assert int(open_out_row["unique_bad_bars"]) == 0
     assert int(open_out_row["signals_affected"]) == 0
     assert all("open_outside_hl" not in d["date_and_reason"] for d in worst_dates)
 
     clamp_row = sub_all[sub_all["bad_bar_reason"] == "close_outside_hl_le_1pct"].iloc[0]
-    assert int(clamp_row["signals_affected"]) == 1
-    assert int(clamp_row["close_clamp_1pct_only_recoverable_n"]) == 1
+    assert int(clamp_row["signals_affected"]) == 2
+    assert int(clamp_row["signals_affected_only_this_reason"]) == 2
+    assert int(clamp_row["unique_bad_bars"]) == 2
+    assert int(clamp_row["bad_bars_encountered"]) == 4
+    assert int(clamp_row["close_clamp_1pct_only_recoverable_n"]) == 1  # sidx=0 has full horizon=3; sidx=1 lacks sidx=4.
     assert abs(float(clamp_row["close_clamp_1pct_only_tb_mean"]) - 0.29) < 1e-12
+
+    assert len(bad_rows_df) == 2
+    assert set(bad_rows_df["provider_used"]) == {"akshare_sina"}
+    assert (bad_rows_df["rule_g_window_hits"] == 2).all()
+    assert all(d["unique_bad_bars"] == 1 and d["bad_bar_hits_in_rule_g"] == 2 for d in worst_dates)
+

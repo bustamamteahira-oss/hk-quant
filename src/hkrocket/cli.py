@@ -433,6 +433,12 @@ def build_parser() -> argparse.ArgumentParser:
     quotes.add_argument("--source", default="webbsite_ccby")
     quotes.add_argument("--dry-run", action="store_true")
 
+    recls = sub.add_parser(
+        "reclassify-securities",
+        help="Re-apply current DRS/SS/PF/S classification and listing-status rules to security_master without deleting rows",
+    )
+    recls.add_argument("--dry-run", action="store_true", help="Print proposed changes without updating DuckDB")
+
     sub.add_parser("status", help="Show local database coverage")
     return parser
 
@@ -1329,6 +1335,14 @@ def _run(args: argparse.Namespace) -> int:
             config_path=cfg_path,
             db_path=settings.db_path,
         )
+        return 0
+
+    if args.command == "reclassify-securities":
+        import json
+
+        with DuckDBStore(settings.db_path, settings.raw_dir) as store:
+            res = store.reclassify_security_master(dry_run=bool(args.dry_run))
+        print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
 
     if args.command == "status":
