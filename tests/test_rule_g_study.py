@@ -207,7 +207,7 @@ def test_run_rule_g_study_real_bundle_no_override(tmp_path):
     )
     assert res["summary"]["dataset_version"] == "v_rgs"
     assert res["summary"]["panel_rows"] == 330
-    assert res["summary"]["schema_version"] == "2.1.0"
+    assert res["summary"]["schema_version"] == "2.1.1"
     assert res["summary"]["sha256_verified"] is True
     assert res["summary"]["reconciliation_ok"] is True
     assert res["summary"]["label_status_reconciliation_ok"] is True
@@ -254,6 +254,8 @@ def test_rule_g_study_v21_invariants_provenance_and_bootstrap(tmp_path):
     )
     assert r_null["ci95_lo"] == 0.0 and r_null["ci95_hi"] == 0.0
     assert r_null["p_two_sided"] == 1.0
+    assert r_null["n_boot_valid"] == 1000
+    assert abs(r_null["p_min_equal_tailed_actual"] - (2.0 / 1001.0)) < 1e-12
 
     rng_s = np.random.default_rng(42)
     base_r = rng_s.normal(0.0, 0.01, size=60)
@@ -278,6 +280,9 @@ def test_rule_g_study_v21_invariants_provenance_and_bootstrap(tmp_path):
     )
     assert np.isfinite(cr["mean"]) and abs(cr["mean"] - 0.06) < 1e-12
     assert cr["overlap_share"] == 0.0
+    assert cr["target_valid_n"] == 2
+    assert cr["fill_rate"] == 1.0
+    assert cr["obs_overlap_share"] == 0.5
 
     # Inject a pre-Holdout bad bar inside a stock window to verify calendar purge does NOT drop it asymmetrically!
     panel, s2d = _make_synthetic_panel(n_stocks=16, n_days=130)
@@ -297,13 +302,16 @@ def test_rule_g_study_v21_invariants_provenance_and_bootstrap(tmp_path):
         _sidx_to_date_override=s2d,
     )
     summary = json.loads((out_dir / "rule_g_study_summary.json").read_text(encoding="utf-8"))
-    assert summary["schema_version"] == "2.1.0"
+    assert summary["schema_version"] == "2.1.1"
     assert summary["reconciliation_ok"] is True
     assert summary["label_status_reconciliation_ok"] is True
     assert summary["seed"] == 99
     assert abs(summary["p_min_centered"] - (1.0 / (n_boot + 1.0))) < 1e-12
     assert abs(summary["p_min_equal_tailed"] - (2.0 / (n_boot + 1.0))) < 1e-12
     assert summary["p_min_resolution"] == summary["p_min_equal_tailed"]
+    assert summary["min_n_boot_valid"] > 0
+    assert abs(summary["p_min_equal_tailed_worst_case"] - (2.0 / (summary["min_n_boot_valid"] + 1.0))) < 1e-12
+    assert "bootstrap_resolves_primary_bonf_actual" in summary
     assert summary["total_pvalue_cells_emitted"] > 0
     for fam in ("F1_disc_ablation_loo_tb", "F1b_disc_ablation_single_tb", "F2_disc_mid_high_liq_tb", "F3_disc_gap_tb", "F4_holdout_confirm_tb", "F_secondary_chandelier"):
         assert fam in summary["hypothesis_families"]
@@ -324,6 +332,8 @@ def test_rule_g_study_v21_invariants_provenance_and_bootstrap(tmp_path):
 
     # Reference flat gap bucket MUST emit NaN p-values (no hardcoded p=1.0 placeholders).
     gap_df = pd.read_csv(out_dir / "rule_g_gap_buckets.csv")
+    assert "n_boot_valid_tb" in gap_df.columns
+    assert "n_mfe_full" in gap_df.columns
     flat_g = gap_df[gap_df["entry_gap_bucket"] == "flat_-2_to_+2pct"]
     assert flat_g["diff_vs_flat_tb_p"].isna().all()
     assert flat_g["diff_vs_flat_ch_p"].isna().all()
@@ -335,6 +345,8 @@ def test_rule_g_study_v21_invariants_provenance_and_bootstrap(tmp_path):
 
     # H8 comparator MUST be excluded from primary F2, selection, and F4.
     hl_df = pd.read_csv(out_dir / "rule_g_high_liq_candidates.csv")
+    for col in ("n_mfe_full", "n_boot_valid_tb", "constrained_rand_target_valid_n", "constrained_rand_fill_rate", "arch_overlap_share"):
+        assert col in hl_df.columns
     h8 = hl_df[hl_df["archetype"] == "H8_RULE_G_REF"]
     assert h8["is_comparator"].all()
     assert (~h8["in_primary_f2"]).all()
@@ -344,9 +356,20 @@ def test_rule_g_study_v21_invariants_provenance_and_bootstrap(tmp_path):
         hl_df[(hl_df["split"] == "discovery") & hl_df["selected_on_discovery"]].shape[0]
     )
 
+    cost_df = pd.read_csv(out_dir / "rule_g_cost_sensitivity.csv")
+    assert "cost_basis" in cost_df.columns
+    assert set(cost_df["cost_basis"]) == {"strategy_only_vs_zero_cost_pool_conservative"}
+
+    md_txt = (out_dir / "rule_g_study_report.md").read_text(encoding="utf-8")
+    assert "历史 Holdout 复核（非盲测）" in md_txt
+    assert "Holdout 独立确认" not in md_txt
+
     # Reconciliation: disjoint liquidity tiers sum EXACTLY to RULE_G_FULL and direct dedup count on each split.
     liq_df = pd.read_csv(out_dir / "rule_g_liquidity_tiers.csv")
+    for col in ("n_mfe_full", "n_boot_valid_tb", "constrained_rand_target_valid_n", "constrained_rand_fill_rate", "rule_g_overlap_share"):
+        assert col in liq_df.columns
     ab_df = pd.read_csv(out_dir / "rule_g_condition_ablation.csv")
+    assert "n_mfe_full" in ab_df.columns and "n_boot_valid_tb" in ab_df.columns
     for sp in ("discovery", "holdout"):
         disj_sum = int(liq_df[(liq_df["split"] == sp) & (liq_df["band_type"] == "disjoint")]["rule_g_n"].sum())
         abl_full = int(ab_df[(ab_df["split"] == sp) & (ab_df["condition"] == "RULE_G_FULL")]["n_signals"].iloc[0])
@@ -365,4 +388,41 @@ def test_rule_g_study_v21_invariants_provenance_and_bootstrap(tmp_path):
     assert res["summary"]["run_id"] == run_id
 
 
+def test_diagnose_bad_bars_session_index_and_true_close_clamp():
+    from hkrocket.research.rule_g_study import _diagnose_bad_bars
+    from hkrocket.research.surge_study import STATUS_BAD_FUTURE
 
+    base_d = date(2025, 1, 2)
+    rows = [
+        # Stock 00001: signal at sidx=0, then suspension jump from sidx=2 to sidx=50 (bad bar far past horizon=3).
+        {"stock_code": "00001", "session_index": 0, "trade_date": base_d, "tr_open": 1.0, "tr_high": 1.02, "tr_low": 0.99, "tr_close": 1.0, "volume": 1000.0},
+        {"stock_code": "00001", "session_index": 1, "trade_date": base_d + timedelta(days=1), "tr_open": 1.0, "tr_high": 1.05, "tr_low": 0.98, "tr_close": 1.01, "volume": 1000.0},
+        {"stock_code": "00001", "session_index": 2, "trade_date": base_d + timedelta(days=2), "tr_open": 1.01, "tr_high": 1.04, "tr_low": 0.99, "tr_close": 1.02, "volume": 1000.0},
+        {"stock_code": "00001", "session_index": 50, "trade_date": base_d + timedelta(days=50), "tr_open": 2.0, "tr_high": 1.5, "tr_low": 1.0, "tr_close": 1.2, "volume": 1000.0},
+        # Stock 00002: close_outside_hl_le_1pct (close=1.302 > high=1.29, (1.302-1.29)/1.29=0.0093 <= 1%).
+        # Original high=1.29 < 1.30 PT barrier -> MUST NOT trigger +30% PT; timeout uses clamped close=1.29 (+0.29).
+        {"stock_code": "00002", "session_index": 0, "trade_date": base_d, "tr_open": 1.0, "tr_high": 1.02, "tr_low": 0.99, "tr_close": 1.0, "volume": 1000.0},
+        {"stock_code": "00002", "session_index": 1, "trade_date": base_d + timedelta(days=1), "tr_open": 1.0, "tr_high": 1.05, "tr_low": 0.98, "tr_close": 1.01, "volume": 1000.0},
+        {"stock_code": "00002", "session_index": 2, "trade_date": base_d + timedelta(days=2), "tr_open": 1.01, "tr_high": 1.29, "tr_low": 0.90, "tr_close": 1.302, "volume": 1000.0},
+        {"stock_code": "00002", "session_index": 3, "trade_date": base_d + timedelta(days=3), "tr_open": 1.05, "tr_high": 1.29, "tr_low": 0.90, "tr_close": 1.302, "volume": 1000.0},
+    ]
+    panel = pd.DataFrame(rows)
+    rule_g_dedup = np.array([True, False, False, False, True, False, False, False])
+    tb_st = np.array([STATUS_BAD_FUTURE, "", "", "", STATUS_BAD_FUTURE, "", "", ""], dtype=object)
+    ch_st = np.array(["", "", "", "", "", "", "", ""], dtype=object)
+    amt = np.full(len(panel), 5_000_000.0, dtype="float64")
+
+    diag_df, worst_dates = _diagnose_bad_bars(
+        panel, rule_g_dedup, tb_st, ch_st, [("holdout", np.ones(len(panel), dtype=bool))], amt,
+        horizon=3, fixed_pt=0.30, fixed_sl=-0.15,
+    )
+    sub_all = diag_df[(diag_df["split"] == "holdout") & (diag_df["liquidity_tier"] == "all")]
+    open_out_row = sub_all[sub_all["bad_bar_reason"] == "open_outside_hl"].iloc[0]
+    assert int(open_out_row["bad_bars_encountered"]) == 0
+    assert int(open_out_row["signals_affected"]) == 0
+    assert all("open_outside_hl" not in d["date_and_reason"] for d in worst_dates)
+
+    clamp_row = sub_all[sub_all["bad_bar_reason"] == "close_outside_hl_le_1pct"].iloc[0]
+    assert int(clamp_row["signals_affected"]) == 1
+    assert int(clamp_row["close_clamp_1pct_only_recoverable_n"]) == 1
+    assert abs(float(clamp_row["close_clamp_1pct_only_tb_mean"]) - 0.29) < 1e-12

@@ -637,12 +637,12 @@ def test_classifier_complete_label_guard_0_1_29() -> None:
 
 
 def test_record_ml_signals_to_ledger_idempotent(tmp_path: Path) -> None:
+    import hashlib
     import json
     from hkrocket.research.daily_monitor import record_ml_signals_to_ledger
 
     bdir = tmp_path / "v20261226_p2"
     bdir.mkdir()
-    (bdir / "manifest.json").write_text(json.dumps({"policy_version": "policy_v2"}), encoding="utf-8")
     cal_df = pd.DataFrame([
         {"exchange": "XHKG", "session_index": 0, "trade_date": date(2026, 12, 23)},
         {"exchange": "XHKG", "session_index": 1, "trade_date": date(2026, 12, 24)},
@@ -653,6 +653,11 @@ def test_record_ml_signals_to_ledger_idempotent(tmp_path: Path) -> None:
     bars_df.to_parquet(bdir / "daily_bars_raw.parquet", index=False)
     pd.DataFrame([{"stock_code": "00807", "board": "Main Board"}]).to_parquet(bdir / "securities.parquet", index=False)
     pd.DataFrame(columns=["stock_code", "ex_date"]).to_parquet(bdir / "corporate_actions.parquet", index=False)
+    tbls = {
+        t: {"file": f"{t}.parquet", "sha256": hashlib.sha256((bdir / f"{t}.parquet").read_bytes()).hexdigest()}
+        for t in ("securities", "trading_calendar", "daily_bars_raw", "daily_bars_tr_verified", "corporate_actions")
+    }
+    (bdir / "manifest.json").write_text(json.dumps({"policy_version": "policy_v2", "ordinary_only": True, "tables": tbls}), encoding="utf-8")
 
     latest = pd.DataFrame([
         {

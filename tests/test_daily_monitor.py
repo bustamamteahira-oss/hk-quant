@@ -791,16 +791,21 @@ def test_chandelier_ledger_evaluator_and_provenance_isolation(tmp_path):
     assert pd.isna(r_gap["tb_exit_ret"])
 
     # Provenance isolation: existing seeded_replay row MUST NOT swallow a live_recorded ML row!
+    import hashlib
     import json
     bdir = tmp_path / "v20261226_p2"
     bdir.mkdir()
-    (bdir / "manifest.json").write_text(json.dumps({"policy_version": "policy_v2"}), encoding="utf-8")
     pd.DataFrame([{"exchange": "XHKG", "session_index": i, "trade_date": d} for i, d in enumerate(dates)]).to_parquet(bdir / "trading_calendar.parquet", index=False)
     bdf = pd.DataFrame([{"stock_code": "00517", "trade_date": dates[0], "raw_close": 10.0}])
     bdf.to_parquet(bdir / "daily_bars_tr_verified.parquet", index=False)
     bdf.to_parquet(bdir / "daily_bars_raw.parquet", index=False)
     pd.DataFrame([{"stock_code": "00517", "board": "Main Board"}]).to_parquet(bdir / "securities.parquet", index=False)
     pd.DataFrame(columns=["stock_code", "ex_date"]).to_parquet(bdir / "corporate_actions.parquet", index=False)
+    tbls = {
+        t: {"file": f"{t}.parquet", "sha256": hashlib.sha256((bdir / f"{t}.parquet").read_bytes()).hexdigest()}
+        for t in ("securities", "trading_calendar", "daily_bars_raw", "daily_bars_tr_verified", "corporate_actions")
+    }
+    (bdir / "manifest.json").write_text(json.dumps({"policy_version": "policy_v2", "ordinary_only": True, "tables": tbls}), encoding="utf-8")
 
     pdir = tmp_path / "pmon"
     pdir.mkdir()
@@ -1299,7 +1304,8 @@ def test_merge_paper_track_ledgers_fail_closed_and_union(tmp_path):
     k2 = _ledger_business_key(_base("00001", "fixed_tb", "R_A", "R_A", "2026-12-24", "a", "2026-12-26T10:00:00+00:00") | {"profit_take": "0.30004"})
     k3 = _ledger_business_key(_base("00001", "fixed_tb", "R_A", "R_A", "2026-12-24", "a", "2026-12-26T10:00:00+00:00") | {"profit_take": "0.30"})
     k4 = _ledger_business_key(_base("00001", "fixed_tb", "R_A", "R_A", "2026-12-24", "a", "2026-12-26T10:00:00+00:00") | {"profit_take": "0.3"})
-    assert k1 != k2 and k3 == k4
+    k5 = _ledger_business_key(_base("00001", "fixed_tb", "R_A", "R_A", "2026-12-24", "a", "2026-12-26T10:00:00+00:00") | {"profit_take": 1.3 - 1.0})
+    assert k1 != k2 and k3 == k4 == k5
 
     # Invalid stock_code, unsupported exit_mode, and out-of-range stop_loss MUST fail closed.
     for bad_patch in (

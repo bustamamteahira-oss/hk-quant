@@ -156,6 +156,74 @@ def test_deduplicate_causal_mask_rejects_bad_inputs():
     assert neg_kept.tolist() == [True, False, True]
 
 
+def test_build_features_emits_instrument_type_and_strict_bundle_validation(tmp_path):
+    import hashlib
+    import json
+
+    import pytest
+
+    from hkrocket.research.surge_study import build_unified_surge_features, validate_bundle_dir
+
+    bdir = tmp_path / "b_strict"
+    bdir.mkdir()
+    pd.DataFrame([{"stock_code": "00001", "name": "S1", "board": "Main Board", "board_lot": 1000, "instrument_type": "ordinary_candidate"}]).to_parquet(bdir / "securities.parquet", index=False)
+    pd.DataFrame([{"exchange": "XHKG", "trade_date": date(2025, 1, 2), "session_index": 1}]).to_parquet(bdir / "trading_calendar.parquet", index=False)
+    bar = pd.DataFrame([{
+        "stock_code": "00001", "trade_date": date(2025, 1, 2),
+        "open": 10.0, "high": 10.5, "low": 9.8, "close": 10.2, "volume": 1000.0, "amount": 10200.0, "currency": "HKD",
+    }])
+    bar.to_parquet(bdir / "daily_bars_raw.parquet", index=False)
+    bar.to_parquet(bdir / "daily_bars_tr_verified.parquet", index=False)
+    pd.DataFrame(columns=["provider_name", "stock_code", "ex_date", "action_type", "split_ratio", "cash_dividend", "raw_factor", "description"]).to_parquet(
+        bdir / "corporate_actions.parquet", index=False
+    )
+
+    tbls = {
+        t: {"file": f"{t}.parquet", "sha256": hashlib.sha256((bdir / f"{t}.parquet").read_bytes()).hexdigest()}
+        for t in ("securities", "trading_calendar", "daily_bars_raw", "daily_bars_tr_verified", "corporate_actions")
+    }
+    good_m = {"policy_version": "policy_v2", "ordinary_only": True, "tables": tbls}
+    mp = bdir / "manifest.json"
+    mp.write_text(json.dumps(good_m), encoding="utf-8")
+
+    # Default fail-closed validate_bundle_dir passes on intact manifest and build_unified_surge_features emits instrument_type.
+    validate_bundle_dir(bdir)
+    feats = build_unified_surge_features(bdir)
+    assert "instrument_type" in feats.columns
+    assert feats["instrument_type"].iloc[0] == "ordinary_candidate"
+
+    # String "false" / "true" ordinary_only MUST fail closed (strict JSON boolean true required).
+    for bad_ord in ("false", "true", 1, False, None):
+        mp.write_text(json.dumps({**good_m, "ordinary_only": bad_ord}), encoding="utf-8")
+        with pytest.raises(ValueError, match="ordinary_only"):
+            validate_bundle_dir(bdir)
+
+    # Missing required table entry, missing sha256, non-64-hex sha256, and redirected file MUST all fail closed.
+    t_miss = dict(tbls)
+    t_miss.pop("corporate_actions")
+    mp.write_text(json.dumps({**good_m, "tables": t_miss}), encoding="utf-8")
+    with pytest.raises(ValueError, match="missing required table SHA256"):
+        validate_bundle_dir(bdir)
+
+    t_nosh = json.loads(json.dumps(tbls))
+    t_nosh["securities"].pop("sha256")
+    mp.write_text(json.dumps({**good_m, "tables": t_nosh}), encoding="utf-8")
+    with pytest.raises(ValueError, match="64-hex sha256"):
+        validate_bundle_dir(bdir)
+
+    t_badhex = json.loads(json.dumps(tbls))
+    t_badhex["securities"]["sha256"] = "not-a-sha"
+    mp.write_text(json.dumps({**good_m, "tables": t_badhex}), encoding="utf-8")
+    with pytest.raises(ValueError, match="64-hex sha256"):
+        validate_bundle_dir(bdir)
+
+    t_redir = json.loads(json.dumps(tbls))
+    t_redir["securities"]["file"] = "daily_bars_raw.parquet"
+    mp.write_text(json.dumps({**good_m, "tables": t_redir}), encoding="utf-8")
+    with pytest.raises(ValueError, match="must reference"):
+        validate_bundle_dir(bdir)
+
+
 
 def test_surge_study_end_to_end_on_parquet_bundle(tmp_path):
     settings = _settings(tmp_path)

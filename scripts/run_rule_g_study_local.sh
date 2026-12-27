@@ -55,7 +55,7 @@ if [ ! -x "${HKROCKET_BIN}" ]; then
   fi
 fi
 
-mkdir -p "${OUT_DIR}"
+mkdir -p reports
 LOG_FILE="reports/rule_g_study_$(TZ=Asia/Hong_Kong date +%Y%m%dT%H%M%S).log"
 
 ALLOW_STALE="${ALLOW_STALE:-0}"
@@ -98,6 +98,7 @@ except Exception as exc:
         sys.exit(2)
 PY
 
+mkdir -p "$(dirname "${OUT_DIR}")"
 hkq_step 2 2 "运行 Stage A Rule G 归因与流动性衰减研究 -> ${OUT_DIR}"
 CMD=(
   "${HKROCKET_BIN}" rule-g-study

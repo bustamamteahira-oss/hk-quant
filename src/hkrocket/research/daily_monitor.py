@@ -2823,7 +2823,13 @@ def _ledger_business_key(
         raw = rec.get(field)
         if raw is None or pd.isna(raw) or isinstance(raw, (bool, np.bool_)):
             raise ValueError(f"missing or invalid {field}={raw!r} for ({sig_dt}, {code}, {em})")
-        text = str(raw).strip()
+        if isinstance(raw, (float, np.floating)):
+            fv = float(raw)
+            if not np.isfinite(fv):
+                raise ValueError(f"non-finite {field}={raw!r} for ({sig_dt}, {code}, {em})")
+            text = f"{fv:.12g}"
+        else:
+            text = str(raw).strip()
         if not text:
             raise ValueError(f"blank {field} for ({sig_dt}, {code}, {em})")
         try:
@@ -2993,12 +2999,12 @@ def merge_paper_track_ledgers(
         _fail()
 
     try:
-        df_a = pd.read_csv(pa, dtype={"stock_code": str})
+        df_a = pd.read_csv(pa, dtype={"stock_code": str, "profit_take": str, "stop_loss": str, "horizon": str})
     except Exception as exc:
         errors.append(f"failed to read ledger_a ({pa}): {type(exc).__name__}: {exc}")
         _fail()
     try:
-        df_b = pd.read_csv(pb, dtype={"stock_code": str})
+        df_b = pd.read_csv(pb, dtype={"stock_code": str, "profit_take": str, "stop_loss": str, "horizon": str})
     except Exception as exc:
         errors.append(f"failed to read ledger_b ({pb}): {type(exc).__name__}: {exc}")
         _fail()
@@ -3129,11 +3135,17 @@ def merge_paper_track_ledgers(
     out_df["exit_mode"] = out_df["exit_mode"].astype(str)
     out_df["stock_code"] = out_df["stock_code"].astype(str).str.zfill(5)
     out_df["signal_date"] = pd.to_datetime(out_df["signal_date"]).dt.date
-    extra_cols = [c for c in out_df.columns if c not in LEDGER_COLUMNS]
-    out_df = out_df[[*LEDGER_COLUMNS, *extra_cols]].sort_values(
-        ["signal_date", "stock_code", "horizon", "exit_mode", "profit_take", "stop_loss"],
-        ascending=[False, True, True, True, True, True],
-    ).reset_index(drop=True)
+    out_df["_sort_h"] = pd.to_numeric(out_df["horizon"], errors="raise")
+    out_df["_sort_pt"] = pd.to_numeric(out_df["profit_take"], errors="raise")
+    out_df["_sort_sl"] = pd.to_numeric(out_df["stop_loss"], errors="raise")
+    extra_cols = [c for c in out_df.columns if c not in LEDGER_COLUMNS and not c.startswith("_sort_")]
+    out_df = (
+        out_df.sort_values(
+            ["signal_date", "stock_code", "_sort_h", "exit_mode", "_sort_pt", "_sort_sl"],
+            ascending=[False, True, True, True, True, True],
+        )[[*LEDGER_COLUMNS, *extra_cols]]
+        .reset_index(drop=True)
+    )
 
     backup_path = ""
     if not dry_run:

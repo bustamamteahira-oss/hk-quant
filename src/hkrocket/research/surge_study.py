@@ -93,10 +93,12 @@ def _sha256_file(path: Path) -> str:
 def validate_bundle_dir(
     bundle_dir: str | Path,
     *,
-    verify_sha256: bool = False,
-    require_ordinary_only: bool = False,
+    verify_sha256: bool = True,
+    require_ordinary_only: bool = True,
 ) -> tuple[Path, dict]:
-    """Validate and load a v1.0.0 HK market data product bundle manifest read-only."""
+    """Validate and load a v1.0.0 HK market data product bundle manifest fail-closed."""
+    import re
+
     bdir = Path(bundle_dir).resolve()
     manifest_path = bdir / "manifest.json"
     if not manifest_path.exists():
@@ -105,39 +107,55 @@ def validate_bundle_dir(
             "Run 'hkrocket export-data-product' first."
         )
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if require_ordinary_only and not bool(manifest.get("ordinary_only", False)):
+    if not isinstance(manifest, dict):
+        raise ValueError(f"Bundle manifest {manifest_path} must be a JSON object")
+    if require_ordinary_only and manifest.get("ordinary_only") is not True:
         raise ValueError(
-            f"Data product bundle {bdir} has ordinary_only={manifest.get('ordinary_only')!r}; "
-            "refusing non-ordinary universe unless explicitly allowed."
+            f"Data product bundle {bdir} has ordinary_only={manifest.get('ordinary_only')!r} "
+            "(must be JSON boolean true); refusing non-ordinary universe unless explicitly allowed."
         )
-    required_files = (
-        "securities.parquet",
-        "trading_calendar.parquet",
-        "daily_bars_raw.parquet",
-        "daily_bars_tr_verified.parquet",
-        "corporate_actions.parquet",
-    )
-    missing = [f for f in required_files if not (bdir / f).exists()]
+    required_table_files: dict[str, str] = {
+        "securities": "securities.parquet",
+        "trading_calendar": "trading_calendar.parquet",
+        "daily_bars_raw": "daily_bars_raw.parquet",
+        "daily_bars_tr_verified": "daily_bars_tr_verified.parquet",
+        "corporate_actions": "corporate_actions.parquet",
+    }
+    missing = [f for f in required_table_files.values() if not (bdir / f).exists()]
     if missing:
         raise FileNotFoundError(
             f"Data product bundle {bdir} is missing required Parquet file(s): {missing}"
         )
     if verify_sha256:
-        tables = manifest.get("tables") or {}
+        hex64 = re.compile(r"^[0-9a-fA-F]{64}$")
+        tables = manifest.get("tables")
         if not isinstance(tables, dict) or not tables:
             raise ValueError(f"Bundle manifest {manifest_path} lacks 'tables' SHA256 metadata")
+        missing_tables = [t for t in required_table_files if t not in tables]
+        if missing_tables:
+            raise ValueError(
+                f"Bundle manifest {manifest_path} is missing required table SHA256 entries: {missing_tables}"
+            )
         for tname, meta in tables.items():
             if not isinstance(meta, dict):
-                continue
+                raise ValueError(f"Bundle manifest table entry '{tname}' must be an object")
             fname = meta.get("file")
             exp_sha = meta.get("sha256")
-            if not fname or not exp_sha:
-                continue
-            fpath = bdir / str(fname)
+            if not isinstance(fname, str) or not fname.strip() or Path(fname).name != fname:
+                raise ValueError(f"Bundle manifest table '{tname}' has missing or invalid filename: {fname!r}")
+            if tname in required_table_files and fname != required_table_files[tname]:
+                raise ValueError(
+                    f"Bundle manifest table '{tname}' must reference {required_table_files[tname]!r}, got {fname!r}"
+                )
+            if not isinstance(exp_sha, str) or not hex64.match(exp_sha.strip()):
+                raise ValueError(
+                    f"Bundle manifest table '{tname}' ({fname}) has missing or invalid 64-hex sha256: {exp_sha!r}"
+                )
+            fpath = bdir / fname
             if not fpath.exists():
                 raise FileNotFoundError(f"Bundle table '{tname}' listed in manifest is missing: {fpath}")
             actual_sha = _sha256_file(fpath)
-            if actual_sha != str(exp_sha):
+            if actual_sha.lower() != exp_sha.strip().lower():
                 raise ValueError(
                     f"Bundle SHA256 mismatch for {fname} ({tname}): expected {exp_sha}, got {actual_sha}"
                 )
@@ -201,6 +219,7 @@ def build_unified_surge_features(
         }
         sec_it_sel = ", instrument_type" if "instrument_type" in sec_cols else ""
         joined_it_sel = ",\n                sec.instrument_type" if "instrument_type" in sec_cols else ""
+        final_it_sel = ",\n            p.instrument_type" if "instrument_type" in sec_cols else ""
         query = f"""
         WITH cal AS (
             SELECT trade_date, CAST(session_index AS BIGINT) AS session_index
@@ -376,7 +395,7 @@ def build_unified_surge_features(
             p.stock_code,
             p.trade_date,
             CAST(p.session_index AS INTEGER) AS session_index,
-            p.board,
+            p.board{final_it_sel},
             CAST(p.board_lot AS DOUBLE) AS board_lot,
             p.raw_open,
             p.raw_high,
