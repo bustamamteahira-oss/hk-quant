@@ -201,6 +201,97 @@ def test_run_rule_g_study_real_bundle_no_override(tmp_path):
     )
     assert res["summary"]["dataset_version"] == "v_rgs"
     assert res["summary"]["panel_rows"] == 330
+    assert res["summary"]["schema_version"] == "2.0.0"
+    assert res["summary"]["reconciliation_ok"] is True
     assert (out_dir / "rule_g_study_report.md").exists()
     assert (out_dir / "rule_g_high_liq_candidates.csv").exists()
+    assert (out_dir / "rule_g_regime_sensitivity.csv").exists()
+
+
+def test_rule_g_study_v2_invariants_provenance_and_bootstrap(tmp_path):
+    import hashlib
+
+    from hkrocket.cli import build_parser
+    from hkrocket.research.rule_g_study import _daily_paired_mbb_diff
+
+    # CLI default n_boot must resolve primary Bonferroni thresholds (>= 10000).
+    args = build_parser().parse_args(["rule-g-study", "--bundle", "dummy_bundle"])
+    assert args.n_boot == 10000
+
+    # Shared-batch bootstrap alignment: null effect gives p=1.0 and CI=[0,0]; shifted signal aligns CI95 with p<0.05.
+    ds = np.array([date(2024, 1, 2) + timedelta(days=i) for i in range(60)])
+    zeros = np.zeros(60, dtype="float64")
+    r_null = _daily_paired_mbb_diff(
+        ds, zeros, ds, zeros, calendar_dates=list(ds), block_len=5, n_boot=1000, rng=np.random.default_rng(1)
+    )
+    assert r_null["ci95_lo"] == 0.0 and r_null["ci95_hi"] == 0.0
+    assert r_null["p_two_sided"] == 1.0
+
+    rng_s = np.random.default_rng(42)
+    base_r = rng_s.normal(0.0, 0.01, size=60)
+    strong_r = base_r + 0.03
+    r_sig = _daily_paired_mbb_diff(
+        ds, strong_r, ds, base_r, calendar_dates=list(ds), block_len=5, n_boot=2000, rng=np.random.default_rng(2)
+    )
+    zero_outside_ci = (0.0 < r_sig["ci95_lo"]) or (0.0 > r_sig["ci95_hi"])
+    assert zero_outside_ci == (r_sig["p_two_sided"] < 0.05)
+    assert zero_outside_ci is True
+
+    # Full synthetic v2.0.0 run checks reconciliation, provenance, SHA256 manifest, test families, and regime sensitivity.
+    panel, s2d = _make_synthetic_panel(n_stocks=16, n_days=130)
+    out_dir = tmp_path / "rgs_v2"
+    n_boot = 200
+    res = run_rule_g_study(
+        tmp_path / "synthetic_bundle",
+        output_dir=out_dir,
+        horizon=10,
+        discovery_frac=0.70,
+        block_len=5,
+        n_boot=n_boot,
+        n_random_seeds=20,
+        seed=99,
+        _panel_override=panel,
+        _sidx_to_date_override=s2d,
+    )
+    summary = json.loads((out_dir / "rule_g_study_summary.json").read_text(encoding="utf-8"))
+    assert summary["schema_version"] == "2.0.0"
+    assert summary["reconciliation_ok"] is True
+    assert abs(summary["p_min_resolution"] - (1.0 / (n_boot + 1.0))) < 1e-12
+    assert summary["total_pvalue_cells_emitted"] > 0
+    for fam in ("F1_disc_ablation_tb", "F2_disc_high_liq_tb", "F3_disc_gap_tb", "F4_holdout_confirm_tb", "F_secondary_chandelier"):
+        assert fam in summary["hypothesis_families"]
+
+    # Every CSV must carry run_id provenance matching summary and exact SHA256 digests on disk.
+    run_id = summary["run_id"]
+    for fname, expected_sha in summary["output_sha256"].items():
+        fp = out_dir / fname
+        assert fp.exists(), fname
+        actual_sha = hashlib.sha256(fp.read_bytes()).hexdigest()
+        assert actual_sha == expected_sha, f"sha mismatch for {fname}"
+        if fname.endswith(".csv"):
+            df_c = pd.read_csv(fp)
+            assert "run_id" in df_c.columns
+            if not df_c.empty:
+                assert set(df_c["run_id"].astype(str)) == {run_id}
+
+    # Reconciliation: disjoint liquidity tiers sum EXACTLY to RULE_G_FULL and direct dedup count on each split.
+    liq_df = pd.read_csv(out_dir / "rule_g_liquidity_tiers.csv")
+    ab_df = pd.read_csv(out_dir / "rule_g_condition_ablation.csv")
+    for sp in ("discovery", "holdout"):
+        disj_sum = int(liq_df[(liq_df["split"] == sp) & (liq_df["band_type"] == "disjoint")]["rule_g_n"].sum())
+        abl_full = int(ab_df[(ab_df["split"] == sp) & (ab_df["condition"] == "RULE_G_FULL")]["n_signals"].iloc[0])
+        chk = summary["reconciliation_checks"][sp]
+        assert disj_sum == abl_full == chk["direct_rule_g_dedup"]
+        # Counterfactual LOO compares RULE_G_FULL against dedup(P_{-i}), so n_ref_signals == RULE_G_FULL and n_signals >= 0.
+        loo_sp = ab_df[(ab_df["split"] == sp) & (ab_df["mode"] == "leave_one_out")]
+        assert (loo_sp["n_ref_signals"] == abl_full).all()
+        assert loo_sp["counterfactual_ref"].str.startswith("rule_g_full_vs_minus_").all()
+        sc_sp = ab_df[(ab_df["split"] == sp) & (ab_df["mode"] == "single_condition")]
+        assert sc_sp["counterfactual_ref"].str.contains("_without_").all()
+
+    # Regime clip sensitivity CSV emitted with discovery, holdout, and all rows.
+    rs_df = pd.read_csv(out_dir / "rule_g_regime_sensitivity.csv")
+    assert {"discovery", "holdout", "all"}.issubset(set(rs_df["split"]))
+    assert res["summary"]["run_id"] == run_id
+
 

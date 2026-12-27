@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
 import time
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Callable
 
@@ -16,7 +17,6 @@ from .ml_alpha import (
     _atomic_write_text,
     _enrich_ml_features,
     _event_robustness_stats,
-    _mbb_mean_ci95,
     compute_ratchet_chandelier_exits,
 )
 from .surge_study import (
@@ -30,7 +30,7 @@ from .surge_study import (
 
 LOG = logging.getLogger(__name__)
 
-RULE_G_STUDY_SCHEMA_VERSION = "1.0.0"
+RULE_G_STUDY_SCHEMA_VERSION = "2.0.0"
 
 GAP_BUCKET_ORDER: tuple[str, ...] = (
     "gap_down_lt_-5pct",
@@ -76,7 +76,6 @@ def _benjamini_hochberg(pvals: list[float]) -> list[float]:
     valid.sort(key=lambda t: t[1])
     k = len(valid)
     raw_q = [min(1.0, p * k / (rank + 1)) for rank, (_, p) in enumerate(valid)]
-    # Enforce monotonicity from largest to smallest rank.
     for j in range(k - 2, -1, -1):
         raw_q[j] = min(raw_q[j], raw_q[j + 1])
     for (orig_i, _), qv in zip(valid, raw_q):
@@ -90,43 +89,141 @@ def _daily_paired_mbb_diff(
     dates_b: np.ndarray,
     vals_b: np.ndarray,
     *,
+    calendar_dates: np.ndarray | list[date] | None = None,
     block_len: int = 30,
-    n_boot: int = 1000,
+    n_boot: int = 10_000,
     rng: np.random.Generator,
 ) -> dict[str, float]:
-    """Compute date-aligned daily-mean difference and moving-block bootstrap 95% CI.
+    """Calendar-aligned paired moving-block bootstrap using ONE shared draw batch for CI and p-values.
 
-    Returns ``diff_mean``, ``ci95_lo``, ``ci95_hi``, ``p_two_sided``, and ``n_days``.
+    - Places daily mean differences ``mean_a[d] - mean_b[d]`` onto the full split trading
+      calendar (preserving real calendar adjacency across sparse signal days).
+    - Generates ``n_boot`` vectorized moving-block draws once, then computes:
+      1. Percentile 95% CI from ``boot_means``.
+      2. ``p_two_sided`` (equal-tailed bootstrap p-value from the exact same ``boot_means``:
+         ``2 * min((1 + #{boot <= 0})/(B+1), (1 + #{boot >= 0})/(B+1))``), which is
+         strictly consistent with whether ``0`` lies inside the percentile 95% CI.
+      3. ``p_centered`` (centered null check ``(1 + #{|boot - obs| >= |obs|})/(B+1)``)
+         reported alongside for transparency.
+    - Also reports ``event_diff_mean`` separately from ``diff_mean`` (daily-mean estimand).
     """
+    empty = {
+        "diff_mean": float("nan"),
+        "event_diff_mean": float("nan"),
+        "ci95_lo": float("nan"),
+        "ci95_hi": float("nan"),
+        "p_two_sided": float("nan"),
+        "p_centered": float("nan"),
+        "n_days": 0,
+        "n_calendar_days": 0,
+    }
     fa = np.isfinite(vals_a)
     fb = np.isfinite(vals_b)
     if not fa.any() or not fb.any():
-        return {"diff_mean": float("nan"), "ci95_lo": float("nan"), "ci95_hi": float("nan"), "p_two_sided": float("nan"), "n_days": 0}
+        return empty
+
+    event_diff = float(np.mean(vals_a[fa]) - np.mean(vals_b[fb]))
     sa = pd.Series(vals_a[fa], index=dates_a[fa]).groupby(level=0).mean()
     sb = pd.Series(vals_b[fb], index=dates_b[fb]).groupby(level=0).mean()
     common = sa.index.intersection(sb.index).sort_values()
-    n_d = len(common)
-    if n_d < 2:
-        raw_diff = float(np.nanmean(vals_a[fa]) - np.nanmean(vals_b[fb]))
-        return {"diff_mean": raw_diff, "ci95_lo": float("nan"), "ci95_hi": float("nan"), "p_two_sided": float("nan"), "n_days": int(n_d)}
-    diff_arr = (sa.loc[common] - sb.loc[common]).to_numpy(dtype="float64")
-    obs_diff = float(np.mean(diff_arr))
-    eff_b = min(int(block_len), n_d)
-    if eff_b < 2 or n_d < 2 * eff_b:
-        # Short span fallback: still avoid bogus zero-width CIs on tiny samples.
-        return {"diff_mean": obs_diff, "ci95_lo": float("nan"), "ci95_hi": float("nan"), "p_two_sided": float("nan"), "n_days": int(n_d)}
-    lo, hi = _mbb_mean_ci95(diff_arr, eff_b, int(n_boot), rng)
-    # Approximate two-sided MBB p-value using centered bootstrap draws.
-    n_starts = n_d - eff_b + 1
-    n_blocks = (n_d + eff_b - 1) // eff_b
-    centered = diff_arr - obs_diff
-    boots = np.empty(int(n_boot), dtype="float64")
-    for b_i in range(int(n_boot)):
-        starts = rng.integers(0, n_starts, size=n_blocks)
-        idx = np.concatenate([np.arange(st, st + eff_b) for st in starts])[:n_d]
-        boots[b_i] = float(np.mean(centered[idx]))
-    p_two = float((np.sum(np.abs(boots) >= abs(obs_diff)) + 1.0) / (int(n_boot) + 1.0))
-    return {"diff_mean": obs_diff, "ci95_lo": float(lo), "ci95_hi": float(hi), "p_two_sided": p_two, "n_days": int(n_d)}
+    n_common = len(common)
+    if n_common < 2:
+        return {
+            **empty,
+            "diff_mean": event_diff if n_common == 0 else float((sa.loc[common] - sb.loc[common]).mean()),
+            "event_diff_mean": event_diff,
+            "n_days": int(n_common),
+            "n_calendar_days": int(len(calendar_dates)) if calendar_dates is not None else int(n_common),
+        }
+
+    diff_s = sa.loc[common] - sb.loc[common]
+    obs_diff = float(diff_s.mean())
+
+    if calendar_dates is not None and len(calendar_dates) > 0:
+        cal_idx = pd.Index(sorted(set(calendar_dates)))
+        aligned = diff_s.reindex(cal_idx).to_numpy(dtype="float64")
+    else:
+        aligned = diff_s.to_numpy(dtype="float64")
+    n_cal = len(aligned)
+    eff_b = min(int(block_len), n_cal)
+    if eff_b < 2 or n_common < 2 * min(int(block_len), n_common):
+        return {
+            "diff_mean": obs_diff,
+            "event_diff_mean": event_diff,
+            "ci95_lo": float("nan"),
+            "ci95_hi": float("nan"),
+            "p_two_sided": float("nan"),
+            "p_centered": float("nan"),
+            "n_days": int(n_common),
+            "n_calendar_days": int(n_cal),
+        }
+
+    valid_mask = np.isfinite(aligned).astype("float64")
+    vals_zero = np.where(np.isfinite(aligned), aligned, 0.0)
+    # Prefix sums give O(1) block sum and valid count lookup for every starting offset!
+    val_cs = np.concatenate(([0.0], np.cumsum(vals_zero)))
+    cnt_cs = np.concatenate(([0.0], np.cumsum(valid_mask)))
+    n_starts = n_cal - eff_b + 1
+    blk_val = val_cs[eff_b:] - val_cs[:n_starts]
+    blk_cnt = cnt_cs[eff_b:] - cnt_cs[:n_starts]
+
+    n_full_blocks = n_cal // eff_b
+    tail_len = n_cal - n_full_blocks * eff_b
+    b_total = int(n_boot)
+    boot_means = np.empty(b_total, dtype="float64")
+
+    # Vectorized chunked sampling over block indices (identical draw matrix for CI and p-values).
+    chunk = 2000
+    pos = 0
+    while pos < b_total:
+        m = min(chunk, b_total - pos)
+        if n_full_blocks > 0:
+            st = rng.integers(0, n_starts, size=(m, n_full_blocks))
+            s_val = blk_val[st].sum(axis=1)
+            s_cnt = blk_cnt[st].sum(axis=1)
+        else:
+            s_val = np.zeros(m, dtype="float64")
+            s_cnt = np.zeros(m, dtype="float64")
+        if tail_len > 0:
+            t_max = n_cal - tail_len + 1
+            t_st = rng.integers(0, t_max, size=m)
+            s_val = s_val + (val_cs[t_st + tail_len] - val_cs[t_st])
+            s_cnt = s_cnt + (cnt_cs[t_st + tail_len] - cnt_cs[t_st])
+        with np.errstate(divide="ignore", invalid="ignore"):
+            boot_means[pos:pos + m] = np.where(s_cnt > 0.0, s_val / s_cnt, np.nan)
+        pos += m
+
+    ok_boots = boot_means[np.isfinite(boot_means)]
+    if ok_boots.size < max(10, int(0.5 * b_total)):
+        return {
+            "diff_mean": obs_diff,
+            "event_diff_mean": event_diff,
+            "ci95_lo": float("nan"),
+            "ci95_hi": float("nan"),
+            "p_two_sided": float("nan"),
+            "p_centered": float("nan"),
+            "n_days": int(n_common),
+            "n_calendar_days": int(n_cal),
+        }
+
+    lo = float(np.percentile(ok_boots, 2.5))
+    hi = float(np.percentile(ok_boots, 97.5))
+    b_eff = float(ok_boots.size)
+    p_lo = (np.sum(ok_boots <= 0.0) + 1.0) / (b_eff + 1.0)
+    p_hi = (np.sum(ok_boots >= 0.0) + 1.0) / (b_eff + 1.0)
+    p_eq_tail = float(min(1.0, 2.0 * min(p_lo, p_hi)))
+    p_centered = float((np.sum(np.abs(ok_boots - obs_diff) >= abs(obs_diff)) + 1.0) / (b_eff + 1.0))
+
+    return {
+        "diff_mean": obs_diff,
+        "event_diff_mean": event_diff,
+        "ci95_lo": lo,
+        "ci95_hi": hi,
+        "p_two_sided": p_eq_tail,
+        "p_centered": p_centered,
+        "n_days": int(n_common),
+        "n_calendar_days": int(n_cal),
+    }
 
 
 def _tier_mask(amt: np.ndarray, lo: float, hi: float) -> np.ndarray:
@@ -154,12 +251,12 @@ def _matched_random_mean_dist(
 
     cand_counts = pd.Series(valid_cand.astype(np.int64), index=dates).groupby(level=0).sum()
     cand_counts = cand_counts[cand_counts > 0]
-    pool_by_date: dict[object, np.ndarray] = {}
+    pool_by_date: dict[object, list[float]] = {}
     pool_idx = np.flatnonzero(valid_pool)
     for idx in pool_idx:
         d = dates[idx]
         if d in cand_counts.index:
-            pool_by_date.setdefault(d, []).append(ret_vals[idx])
+            pool_by_date.setdefault(d, []).append(float(ret_vals[idx]))
     day_pairs = [
         (np.asarray(pool_by_date[d], dtype="float64"), int(min(cand_counts[d], len(pool_by_date[d]))))
         for d in cand_counts.index
@@ -212,6 +309,8 @@ def _summarize_event_slice(
     mfe_full: np.ndarray,
     mae_full: np.ndarray,
     lower_hit: np.ndarray,
+    tb_right_cens: np.ndarray,
+    ch_right_cens: np.ndarray,
 ) -> dict[str, float]:
     sub_tb = tb_ret[mask & np.isfinite(tb_ret)]
     sub_ch = ch_ret[mask & np.isfinite(ch_ret)]
@@ -226,6 +325,8 @@ def _summarize_event_slice(
     return {
         "n_tb": int(len(sub_tb)),
         "n_ch": int(len(sub_ch)),
+        "n_right_censored_tb": int((mask & tb_right_cens).sum()),
+        "n_right_censored_ch": int((mask & ch_right_cens).sum()),
         "fixed_tb_gross_mean": float(tb_stats["mean"]),
         "fixed_tb_trimmed1_mean": float(tb_stats["trim1_mean"]),
         "fixed_tb_gross_median": float(tb_stats["median"]),
@@ -240,6 +341,29 @@ def _summarize_event_slice(
         "mfe_full_mean": float(np.mean(sub_mfe_f)) if len(sub_mfe_f) else float("nan"),
         "mae_full_mean": float(np.mean(sub_mae_f)) if len(sub_mae_f) else float("nan"),
     }
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for blk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(blk)
+    return h.hexdigest()
+
+
+def _prepend_provenance(df: pd.DataFrame, run_id: str, dataset_version: str, policy_version: str, code_commit: str) -> pd.DataFrame:
+    out = df.copy()
+    prov = {
+        "run_id": run_id,
+        "dataset_version": dataset_version,
+        "policy_version": policy_version,
+        "code_commit": code_commit,
+    }
+    for k, v in reversed(list(prov.items())):
+        if k in out.columns:
+            out.drop(columns=[k], inplace=True)
+        out.insert(0, k, v)
+    return out
 
 
 def _current_git_commit() -> str:
@@ -267,7 +391,7 @@ def run_rule_g_study(
     cooldown_sessions: int = 10,
     discovery_frac: float = 0.75,
     block_len: int = 30,
-    n_boot: int = 1000,
+    n_boot: int = 10_000,
     n_random_seeds: int = 200,
     seed: int = 42,
     progress_cb: Callable[[int, int, str], None] | None = None,
@@ -275,12 +399,17 @@ def run_rule_g_study(
     _sidx_to_date_override: dict[int, date] | None = None,
     _regime_override: pd.DataFrame | None = None,
 ) -> dict:
-    """Stage A deep-dive study: Rule G condition attribution, open-gap buckets, liquidity decay, and high-liq templates.
+    """Stage 0 + A2/A3 Rule G attribution, open-gap buckets, liquidity decay, and high-liq template study.
 
-    Strictly gross returns (no trading costs), strict T+1 open entry, causal cooldown dedup,
-    Purged Discovery (Train/Val) vs Holdout (Test) separation, matched random baselines,
-    date-block bootstrap 95% CIs, and Benjamini-Hochberg FDR adjustment.
-    Does NOT modify any live or frozen rule.
+    Key statistical invariants:
+    - Fixed P0 ``deduplicate_causal_mask(code_id_arr, sidx_arr, m_bool, cooldown)`` with hard
+      subset and disjoint-liquidity reconciliation assertions.
+    - Calendar-aligned moving-block bootstrap (default ``n_boot=10,000`` for Bonferroni resolution)
+      generating percentile 95% CI and equal-tailed ``p_two_sided`` from ONE shared draw batch.
+    - Proper counterfactual leave-one-out: ``RULE_G_FULL`` vs ``RULE_G_MINUS_i`` (and single
+      conditions against a pool strictly excluding that condition).
+    - Explicit multiple-testing families (Discovery vs Holdout confirmation vs secondary Chandelier),
+      unique ``run_id`` stamped in every CSV, and SHA256 digest manifest in summary JSON.
     """
     t0 = time.perf_counter()
     rng = np.random.default_rng(int(seed))
@@ -292,6 +421,7 @@ def run_rule_g_study(
         if progress_cb is not None:
             progress_cb(step, total_steps, msg)
 
+    ordinary_only_flag: bool | None = None
     if _panel_override is not None and _sidx_to_date_override is not None:
         dataset_version = Path(bundle_dir).name or "synthetic"
         policy_version = "synthetic"
@@ -302,20 +432,29 @@ def run_rule_g_study(
         bdir, manifest = validate_bundle_dir(bundle_dir)
         dataset_version = bdir.name
         policy_version = str(manifest.get("policy_version") or "unknown")
+        ordinary_only_flag = bool(manifest.get("ordinary_only", False))
         cal_df = pd.read_parquet(bdir / "trading_calendar.parquet")
         cal_df = cal_df[cal_df["exchange"] == "XHKG"].sort_values("session_index")
         cal_df["trade_date"] = pd.to_datetime(cal_df["trade_date"]).dt.date
         sidx_to_date = dict(zip(cal_df["session_index"].astype(int), cal_df["trade_date"]))
-        _prog(1, f"加载数据包并构建严格 XHKG 特征 ({dataset_version})...")
+        _prog(1, f"加载数据包并构建严格 XHKG 特征 ({dataset_version}, ordinary_only={ordinary_only_flag})...")
         panel = build_unified_surge_features(bdir, ca_proximity_sessions=5)
         if panel.empty:
             raise ValueError(f"Feature panel is empty for bundle {bdir}")
         panel = panel.sort_values(["stock_code", "session_index"]).reset_index(drop=True)
         panel["trade_date"] = pd.to_datetime(panel["trade_date"]).dt.date
-        regime_daily = compute_causal_market_regime(panel)
+        regime_daily = compute_causal_market_regime(panel, clip_ret_1d=True)
 
-    _prog(2, "补充因果市场状态与流动性/资金流特征...")
+    _prog(2, "补充因果市场状态、±50%截断敏感性与流动性/资金流特征...")
     panel["trade_date"] = pd.to_datetime(panel["trade_date"]).dt.date
+    panel = panel.sort_values(["stock_code", "session_index"]).reset_index(drop=True)
+    if regime_daily.empty and {"active_days_20", "amount_median_20", "raw_close", "ret_1d", "ret_20d"}.issubset(panel.columns):
+        regime_daily = compute_causal_market_regime(panel, clip_ret_1d=True)
+    regime_unclipped = (
+        compute_causal_market_regime(panel, clip_ret_1d=False)
+        if {"active_days_20", "amount_median_20", "raw_close", "ret_1d", "ret_20d"}.issubset(panel.columns)
+        else pd.DataFrame()
+    )
     if not regime_daily.empty and "trade_date" in regime_daily.columns:
         regime_daily = regime_daily.copy()
         regime_daily["trade_date"] = pd.to_datetime(regime_daily["trade_date"]).dt.date
@@ -325,11 +464,9 @@ def run_rule_g_study(
         panel["regime_on_dual"] = panel["trade_date"].map(rmap["regime_on_dual"]).fillna(False).astype(bool)
     elif "regime_on_dual" not in panel.columns:
         panel["regime_on_dual"] = False
-    panel = panel.sort_values(["stock_code", "session_index"]).reset_index(drop=True)
-    panel["trade_date"] = pd.to_datetime(panel["trade_date"]).dt.date
     code_commit = _current_git_commit()
+    run_id = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{code_commit}"
 
-    # Compute strict T+1 Chandelier (shared exits.py kernel) & Fixed-TB (+30%/-15%) outcomes.
     _prog(3, f"计算严格 T+1 移动止盈/吊灯标签 (H={horizon})...")
     ch_res = compute_ratchet_chandelier_exits(
         panel,
@@ -358,6 +495,11 @@ def run_rule_g_study(
     tb_ret = np.asarray(tb_res["gross_return"], dtype="float64")
     tb_outc = np.asarray(tb_res["outcome_code"], dtype="float64")
     tb_lower = np.isfinite(tb_outc) & (tb_outc == OUTCOME_LOWER_HIT)
+    tb_st = np.asarray(tb_res.get("label_status", np.full(len(panel), "")), dtype=object)
+    ch_st = np.asarray(ch_res.get("full_window_status", np.full(len(panel), "")), dtype=object)
+    tb_right_cens = np.isin(tb_st, ("insufficient_future_window", "partial_after_exit"))
+    ch_right_cens = np.isin(ch_st, ("insufficient_future_window", "partial_after_exit", "open_partial"))
+
     mfe_exit = np.asarray(ch_res["mfe_until_exit"], dtype="float64")
     mae_exit = np.asarray(ch_res["mae_until_exit"], dtype="float64")
     mfe_full = np.asarray(ch_res["mfe_full_horizon"], dtype="float64")
@@ -374,10 +516,13 @@ def run_rule_g_study(
     )
     entry_gap_bucket = _classify_gap_array(entry_gap_pct)
 
-    # Purged chronological split: Discovery (first discovery_frac) vs Holdout (last 1 - discovery_frac).
+    # Strict purged chronological split: Discovery (first discovery_frac) vs Holdout.
     dates = panel["trade_date"].to_numpy()
     sidx_arr = panel["session_index"].to_numpy(dtype="int64")
     codes_arr = panel["stock_code"].astype(str).to_numpy()
+    # Deterministic monotonic integer code IDs aligned with the already-sorted (stock_code, session_index) panel.
+    code_id_arr = pd.factorize(codes_arr, sort=False)[0].astype("int64")
+
     uniq_dates = sorted(set(dates))
     split_pos = max(1, min(len(uniq_dates) - 1, int(round(len(uniq_dates) * float(discovery_frac)))))
     holdout_start = uniq_dates[split_pos]
@@ -392,15 +537,18 @@ def run_rule_g_study(
                     ok[i] = False
         return ok
 
-    # Strictly purge any Discovery label whose observation window overlaps holdout_start.
     disc_mask_raw = (dates < holdout_start) & _end_before_cutoff(ch_end_dates, holdout_start) & _end_before_cutoff(tb_end_dates, holdout_start)
     hold_mask_raw = dates >= holdout_start
+    cal_by_split: dict[str, list[date]] = {
+        "discovery": [d for d in uniq_dates if d < holdout_start],
+        "holdout": [d for d in uniq_dates if d >= holdout_start],
+        "all": list(uniq_dates),
+    }
     split_masks: list[tuple[str, np.ndarray]] = [
         ("discovery", disc_mask_raw),
         ("holdout", hold_mask_raw),
     ]
 
-    # Core causal feature vectors.
     amt = _safe_num_col(panel, "amount")
     raw_c = _safe_num_col(panel, "raw_close")
     act20 = _safe_num_col(panel, "active_days_20")
@@ -444,91 +592,139 @@ def run_rule_g_study(
         rule_g_raw &= cm
 
     def _dedup(m: np.ndarray) -> np.ndarray:
-        if cooldown_sessions <= 0 or not m.any():
-            return m
-        return deduplicate_causal_mask(m, codes_arr, sidx_arr, int(cooldown_sessions))
+        m_bool = np.asarray(m, dtype=bool)
+        if cooldown_sessions <= 0 or not m_bool.any():
+            return m_bool.copy()
+        out = deduplicate_causal_mask(code_id_arr, sidx_arr, m_bool, int(cooldown_sessions))
+        if not np.all((~out) | m_bool):
+            raise AssertionError("P0 invariant violated: deduplicated mask contains non-signal rows")
+        return out
 
     rule_g_dedup = _dedup(rule_g_raw)
-    base_all_tradable = cond_map["raw_ge_010"] & cond_map["act20_ge_10"] & np.isfinite(amt) & (amt > 0)
+    # Hard P0 reconciliation assertions.
+    if not np.array_equal(rule_g_dedup, _dedup(rule_g_raw)):
+        raise AssertionError("rule_g_dedup is not deterministic")
+    if not np.all((~rule_g_dedup) | rule_g_raw):
+        raise AssertionError("rule_g_dedup must be a strict subset of rule_g_raw")
 
-    # 1. Open-gap bucket diagnostics (Decision #1 — strictly observational).
-    _prog(5, "执行开盘跳空分档统计 (不硬拦截)...")
+    # 1. Open-gap bucket diagnostics (Decision #1 — strictly observational, no hard skip).
+    _prog(5, f"执行开盘跳空分档统计 (n_boot={n_boot:,}, 单批共享抽样)...")
     gap_rows: list[dict] = []
     for pop_name, pop_mask in (("Rule_G", rule_g_dedup), ("Base_Liquid_Pool", base_liq_pool)):
         for sp_name, sp_mask in split_masks:
+            cal_d = cal_by_split[sp_name]
             for tier_name, lo, hi in (("all", 1_000_000.0, math.inf), *LIQ_TIERS_DISJOINT):
                 sub_m = pop_mask & sp_mask & _tier_mask(amt, lo, hi)
                 flat_m = sub_m & (entry_gap_bucket == "flat_-2_to_+2pct")
                 for b_name in GAP_BUCKET_ORDER:
                     bm = sub_m & (entry_gap_bucket == b_name)
-                    stats = _summarize_event_slice(bm, tb_ret, ch_ret, mfe_exit, mae_exit, mfe_full, mae_full, tb_lower)
+                    stats = _summarize_event_slice(bm, tb_ret, ch_ret, mfe_exit, mae_exit, mfe_full, mae_full, tb_lower, tb_right_cens, ch_right_cens)
                     if b_name == "flat_-2_to_+2pct":
-                        d_tb = {"diff_mean": 0.0, "ci95_lo": 0.0, "ci95_hi": 0.0, "p_two_sided": 1.0}
-                        d_ch = {"diff_mean": 0.0, "ci95_lo": 0.0, "ci95_hi": 0.0, "p_two_sided": 1.0}
+                        d_tb = {"diff_mean": 0.0, "event_diff_mean": 0.0, "ci95_lo": 0.0, "ci95_hi": 0.0, "p_two_sided": 1.0, "p_centered": 1.0, "n_days": 0, "n_calendar_days": len(cal_d)}
+                        d_ch = dict(d_tb)
                     else:
-                        d_tb = _daily_paired_mbb_diff(dates[bm], tb_ret[bm], dates[flat_m], tb_ret[flat_m], block_len=block_len, n_boot=n_boot, rng=rng)
-                        d_ch = _daily_paired_mbb_diff(dates[bm], ch_ret[bm], dates[flat_m], ch_ret[flat_m], block_len=block_len, n_boot=n_boot, rng=rng)
+                        d_tb = _daily_paired_mbb_diff(dates[bm], tb_ret[bm], dates[flat_m], tb_ret[flat_m], calendar_dates=cal_d, block_len=block_len, n_boot=n_boot, rng=rng)
+                        d_ch = _daily_paired_mbb_diff(dates[bm], ch_ret[bm], dates[flat_m], ch_ret[flat_m], calendar_dates=cal_d, block_len=block_len, n_boot=n_boot, rng=rng)
                     gap_rows.append({
                         "population": pop_name,
                         "split": sp_name,
                         "liquidity_tier": tier_name,
                         "entry_gap_bucket": b_name,
                         "n_signals": int(bm.sum()),
+                        "n_common_days_tb": int(d_tb["n_days"]),
+                        "n_calendar_days": int(d_tb["n_calendar_days"]),
                         **stats,
                         "diff_vs_flat_tb_mean": d_tb["diff_mean"],
+                        "diff_vs_flat_tb_event_mean": d_tb["event_diff_mean"],
                         "diff_vs_flat_tb_ci95_lo": d_tb["ci95_lo"],
                         "diff_vs_flat_tb_ci95_hi": d_tb["ci95_hi"],
                         "diff_vs_flat_tb_p": d_tb["p_two_sided"],
+                        "diff_vs_flat_tb_p_centered": d_tb["p_centered"],
                         "diff_vs_flat_ch_mean": d_ch["diff_mean"],
+                        "diff_vs_flat_ch_event_mean": d_ch["event_diff_mean"],
                         "diff_vs_flat_ch_ci95_lo": d_ch["ci95_lo"],
                         "diff_vs_flat_ch_ci95_hi": d_ch["ci95_hi"],
                         "diff_vs_flat_ch_p": d_ch["p_two_sided"],
+                        "diff_vs_flat_ch_p_centered": d_ch["p_centered"],
                     })
     gap_df = pd.DataFrame(gap_rows)
 
-    # 2. Rule G single-condition & leave-one-out ablation.
-    _prog(6, "执行 Rule G 单条件与留一法归因拆解...")
+    # 2. Proper counterfactual single-condition & leave-one-out ablation.
+    _prog(6, "执行 Rule G 反事实单条件与留一法归因拆解...")
     ablation_rows: list[dict] = []
-    ablation_specs: list[tuple[str, str, np.ndarray, np.ndarray]] = [
-        ("baseline", "RULE_G_FULL", rule_g_raw, base_liq_pool),
+    ablation_specs: list[tuple[str, str, np.ndarray, np.ndarray, str]] = [
+        ("baseline", "RULE_G_FULL", rule_g_dedup, base_liq_pool, "base_liq_pool"),
     ]
+    base_names = ("amt_ge_1m", "raw_ge_010", "act20_ge_10")
     for cname, cmask in cond_map.items():
-        # Single condition inside base_liq_pool (or unfiltered valid stocks for base conditions themselves).
-        ref_pool = base_all_tradable if cname in ("amt_ge_1m", "raw_ge_010", "act20_ge_10") else base_liq_pool
-        ablation_specs.append(("single_condition", cname, ref_pool & cmask, ref_pool))
-        # Leave-one-out: Rule G with this single condition dropped.
-        loo_m = np.ones(len(panel), dtype=bool)
+        # Counterfactual baseline for single_condition NEVER contains cname!
+        if cname in base_names:
+            other_base = np.ones(len(panel), dtype=bool)
+            for bn in base_names:
+                if bn != cname:
+                    other_base &= cond_map[bn]
+            ref_with = other_base & cmask
+            ref_without = other_base & (~cmask)
+            ref_desc = f"other_base_without_{cname}"
+        else:
+            ref_with = base_liq_pool & cmask
+            ref_without = base_liq_pool & (~cmask)
+            ref_desc = f"base_liq_pool_without_{cname}"
+        ablation_specs.append(("single_condition", cname, ref_with, ref_without, ref_desc))
+
+        # Leave-one-out counterfactual: P_{-i} = all Rule G conditions EXCEPT cname.
+        # Compares keeping cname (RULE_G_FULL = dedup(P_{-i} & C_i)) vs dropping cname (dedup(P_{-i})).
+        p_minus_i = np.ones(len(panel), dtype=bool)
         for other_n, other_m in cond_map.items():
             if other_n != cname:
-                loo_m &= other_m
-        ablation_specs.append(("leave_one_out", f"minus_{cname}", loo_m, ref_pool))
+                p_minus_i &= other_m
+        ablation_specs.append(("leave_one_out", f"minus_{cname}", _dedup(p_minus_i), rule_g_dedup, f"rule_g_full_vs_minus_{cname}"))
 
     for sp_name, sp_mask in (*split_masks, ("all", np.ones(len(panel), dtype=bool))):
+        cal_d = cal_by_split[sp_name]
         full_g_sub = rule_g_dedup & sp_mask
-        full_g_stats = _summarize_event_slice(full_g_sub, tb_ret, ch_ret, mfe_exit, mae_exit, mfe_full, mae_full, tb_lower)
-        for mode, label, raw_m, ref_p in ablation_specs:
-            # Skip redundant dedup for huge baseline pools to keep runtime fast; dedup rule-level masks.
-            eval_m = (_dedup(raw_m) if (mode != "single_condition" or label not in ("amt_ge_1m", "raw_ge_010", "act20_ge_10")) else raw_m) & sp_mask
-            stats = _summarize_event_slice(eval_m, tb_ret, ch_ret, mfe_exit, mae_exit, mfe_full, mae_full, tb_lower)
+        full_g_stats = _summarize_event_slice(full_g_sub, tb_ret, ch_ret, mfe_exit, mae_exit, mfe_full, mae_full, tb_lower, tb_right_cens, ch_right_cens)
+        for mode, label, eval_raw, ref_p, ref_desc in ablation_specs:
+            # single_condition on broad base pools is evaluated directly (not deduped to keep runtime fast); LOO and RULE_G_FULL are pre-deduped.
+            eval_m = eval_raw & sp_mask
             ref_sub = ref_p & sp_mask
-            d_tb = _daily_paired_mbb_diff(dates[eval_m], tb_ret[eval_m], dates[ref_sub], tb_ret[ref_sub], block_len=block_len, n_boot=n_boot, rng=rng)
-            d_ch = _daily_paired_mbb_diff(dates[eval_m], ch_ret[eval_m], dates[ref_sub], ch_ret[ref_sub], block_len=block_len, n_boot=n_boot, rng=rng)
+            stats = _summarize_event_slice(eval_m, tb_ret, ch_ret, mfe_exit, mae_exit, mfe_full, mae_full, tb_lower, tb_right_cens, ch_right_cens)
+            if mode == "leave_one_out":
+                # Positive excess => keeping condition i improves over dropping condition i (RULE_G_FULL - MINUS_i).
+                d_tb = _daily_paired_mbb_diff(dates[ref_sub], tb_ret[ref_sub], dates[eval_m], tb_ret[eval_m], calendar_dates=cal_d, block_len=block_len, n_boot=n_boot, rng=rng)
+                d_ch = _daily_paired_mbb_diff(dates[ref_sub], ch_ret[ref_sub], dates[eval_m], ch_ret[eval_m], calendar_dates=cal_d, block_len=block_len, n_boot=n_boot, rng=rng)
+                delta_tb = full_g_stats["fixed_tb_gross_mean"] - stats["fixed_tb_gross_mean"]
+                delta_ch = full_g_stats["chandelier_gross_mean"] - stats["chandelier_gross_mean"]
+            else:
+                d_tb = _daily_paired_mbb_diff(dates[eval_m], tb_ret[eval_m], dates[ref_sub], tb_ret[ref_sub], calendar_dates=cal_d, block_len=block_len, n_boot=n_boot, rng=rng)
+                d_ch = _daily_paired_mbb_diff(dates[eval_m], ch_ret[eval_m], dates[ref_sub], ch_ret[ref_sub], calendar_dates=cal_d, block_len=block_len, n_boot=n_boot, rng=rng)
+                delta_tb = (stats["fixed_tb_gross_mean"] - full_g_stats["fixed_tb_gross_mean"]) if mode != "baseline" else 0.0
+                delta_ch = (stats["chandelier_gross_mean"] - full_g_stats["chandelier_gross_mean"]) if mode != "baseline" else 0.0
+
             ablation_rows.append({
                 "split": sp_name,
                 "mode": mode,
                 "condition": label,
+                "counterfactual_ref": ref_desc,
                 "n_signals": int(eval_m.sum()),
+                "n_ref_signals": int(ref_sub.sum()),
+                "n_common_days_tb": int(d_tb["n_days"]),
+                "n_calendar_days": int(d_tb["n_calendar_days"]),
                 **stats,
-                "delta_vs_rule_g_tb": (stats["fixed_tb_gross_mean"] - full_g_stats["fixed_tb_gross_mean"]) if label != "RULE_G_FULL" else 0.0,
-                "delta_vs_rule_g_ch": (stats["chandelier_gross_mean"] - full_g_stats["chandelier_gross_mean"]) if label != "RULE_G_FULL" else 0.0,
+                "marginal_keep_or_delta_tb": delta_tb,
+                "marginal_keep_or_delta_ch": delta_ch,
                 "excess_tb_vs_ref": d_tb["diff_mean"],
+                "excess_tb_event_diff": d_tb["event_diff_mean"],
                 "excess_tb_ci95_lo": d_tb["ci95_lo"],
                 "excess_tb_ci95_hi": d_tb["ci95_hi"],
                 "excess_tb_p": d_tb["p_two_sided"],
+                "excess_tb_p_centered": d_tb["p_centered"],
                 "excess_ch_vs_ref": d_ch["diff_mean"],
+                "excess_ch_event_diff": d_ch["event_diff_mean"],
                 "excess_ch_ci95_lo": d_ch["ci95_lo"],
                 "excess_ch_ci95_hi": d_ch["ci95_hi"],
                 "excess_ch_p": d_ch["p_two_sided"],
+                "excess_ch_p_centered": d_ch["p_centered"],
             })
     ablation_df = pd.DataFrame(ablation_rows)
     if not ablation_df.empty:
@@ -536,8 +732,7 @@ def run_rule_g_study(
         for sp_name in ablation_df["split"].unique():
             idx = ablation_df.index[(ablation_df["split"] == sp_name) & (ablation_df["mode"] != "baseline")].tolist()
             if idx:
-                qvals = _benjamini_hochberg(ablation_df.loc[idx, "excess_tb_p"].tolist())
-                ablation_df.loc[idx, "bh_q_value_tb"] = qvals
+                ablation_df.loc[idx, "bh_q_value_tb"] = _benjamini_hochberg(ablation_df.loc[idx, "excess_tb_p"].tolist())
 
     # 3. Key 2-way condition interactions.
     inter_rows: list[dict] = []
@@ -594,7 +789,7 @@ def run_rule_g_study(
         for inter_name, cells in interaction_defs:
             for cell_name, cm in cells:
                 sub_m = base_liq_pool & cm & sp_mask
-                stats = _summarize_event_slice(sub_m, tb_ret, ch_ret, mfe_exit, mae_exit, mfe_full, mae_full, tb_lower)
+                stats = _summarize_event_slice(sub_m, tb_ret, ch_ret, mfe_exit, mae_exit, mfe_full, mae_full, tb_lower, tb_right_cens, ch_right_cens)
                 inter_rows.append({
                     "split": sp_name,
                     "interaction": inter_name,
@@ -605,20 +800,21 @@ def run_rule_g_study(
                 })
     inter_df = pd.DataFrame(inter_rows)
 
-    # 4. Disjoint & cumulative liquidity tier decomposition with matched random baselines.
+    # 4. Disjoint & cumulative liquidity tier decomposition with hard reconciliation check.
     _prog(7, "分解流动性分层衰减与同池同容量随机对照...")
     liq_rows: list[dict] = []
     for sp_name, sp_mask in split_masks:
+        cal_d = cal_by_split[sp_name]
         for band_type, defs in (("disjoint", LIQ_TIERS_DISJOINT), ("cumulative", LIQ_TIERS_CUMULATIVE)):
             for tier_name, lo, hi in defs:
                 tm = _tier_mask(amt, lo, hi) & sp_mask
                 pool_m = base_liq_pool & tm
                 g_m = rule_g_dedup & tm
-                p_stats = _summarize_event_slice(pool_m, tb_ret, ch_ret, mfe_exit, mae_exit, mfe_full, mae_full, tb_lower)
-                g_stats = _summarize_event_slice(g_m, tb_ret, ch_ret, mfe_exit, mae_exit, mfe_full, mae_full, tb_lower)
+                p_stats = _summarize_event_slice(pool_m, tb_ret, ch_ret, mfe_exit, mae_exit, mfe_full, mae_full, tb_lower, tb_right_cens, ch_right_cens)
+                g_stats = _summarize_event_slice(g_m, tb_ret, ch_ret, mfe_exit, mae_exit, mfe_full, mae_full, tb_lower, tb_right_cens, ch_right_cens)
                 rm_tb = _matched_random_mean_dist(g_m, pool_m, dates, tb_ret, n_seeds=n_random_seeds, seed=seed + len(liq_rows))
                 rm_ch = _matched_random_mean_dist(g_m, pool_m, dates, ch_ret, n_seeds=n_random_seeds, seed=seed + 1000 + len(liq_rows))
-                d_tb = _daily_paired_mbb_diff(dates[g_m], tb_ret[g_m], dates[pool_m], tb_ret[pool_m], block_len=block_len, n_boot=n_boot, rng=rng)
+                d_tb = _daily_paired_mbb_diff(dates[g_m], tb_ret[g_m], dates[pool_m], tb_ret[pool_m], calendar_dates=cal_d, block_len=block_len, n_boot=n_boot, rng=rng)
                 liq_rows.append({
                     "split": sp_name,
                     "band_type": band_type,
@@ -626,6 +822,9 @@ def run_rule_g_study(
                     "pool_n": int(pool_m.sum()),
                     "rule_g_n": int(g_m.sum()),
                     "rule_g_share_of_pool": float(g_m.sum() / pool_m.sum()) if pool_m.sum() > 0 else float("nan"),
+                    "n_common_days_tb": int(d_tb["n_days"]),
+                    "n_calendar_days": int(d_tb["n_calendar_days"]),
+                    "n_right_censored_tb": int(g_stats["n_right_censored_tb"]),
                     "pool_tb_mean": p_stats["fixed_tb_gross_mean"],
                     "pool_ch_mean": p_stats["chandelier_gross_mean"],
                     "rule_g_tb_mean": g_stats["fixed_tb_gross_mean"],
@@ -639,9 +838,11 @@ def run_rule_g_study(
                     "matched_rand_ch_mean": rm_ch["mean"],
                     "rule_g_vs_rand_ch_pct": rm_ch["empirical_pct"],
                     "daily_excess_tb_mean": d_tb["diff_mean"],
+                    "daily_excess_tb_event_mean": d_tb["event_diff_mean"],
                     "daily_excess_tb_ci95_lo": d_tb["ci95_lo"],
                     "daily_excess_tb_ci95_hi": d_tb["ci95_hi"],
                     "daily_excess_tb_p": d_tb["p_two_sided"],
+                    "daily_excess_tb_p_centered": d_tb["p_centered"],
                     "median_raw_close": float(np.nanmedian(raw_c[g_m])) if g_m.any() and np.isfinite(raw_c[g_m]).any() else float("nan"),
                     "median_rv20": float(np.nanmedian(rv20[g_m])) if g_m.any() and np.isfinite(rv20[g_m]).any() else float("nan"),
                     "median_range20": float(np.nanmedian(rng20[g_m])) if g_m.any() and np.isfinite(rng20[g_m]).any() else float("nan"),
@@ -651,7 +852,21 @@ def run_rule_g_study(
                 })
     liq_df = pd.DataFrame(liq_rows)
 
-    # 5. Distinct structural ignition archetypes for mid/large liquidity (Discovery -> Holdout, never re-ranked on Holdout!).
+    # Hard P0 reconciliation assertion: disjoint tiers MUST sum exactly to RULE_G_FULL per split!
+    reconciliation_ok = True
+    reconciliation_checks: dict[str, dict[str, int]] = {}
+    for sp_name, sp_mask in split_masks:
+        disj_sum = int(liq_df.loc[(liq_df["split"] == sp_name) & (liq_df["band_type"] == "disjoint"), "rule_g_n"].sum())
+        abl_full = int(ablation_df.loc[(ablation_df["split"] == sp_name) & (ablation_df["condition"] == "RULE_G_FULL"), "n_signals"].iloc[0])
+        direct_cnt = int(rule_g_dedup[sp_mask].sum())
+        reconciliation_checks[sp_name] = {"disjoint_sum": disj_sum, "ablation_rule_g_full": abl_full, "direct_rule_g_dedup": direct_cnt}
+        if not (disj_sum == abl_full == direct_cnt):
+            reconciliation_ok = False
+            raise AssertionError(
+                f"Rule G count reconciliation failed on {sp_name}: disjoint={disj_sum}, ablation={abl_full}, direct={direct_cnt}"
+            )
+
+    # 5. Distinct structural ignition archetypes (Discovery -> Holdout, never re-ranked on Holdout!).
     _prog(8, "检验中高流动性异构启动模板 (Discovery 筛选 -> Holdout 独立验证)...")
     archetypes: list[tuple[str, str, np.ndarray]] = [
         ("H1_VOL_SQUEEZE_BRK20", "波动率压缩突破(20日振幅<=20%, RV20<4%, 突破20日高)", (
@@ -693,67 +908,220 @@ def run_rule_g_study(
         for tier_name, lo, hi in LIQ_TIERS_DISJOINT:
             tm = _tier_mask(amt, lo, hi)
             for sp_name, sp_mask in split_masks:
+                cal_d = cal_by_split[sp_name]
                 pool_m = base_liq_pool & tm & sp_mask
                 sig_m = arch_d & tm & sp_mask
-                stats = _summarize_event_slice(sig_m, tb_ret, ch_ret, mfe_exit, mae_exit, mfe_full, mae_full, tb_lower)
+                stats = _summarize_event_slice(sig_m, tb_ret, ch_ret, mfe_exit, mae_exit, mfe_full, mae_full, tb_lower, tb_right_cens, ch_right_cens)
                 rm_tb = _matched_random_mean_dist(sig_m, pool_m, dates, tb_ret, n_seeds=n_random_seeds, seed=seed + 2000 + len(hl_rows))
-                d_tb = _daily_paired_mbb_diff(dates[sig_m], tb_ret[sig_m], dates[pool_m], tb_ret[pool_m], block_len=block_len, n_boot=n_boot, rng=rng)
-                d_ch = _daily_paired_mbb_diff(dates[sig_m], ch_ret[sig_m], dates[pool_m], ch_ret[pool_m], block_len=block_len, n_boot=n_boot, rng=rng)
+                d_tb = _daily_paired_mbb_diff(dates[sig_m], tb_ret[sig_m], dates[pool_m], tb_ret[pool_m], calendar_dates=cal_d, block_len=block_len, n_boot=n_boot, rng=rng)
+                d_ch = _daily_paired_mbb_diff(dates[sig_m], ch_ret[sig_m], dates[pool_m], ch_ret[pool_m], calendar_dates=cal_d, block_len=block_len, n_boot=n_boot, rng=rng)
                 hl_rows.append({
                     "archetype": arch_id,
                     "description": arch_desc,
                     "liquidity_tier": tier_name,
                     "split": sp_name,
                     "n_signals": int(sig_m.sum()),
+                    "n_common_days_tb": int(d_tb["n_days"]),
+                    "n_calendar_days": int(d_tb["n_calendar_days"]),
                     **stats,
                     "matched_rand_tb_mean": rm_tb["mean"],
                     "emp_pct_vs_rand_tb": rm_tb["empirical_pct"],
                     "excess_tb_daily_mean": d_tb["diff_mean"],
+                    "excess_tb_event_diff": d_tb["event_diff_mean"],
                     "excess_tb_ci95_lo": d_tb["ci95_lo"],
                     "excess_tb_ci95_hi": d_tb["ci95_hi"],
                     "excess_tb_p": d_tb["p_two_sided"],
+                    "excess_tb_p_centered": d_tb["p_centered"],
                     "excess_ch_daily_mean": d_ch["diff_mean"],
+                    "excess_ch_event_diff": d_ch["event_diff_mean"],
                     "excess_ch_ci95_lo": d_ch["ci95_lo"],
                     "excess_ch_ci95_hi": d_ch["ci95_hi"],
                     "excess_ch_p": d_ch["p_two_sided"],
+                    "excess_ch_p_centered": d_ch["p_centered"],
                 })
     hl_df = pd.DataFrame(hl_rows)
     if not hl_df.empty:
-        # FDR adjustment strictly on Discovery tests (never let Holdout influence selection!).
         hl_df["bh_q_value_disc_tb"] = np.nan
         disc_idx = hl_df.index[hl_df["split"] == "discovery"].tolist()
         if disc_idx:
             hl_df.loc[disc_idx, "bh_q_value_disc_tb"] = _benjamini_hochberg(hl_df.loc[disc_idx, "excess_tb_p"].tolist())
-        promoted_keys = set(
-            zip(
-                hl_df.loc[(hl_df["split"] == "discovery") & (hl_df["excess_tb_daily_mean"] > 0) & (hl_df["bh_q_value_disc_tb"] <= 0.10), "archetype"],
-                hl_df.loc[(hl_df["split"] == "discovery") & (hl_df["excess_tb_daily_mean"] > 0) & (hl_df["bh_q_value_disc_tb"] <= 0.10), "liquidity_tier"],
-            )
-        )
-        hl_df["selected_on_discovery"] = [
-            (a, t) in promoted_keys for a, t in zip(hl_df["archetype"], hl_df["liquidity_tier"])
-        ]
+        sel_mask = (hl_df["split"] == "discovery") & (hl_df["excess_tb_daily_mean"] > 0) & (hl_df["bh_q_value_disc_tb"] <= 0.10)
+        promoted_keys = set(zip(hl_df.loc[sel_mask, "archetype"], hl_df.loc[sel_mask, "liquidity_tier"]))
+        hl_df["selected_on_discovery"] = [(a, t) in promoted_keys for a, t in zip(hl_df["archetype"], hl_df["liquidity_tier"])]
+        hl_df["bh_q_value_holdout_confirm_tb"] = np.nan
+        ho_conf_idx = hl_df.index[(hl_df["split"] == "holdout") & hl_df["selected_on_discovery"]].tolist()
+        if ho_conf_idx:
+            hl_df.loc[ho_conf_idx, "bh_q_value_holdout_confirm_tb"] = _benjamini_hochberg(hl_df.loc[ho_conf_idx, "excess_tb_p"].tolist())
 
-    # Write CSV outputs.
-    _atomic_write_csv(gap_df, out_dir / "rule_g_gap_buckets.csv")
-    _atomic_write_csv(ablation_df, out_dir / "rule_g_condition_ablation.csv")
-    _atomic_write_csv(inter_df, out_dir / "rule_g_interactions.csv")
-    _atomic_write_csv(liq_df, out_dir / "rule_g_liquidity_tiers.csv")
-    _atomic_write_csv(hl_df, out_dir / "rule_g_high_liq_candidates.csv")
+    # 6. Regime clip sensitivity (±50% clip vs unclipped ret_1d).
+    reg_sens_rows: list[dict] = []
+    if not regime_daily.empty and not regime_unclipped.empty:
+        rc1 = regime_daily.copy()
+        rc2 = regime_unclipped.copy()
+        rc1["trade_date"] = pd.to_datetime(rc1["trade_date"]).dt.date
+        rc2["trade_date"] = pd.to_datetime(rc2["trade_date"]).dt.date
+        merged_r = rc1[["trade_date", "mkt_ew_ret_1d", "regime_ew_ma60", "regime_on_dual"]].merge(
+            rc2[["trade_date", "mkt_ew_ret_1d", "regime_ew_ma60", "regime_on_dual"]],
+            on="trade_date",
+            suffixes=("_clipped", "_unclipped"),
+        )
+        for sp_name, sp_cond in (
+            ("discovery", merged_r["trade_date"] < holdout_start),
+            ("holdout", merged_r["trade_date"] >= holdout_start),
+            ("all", np.ones(len(merged_r), dtype=bool)),
+        ):
+            sub_r = merged_r[sp_cond]
+            if sub_r.empty:
+                continue
+            r_diff = (sub_r["mkt_ew_ret_1d_unclipped"] - sub_r["mkt_ew_ret_1d_clipped"]).abs()
+            reg_sens_rows.append({
+                "split": sp_name,
+                "n_sessions": int(len(sub_r)),
+                "regime_on_dual_clipped_rate": float(sub_r["regime_on_dual_clipped"].mean()),
+                "regime_on_dual_unclipped_rate": float(sub_r["regime_on_dual_unclipped"].mean()),
+                "regime_on_dual_disagree_days": int((sub_r["regime_on_dual_clipped"] != sub_r["regime_on_dual_unclipped"]).sum()),
+                "regime_ew_ma60_disagree_days": int((sub_r["regime_ew_ma60_clipped"] != sub_r["regime_ew_ma60_unclipped"]).sum()),
+                "max_abs_daily_ew_ret_diff": float(r_diff.max()) if np.isfinite(r_diff).any() else float("nan"),
+                "mean_abs_daily_ew_ret_diff": float(r_diff.mean()) if np.isfinite(r_diff).any() else float("nan"),
+            })
+    reg_sens_df = pd.DataFrame(reg_sens_rows)
+
+    # Prepend identical run provenance to every CSV before writing.
+    gap_df = _prepend_provenance(gap_df, run_id, dataset_version, policy_version, code_commit)
+    ablation_df = _prepend_provenance(ablation_df, run_id, dataset_version, policy_version, code_commit)
+    inter_df = _prepend_provenance(inter_df, run_id, dataset_version, policy_version, code_commit)
+    liq_df = _prepend_provenance(liq_df, run_id, dataset_version, policy_version, code_commit)
+    hl_df = _prepend_provenance(hl_df, run_id, dataset_version, policy_version, code_commit)
+    reg_sens_df = _prepend_provenance(reg_sens_df, run_id, dataset_version, policy_version, code_commit)
+
+    csv_targets: dict[str, pd.DataFrame] = {
+        "rule_g_gap_buckets.csv": gap_df,
+        "rule_g_condition_ablation.csv": ablation_df,
+        "rule_g_interactions.csv": inter_df,
+        "rule_g_liquidity_tiers.csv": liq_df,
+        "rule_g_high_liq_candidates.csv": hl_df,
+        "rule_g_regime_sensitivity.csv": reg_sens_df,
+    }
+    for fname, df_out in csv_targets.items():
+        _atomic_write_csv(df_out, out_dir / fname)
+
+    # Explicit multiple-testing families + resolution metadata.
+    p_min_res = float(1.0 / (int(n_boot) + 1.0))
+    f1_n = int(len(ablation_df[(ablation_df["split"] == "discovery") & (ablation_df["mode"] != "baseline")]))
+    f2_n = int(len(hl_df[hl_df["split"] == "discovery"])) if not hl_df.empty else 0
+    f3_n = int(len(gap_df[(gap_df["split"] == "discovery") & (gap_df["entry_gap_bucket"] != "flat_-2_to_+2pct")]))
+    f4_n = int(len(hl_df[(hl_df["split"] == "holdout") & (hl_df["selected_on_discovery"])])) if not hl_df.empty else 0
+    f_sec_ch_n = f1_n + f2_n + f3_n
+    primary_disc_n = f1_n + f2_n + f3_n
+    total_pval_cells = int(
+        gap_df[["diff_vs_flat_tb_p", "diff_vs_flat_ch_p"]].notna().sum().sum()
+        + ablation_df[["excess_tb_p", "excess_ch_p"]].notna().sum().sum()
+        + liq_df[["daily_excess_tb_p"]].notna().sum().sum()
+        + hl_df[["excess_tb_p", "excess_ch_p"]].notna().sum().sum()
+    )
+    bonf_primary_disc = float(0.05 / max(1, primary_disc_n))
+    bonf_f2 = float(0.05 / max(1, f2_n))
+    bonf_all_cells = float(0.05 / max(1, total_pval_cells))
+    bootstrap_resolves_primary_bonf = bool(p_min_res <= bonf_primary_disc)
 
     elapsed = round(time.perf_counter() - t0, 2)
-    tested_hypotheses_n = int(
-        len(ablation_df[ablation_df["mode"] != "baseline"])
-        + len(hl_df[hl_df["split"] == "discovery"])
-        + len(gap_df[gap_df["entry_gap_bucket"] != "flat_-2_to_+2pct"])
-    )
-    bonferroni_alpha = float(0.05 / max(1, tested_hypotheses_n))
+
+    def _pct(v: object, signed: bool = False) -> str:
+        if v is None or pd.isna(v) or not np.isfinite(float(v)):
+            return "—"
+        return f"{float(v)*100:+.2f}%" if signed else f"{float(v)*100:.2f}%"
+
+    md = [
+        "# Stage A：Rule G 过滤池条件归因、跳空分档与流动性衰减研究报告（v2.0.0 修复版）",
+        "",
+        f"- Run ID：`{run_id}` | 数据包：`{dataset_version}` (`{policy_version}` / `{code_commit}`, `ordinary_only={ordinary_only_flag}`) | 耗时：**{elapsed:.2f}s**",
+        "- 口径：**纯毛收益（忽略交易成本），严格 T+1 开盘入场** | 去重已修复为 `(code_id, sidx, raw_mask, cooldown)` 并通过子集与分层计数硬断言",
+        f"- 对账核验：`reconciliation_ok={reconciliation_ok}` | Discovery `{reconciliation_checks['discovery']}` | Holdout `{reconciliation_checks['holdout']}`",
+        f"- Purged 切分：Discovery `< {holdout_start}`（已剔除窗口跨越切分日的尾部样本）| Holdout `>= {holdout_start}`（不参与筛选/排序）",
+        f"- Bootstrap 精度：`n_boot={n_boot:,}`（单批共享抽样同时输出 percentile CI95 与 equal-tailed `p_two_sided`）| 最小可分辨 `p_min={p_min_res:.6f}` | 能否分辨主族 Bonferroni 阈值：`{bootstrap_resolves_primary_bonf}`",
+        f"- 多重检验分族：主筛选族 Discovery TB `{primary_disc_n}`（F1 消融 `{f1_n}` / F2 高流动模板 `{f2_n}` / F3 跳空 `{f3_n}`，`0.05/N={bonf_primary_disc:.6f}`）| Holdout 确认族 F4 `{f4_n}` | 次要 Chandelier `{f_sec_ch_n}` | 全部非空 p 值单元格 `{total_pval_cells}`",
+        "- 说明：本报告为纯研究诊断，**未修改任何实盘/冻结规则**；高开 `>+5%` 亦未硬拦截。",
+        "",
+        "## 1. Rule G 开盘跳空分档（全流动性 `amt>=1m`）",
+        "",
+        "| 切分 | 跳空区间 | 样本n | 右删失 | 共同日 | 30%触达 | 50%触达 | TB毛均 | CH毛均 | 相对平开TB日均差(95%CI) | p(eq-tail) |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: |",
+    ]
+    g_sub = gap_df[(gap_df["population"] == "Rule_G") & (gap_df["liquidity_tier"] == "all")]
+    for _, r in g_sub.iterrows():
+        ci = f"{_pct(r['diff_vs_flat_tb_mean'], True)} [{_pct(r['diff_vs_flat_tb_ci95_lo'], True)}, {_pct(r['diff_vs_flat_tb_ci95_hi'], True)}]"
+        pv = "—" if pd.isna(r["diff_vs_flat_tb_p"]) else f"{float(r['diff_vs_flat_tb_p']):.4f}"
+        md.append(
+            f"| `{r['split']}` | `{r['entry_gap_bucket']}` | {int(r['n_tb'])} | {int(r['n_right_censored_tb'])} | {int(r['n_common_days_tb'])} "
+            f"| {_pct(r['touch_30_rate'])} | {_pct(r['touch_50_rate'])} | {_pct(r['fixed_tb_gross_mean'], True)} "
+            f"| {_pct(r['chandelier_gross_mean'], True)} | {ci} | {pv} |"
+        )
+
+    md.extend([
+        "",
+        "## 2. Rule G 反事实留一法归因（保留完整 G 减移除该条件）",
+        "",
+        "| 切分 | 条件 | 去除后n | 移除后TB毛均 | 保留边际贡献 | 共同日 | 日均配对差(G-去除) | p(eq-tail) | BH q值 |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ])
+    ab_sub = ablation_df[ablation_df["mode"].isin(("baseline", "leave_one_out")) & ablation_df["split"].isin(("discovery", "holdout"))]
+    for _, r in ab_sub.iterrows():
+        qv = "—" if pd.isna(r.get("bh_q_value_tb")) else f"{float(r['bh_q_value_tb']):.4f}"
+        pv = "—" if pd.isna(r.get("excess_tb_p")) else f"{float(r['excess_tb_p']):.4f}"
+        md.append(
+            f"| `{r['split']}` | `{r['condition']}` | {int(r['n_tb'])} | {_pct(r['fixed_tb_gross_mean'], True)} "
+            f"| {_pct(r['marginal_keep_or_delta_tb'], True)} | {int(r['n_common_days_tb'])} "
+            f"| {_pct(r['excess_tb_vs_ref'], True)} | {pv} | {qv} |"
+        )
+
+    md.extend([
+        "",
+        "## 3. 流动性互斥分层（1m–3m / 3m–10m / >=10m）与同池随机对照",
+        "",
+        "| 切分 | 成交额分层 | 池n | RuleG n | 右删失 | RuleG TB毛均 | 同池随机TB | 经验分位 | RuleG CH毛均 | GEM占比 | 股价中位(HKD) | 波动中位 |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ])
+    lq_sub = liq_df[liq_df["band_type"] == "disjoint"]
+    for _, r in lq_sub.iterrows():
+        px_med = "—" if pd.isna(r["median_raw_close"]) else f"{float(r['median_raw_close']):.2f}"
+        md.append(
+            f"| `{r['split']}` | `{r['liquidity_tier']}` | {int(r['pool_n'])} | {int(r['rule_g_n'])} | {int(r['n_right_censored_tb'])} "
+            f"| {_pct(r['rule_g_tb_mean'], True)} | {_pct(r['matched_rand_tb_mean'], True)} | {_pct(r['rule_g_vs_rand_tb_pct'])} "
+            f"| {_pct(r['rule_g_ch_mean'], True)} | {_pct(r['gem_share'])} | {px_med} | {_pct(r['median_rv20'])} |"
+        )
+
+    md.extend([
+        "",
+        "## 4. 中高流动性异构启动模板（`amt_3m_10m` & `amt_>=10m`）",
+        "",
+        "| 模板 | 分层 | 切分 | 样本n | 共同日 | TB毛均 | CH毛均 | 30%触达 | 相对同池TB超额(95%CI) | p(eq-tail) | Discovery入选 | BH q(Disc) |",
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | --- | ---: |",
+    ])
+    hl_sub = hl_df[hl_df["liquidity_tier"].isin(("amt_3m_10m", "amt_>=10m"))]
+    for _, r in hl_sub.iterrows():
+        qv = "—" if pd.isna(r.get("bh_q_value_disc_tb")) else f"{float(r['bh_q_value_disc_tb']):.4f}"
+        pv = "—" if pd.isna(r.get("excess_tb_p")) else f"{float(r['excess_tb_p']):.4f}"
+        sel = "YES" if bool(r.get("selected_on_discovery", False)) else "no"
+        ci = f"{_pct(r['excess_tb_daily_mean'], True)} [{_pct(r['excess_tb_ci95_lo'], True)}, {_pct(r['excess_tb_ci95_hi'], True)}]"
+        md.append(
+            f"| `{r['archetype']}` | `{r['liquidity_tier']}` | `{r['split']}` | {int(r['n_tb'])} | {int(r['n_common_days_tb'])} "
+            f"| {_pct(r['fixed_tb_gross_mean'], True)} | {_pct(r['chandelier_gross_mean'], True)} "
+            f"| {_pct(r['touch_30_rate'])} | {ci} | {pv} | {sel} | {qv} |"
+        )
+
+    report_path = out_dir / "rule_g_study_report.md"
+    _atomic_write_text(report_path, "\n".join(md) + "\n")
+
+    output_sha256 = {fname: _sha256_file(out_dir / fname) for fname in csv_targets}
+    output_sha256["rule_g_study_report.md"] = _sha256_file(report_path)
 
     summary = {
         "schema_version": RULE_G_STUDY_SCHEMA_VERSION,
+        "run_id": run_id,
         "dataset_version": dataset_version,
         "policy_version": policy_version,
         "code_commit": code_commit,
+        "ordinary_only_manifest": ordinary_only_flag,
         "elapsed_seconds": elapsed,
         "cost_mode": "gross_no_cost",
         "entry_mode": "strict_t_plus_1_open",
@@ -766,89 +1134,27 @@ def run_rule_g_study(
         "discovery_end_exclusive": str(holdout_start),
         "block_len": int(block_len),
         "n_boot": int(n_boot),
+        "p_min_resolution": p_min_res,
         "n_random_seeds": int(n_random_seeds),
         "panel_rows": int(len(panel)),
         "rule_g_dedup_signals": int(rule_g_dedup.sum()),
-        "tested_hypotheses_n": tested_hypotheses_n,
-        "bonferroni_alpha_005": bonferroni_alpha,
+        "reconciliation_ok": reconciliation_ok,
+        "reconciliation_checks": reconciliation_checks,
+        "hypothesis_families": {
+            "F1_disc_ablation_tb": f1_n,
+            "F2_disc_high_liq_tb": f2_n,
+            "F3_disc_gap_tb": f3_n,
+            "F4_holdout_confirm_tb": f4_n,
+            "F_secondary_chandelier": f_sec_ch_n,
+        },
+        "tested_hypotheses_n": primary_disc_n,
+        "total_pvalue_cells_emitted": total_pval_cells,
+        "bonferroni_alpha_005": bonf_primary_disc,
+        "bonferroni_f2_high_liq_005": bonf_f2,
+        "bonferroni_all_cells_005": bonf_all_cells,
+        "bootstrap_resolves_primary_bonf": bootstrap_resolves_primary_bonf,
         "discovery_selected_archetype_tiers": int(hl_df["selected_on_discovery"].sum() // 2) if not hl_df.empty else 0,
+        "output_sha256": output_sha256,
     }
     _atomic_write_text(out_dir / "rule_g_study_summary.json", json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
-
-    def _pct(v: object, signed: bool = False) -> str:
-        if v is None or pd.isna(v) or not np.isfinite(float(v)):
-            return "—"
-        return f"{float(v)*100:+.2f}%" if signed else f"{float(v)*100:.2f}%"
-
-    md = [
-        "# Stage A：Rule G 过滤池条件归因、跳空分档与流动性衰减研究报告",
-        "",
-        f"- 数据包：`{dataset_version}` (`{policy_version}` / `{code_commit}`) | 耗时：**{elapsed:.2f}s** | 口径：**纯毛收益（忽略交易成本），严格 T+1 开盘入场**",
-        f"- Purged 切分：Discovery `< {holdout_start}`（已剔除窗口跨越切分日的尾部样本）| Holdout `>= {holdout_start}`（不参与筛选/排序）",
-        f"- 多重检验披露：累计检验假设 **{tested_hypotheses_n}** 项 | Bonferroni 参考阈值 `p <= {bonferroni_alpha:.6f}` | 另附 Benjamini-Hochberg `q` 值",
-        "- 说明：本报告为纯研究诊断，**未修改任何实盘/冻结规则**；高开 `>+5%` 亦未硬拦截。",
-        "",
-        "## 1. Rule G 开盘跳空分档（全流动性 `amt>=1m`）",
-        "",
-        "| 切分 | 跳空区间 | 样本n | 30%触达 | 50%触达 | Fixed-TB毛均 | Chandelier毛均 | 退出前MFE | 退出前MAE | 相对平开TB差(95%CI) |",
-        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
-    ]
-    g_sub = gap_df[(gap_df["population"] == "Rule_G") & (gap_df["liquidity_tier"] == "all")]
-    for _, r in g_sub.iterrows():
-        ci = f"{_pct(r['diff_vs_flat_tb_mean'], True)} [{_pct(r['diff_vs_flat_tb_ci95_lo'], True)}, {_pct(r['diff_vs_flat_tb_ci95_hi'], True)}]"
-        md.append(
-            f"| `{r['split']}` | `{r['entry_gap_bucket']}` | {int(r['n_tb'])} | {_pct(r['touch_30_rate'])} | {_pct(r['touch_50_rate'])} "
-            f"| {_pct(r['fixed_tb_gross_mean'], True)} | {_pct(r['chandelier_gross_mean'], True)} "
-            f"| {_pct(r['mfe_until_exit_mean'], True)} | {_pct(r['mae_until_exit_mean'], True)} | {ci} |"
-        )
-
-    md.extend([
-        "",
-        "## 2. Rule G 留一法归因（Discovery vs Holdout）",
-        "",
-        "| 切分 | 条件变化 | 样本n | Fixed-TB毛均 | 相对完整G | Chandelier毛均 | 30%触达 | 相对基准日均超额 | BH q值 |",
-        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
-    ])
-    ab_sub = ablation_df[ablation_df["mode"].isin(("baseline", "leave_one_out")) & ablation_df["split"].isin(("discovery", "holdout"))]
-    for _, r in ab_sub.iterrows():
-        qv = "—" if pd.isna(r.get("bh_q_value_tb")) else f"{float(r['bh_q_value_tb']):.4f}"
-        md.append(
-            f"| `{r['split']}` | `{r['condition']}` | {int(r['n_tb'])} | {_pct(r['fixed_tb_gross_mean'], True)} "
-            f"| {_pct(r['delta_vs_rule_g_tb'], True)} | {_pct(r['chandelier_gross_mean'], True)} "
-            f"| {_pct(r['touch_30_rate'])} | {_pct(r['excess_tb_vs_ref'], True)} | {qv} |"
-        )
-
-    md.extend([
-        "",
-        "## 3. 流动性互斥分层（1m–3m / 3m–10m / >=10m）与同池随机对照",
-        "",
-        "| 切分 | 成交额分层 | 池n | RuleG n | RuleG TB毛均 | 同池随机TB | 经验分位 | RuleG CH毛均 | GEM占比 | 股价中位 | 波动中位 |",
-        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
-    ])
-    lq_sub = liq_df[liq_df["band_type"] == "disjoint"]
-    for _, r in lq_sub.iterrows():
-        px_med = "—" if pd.isna(r["median_raw_close"]) else f"{float(r['median_raw_close']):.2f}"
-        md.append(
-            f"| `{r['split']}` | `{r['liquidity_tier']}` | {int(r['pool_n'])} | {int(r['rule_g_n'])} "
-            f"| {_pct(r['rule_g_tb_mean'], True)} | {_pct(r['matched_rand_tb_mean'], True)} | {_pct(r['rule_g_vs_rand_tb_pct'])} "
-            f"| {_pct(r['rule_g_ch_mean'], True)} | {_pct(r['gem_share'])} | {px_med} | {_pct(r['median_rv20'])} |"
-        )
-
-    md.extend([
-        "",
-        "## 4. 中高流动性异构启动模板（`amt_3m_10m` & `amt_>=10m`）",
-        "",
-        "| 模板 | 分层 | 切分 | 样本n | TB毛均 | CH毛均 | 30%触达 | 相对同池TB超额 | Discovery入选 | BH q值(Disc) |",
-        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: |",
-    ])
-    hl_sub = hl_df[hl_df["liquidity_tier"].isin(("amt_3m_10m", "amt_>=10m"))]
-    for _, r in hl_sub.iterrows():
-        qv = "—" if pd.isna(r.get("bh_q_value_disc_tb")) else f"{float(r['bh_q_value_disc_tb']):.4f}"
-        sel = "YES" if bool(r.get("selected_on_discovery", False)) else "no"
-        md.append(
-            f"| `{r['archetype']}` | `{r['liquidity_tier']}` | `{r['split']}` | {int(r['n_tb'])} "
-            f"| {_pct(r['fixed_tb_gross_mean'], True)} | {_pct(r['chandelier_gross_mean'], True)} "
-            f"| {_pct(r['touch_30_rate'])} | {_pct(r['excess_tb_daily_mean'], True)} | {sel} | {qv} |"
-        )
-    _atomic_write_text(out_dir / "rule_g_study_report.md", "\n".join(md) + "\n")
-    return {"summary": summary, "output_dir": str(out_dir), "report_md": str(out_dir / "rule_g_study_report.md")}
+    return {"summary": summary, "output_dir": str(out_dir), "report_md": str(report_path)}

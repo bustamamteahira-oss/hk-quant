@@ -385,6 +385,11 @@ def build_parser() -> argparse.ArgumentParser:
     mled.add_argument("--expected-total", type=int, default=None, help="Assert exact merged unique business-key count")
     mled.add_argument("--report", default=None, help="Optional JSON merge/conflict report path")
     mled.add_argument("--dry-run", action="store_true", help="Validate only without modifying output")
+    mled.add_argument(
+        "--allow-default-exit-mode",
+        action="store_true",
+        help="Allow blank exit_mode rows to default to fixed_tb (fail-closed by default)",
+    )
 
     rgs = sub.add_parser(
         "rule-g-study",
@@ -398,7 +403,7 @@ def build_parser() -> argparse.ArgumentParser:
     rgs.add_argument("--cooldown", type=int, default=10, help="Causal cooldown sessions (default: 10)")
     rgs.add_argument("--discovery-frac", type=float, default=0.75, help="Purged chronological Discovery split fraction")
     rgs.add_argument("--block-len", type=int, default=30, help="Date-block bootstrap block length in sessions")
-    rgs.add_argument("--n-boot", type=int, default=1000, help="Moving-block bootstrap iterations")
+    rgs.add_argument("--n-boot", type=int, default=10000, help="Moving-block bootstrap iterations (default: 10000)")
     rgs.add_argument("--n-random-seeds", type=int, default=200, help="Matched random baseline seeds")
     rgs.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed")
 
@@ -1126,6 +1131,7 @@ def _run(args: argparse.Namespace) -> int:
             expected_total=args.expected_total,
             report_path=args.report,
             dry_run=args.dry_run,
+            allow_default_exit_mode=args.allow_default_exit_mode,
         )
         print(report)
         return 0

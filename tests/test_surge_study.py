@@ -94,6 +94,53 @@ def test_deduplicate_causal_mask_respects_cooldown():
     raw = np.array([True, True, True, True, True, True], dtype=bool)
     kept = deduplicate_causal_mask(code_id, sidx, raw, cooldown_sessions=10)
     assert kept.tolist() == [True, False, True, False, True, False]
+    assert np.all(kept <= raw)
+
+    # Same-day cross-stock signals MUST NOT suppress each other; cooldown<=1 keeps adjacent sessions (s-last>=1), cooldown=2 blocks them.
+    same_day_cid = np.array([0, 0, 1, 1, 2], dtype="int32")
+    same_day_sidx = np.array([5, 6, 5, 6, 5], dtype="int64")
+    same_day_raw = np.array([True, True, True, False, True], dtype=bool)
+    assert deduplicate_causal_mask(same_day_cid, same_day_sidx, same_day_raw, cooldown_sessions=0).tolist() == [
+        True, True, True, False, True
+    ]
+    kept_c1 = deduplicate_causal_mask(same_day_cid, same_day_sidx, same_day_raw, cooldown_sessions=1)
+    assert kept_c1.tolist() == [True, True, True, False, True]
+    assert np.all(kept_c1 <= same_day_raw)
+    kept_c2 = deduplicate_causal_mask(same_day_cid, same_day_sidx, same_day_raw, cooldown_sessions=2)
+    assert kept_c2.tolist() == [True, False, True, False, True]
+    assert np.all(kept_c2 <= same_day_raw)
+
+
+def test_deduplicate_causal_mask_rejects_bad_inputs():
+    import pytest
+
+    cid = np.array([0, 0, 1], dtype="int64")
+    sidx = np.array([1, 5, 2], dtype="int64")
+    raw_ok = np.array([True, False, True], dtype=bool)
+
+    with pytest.raises(TypeError, match="boolean raw_mask"):
+        deduplicate_causal_mask(cid, sidx, np.array([1, 0, 1], dtype="int64"), cooldown_sessions=5)
+    with pytest.raises(ValueError, match="length mismatch"):
+        deduplicate_causal_mask(cid[:2], sidx, raw_ok, cooldown_sessions=5)
+    with pytest.raises(ValueError, match="1D arrays"):
+        deduplicate_causal_mask(cid.reshape(1, 3), sidx, raw_ok, cooldown_sessions=5)
+    with pytest.raises(ValueError, match="cooldown_sessions"):
+        deduplicate_causal_mask(cid, sidx, raw_ok, cooldown_sessions=-1)
+    with pytest.raises(ValueError, match="sorted"):
+        deduplicate_causal_mask(
+            np.array([0, 0, 1], dtype="int64"),
+            np.array([10, 5, 2], dtype="int64"),
+            np.array([True, True, True], dtype=bool),
+            cooldown_sessions=5,
+        )
+    with pytest.raises(ValueError, match="sorted"):
+        deduplicate_causal_mask(
+            np.array([1, 0], dtype="int64"),
+            np.array([1, 2], dtype="int64"),
+            np.array([True, True], dtype=bool),
+            cooldown_sessions=5,
+        )
+
 
 
 def test_surge_study_end_to_end_on_parquet_bundle(tmp_path):

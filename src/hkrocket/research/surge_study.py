@@ -760,20 +760,49 @@ def deduplicate_causal_mask(
     cooldown_sessions: int,
 ) -> np.ndarray:
     """Strictly causal per-security cooldown deduplication on sorted ``(code_id, sidx)``."""
-    n = len(raw_mask)
-    if cooldown_sessions <= 1 or not raw_mask.any():
-        return raw_mask.copy()
-    fire_idx = np.flatnonzero(raw_mask)
+    raw_arr = np.asarray(raw_mask)
+    if raw_arr.dtype != np.bool_:
+        raise TypeError(
+            f"deduplicate_causal_mask expected boolean raw_mask, got dtype={raw_arr.dtype} "
+            "(check argument order: code_id, sidx, raw_mask, cooldown_sessions)"
+        )
+    cid_arr = np.asarray(code_id)
+    sidx_arr = np.asarray(sidx)
+    if raw_arr.ndim != 1 or cid_arr.ndim != 1 or sidx_arr.ndim != 1:
+        raise ValueError("deduplicate_causal_mask requires 1D arrays for code_id, sidx, raw_mask")
+    n = len(raw_arr)
+    if len(cid_arr) != n or len(sidx_arr) != n:
+        raise ValueError(
+            f"deduplicate_causal_mask length mismatch: code_id={len(cid_arr)}, sidx={len(sidx_arr)}, raw_mask={n}"
+        )
+    if cooldown_sessions < 0:
+        raise ValueError(f"cooldown_sessions must be >= 0, got {cooldown_sessions}")
+    if cooldown_sessions <= 1 or not raw_arr.any():
+        return raw_arr.copy()
+    fire_idx = np.flatnonzero(raw_arr)
     kept = np.zeros(n, dtype=bool)
     last_code = -1
     last_sidx = -10**9
+    prev_fire_code = -1
+    prev_fire_sidx = -10**9
+    first_fire = True
     for idx in fire_idx:
-        c = int(code_id[idx])
-        s = int(sidx[idx])
+        c = int(cid_arr[idx])
+        s = int(sidx_arr[idx])
+        if not first_fire and (c < prev_fire_code or (c == prev_fire_code and s < prev_fire_sidx)):
+            raise ValueError(
+                "deduplicate_causal_mask requires rows sorted by (code_id, sidx); "
+                f"saw ({c}, {s}) after ({prev_fire_code}, {prev_fire_sidx})"
+            )
+        prev_fire_code = c
+        prev_fire_sidx = s
+        first_fire = False
         if c != last_code or (s - last_sidx) >= cooldown_sessions:
             kept[idx] = True
             last_code = c
             last_sidx = s
+    if not np.all((~kept) | raw_arr):
+        raise AssertionError("deduplicate_causal_mask violated subset invariant kept <= raw_mask")
     return kept
 
 
@@ -965,13 +994,16 @@ def compute_causal_market_regime(
     min_active_days: int = 10,
     min_amt_med20: float = 500_000.0,
     min_raw_close: float = 0.10,
+    clip_ret_1d: bool = True,
 ) -> pd.DataFrame:
     """Compute strictly causal daily HK market breadth & equal-weight trend regime flags.
 
     Every row at ``trade_date`` uses ONLY observations with ``<= trade_date`` from the
     liquid ordinary-stock cross-section (excludes zombie/penny stocks from distorting
-    breadth). ``mkt_ew_idx > mkt_ew_idx_ma60`` is scale-invariant, so a tail window
-    (>= 60 XHKG sessions) matches the full-history regime flag identically.
+    breadth; upstream ``export_data_product(ordinary_only=True)`` restricts the bundle
+    to ordinary candidates, and if ``instrument_type`` is present it is also filtered
+    explicitly here). ``mkt_ew_idx > mkt_ew_idx_ma60`` is scale-invariant, so a tail
+    window (>= 60 XHKG sessions) matches the full-history regime flag identically.
     """
     cols = [
         "trade_date", "session_index", "mkt_eligible_count",
@@ -987,9 +1019,12 @@ def compute_causal_market_regime(
     amt_med20 = pd.to_numeric(panel["amount_median_20"], errors="coerce")
     raw_c = pd.to_numeric(panel["raw_close"], errors="coerce")
     elig = (act20 >= min_active_days) & (amt_med20 >= min_amt_med20) & (raw_c >= min_raw_close)
+    if "instrument_type" in panel.columns:
+        elig = elig & panel["instrument_type"].astype(str).isin(("ordinary", "ordinary_candidate"))
 
     ret20 = pd.to_numeric(panel["ret_20d"], errors="coerce")
-    ret1 = pd.to_numeric(panel["ret_1d"], errors="coerce").clip(-0.5, 0.5)
+    ret1_raw = pd.to_numeric(panel["ret_1d"], errors="coerce")
+    ret1 = ret1_raw.clip(-0.5, 0.5) if clip_ret_1d else ret1_raw
     above_raw = panel["above_ma20"] if "above_ma20" in panel.columns else pd.Series(np.nan, index=panel.index)
     above_num = pd.Series(
         np.where(pd.notna(above_raw), np.asarray(above_raw, dtype="float64"), np.nan),

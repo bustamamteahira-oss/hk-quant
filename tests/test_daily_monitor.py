@@ -1257,5 +1257,110 @@ def test_merge_paper_track_ledgers_fail_closed_and_union(tmp_path):
     with pytest.raises(ValueError, match="overlap_count"):
         merge_paper_track_ledgers(pa, pb, out, expected_overlap=9, dry_run=True)
 
+    # Fail-closed check: blank exit_mode MUST abort unless allow_default_exit_mode=True, and emit default JSON report.
+    out_def = tmp_path / "merged_def.csv"
+    bad_em = tmp_path / "bad_em.csv"
+    em_row = _base("00003", "", "R_X", "R_X", "2026-12-26", "a7f546f", "2026-12-26T12:00:00+00:00")
+    pd.DataFrame([em_row]).to_csv(bad_em, index=False)
+    with pytest.raises(ValueError, match="invalid business keys"):
+        merge_paper_track_ledgers(pa, bad_em, out_def, dry_run=True)
+    def_rep = tmp_path / "merged_def.merge_report.json"
+    assert def_rep.exists() and '"passed": false' in def_rep.read_text(encoding="utf-8")
+    ok_em = merge_paper_track_ledgers(pa, bad_em, out_def, dry_run=True, allow_default_exit_mode=True)
+    assert ok_em["passed"] is True and ok_em["unique_total"] == 3
+
+    # Fail-closed check: non-integer horizon and missing profit_take MUST abort (no -1/-999 sentinels).
+    bad_h = tmp_path / "bad_h.csv"
+    h_row = _base("00004", "fixed_tb", "R_Y", "R_Y", "2026-12-26", "a7f546f", "2026-12-26T12:00:00+00:00")
+    h_row["horizon"] = 12.5
+    pd.DataFrame([h_row]).to_csv(bad_h, index=False)
+    with pytest.raises(ValueError, match="invalid business keys"):
+        merge_paper_track_ledgers(pa, bad_h, tmp_path / "merged_h.csv", dry_run=True)
+
+    bad_pt = tmp_path / "bad_pt.csv"
+    pt_row = _base("00005", "fixed_tb", "R_Z", "R_Z", "2026-12-26", "a7f546f", "2026-12-26T12:00:00+00:00")
+    pt_row["profit_take"] = None
+    pd.DataFrame([pt_row]).to_csv(bad_pt, index=False)
+    with pytest.raises(ValueError, match="invalid business keys"):
+        merge_paper_track_ledgers(pa, bad_pt, tmp_path / "merged_pt.csv", dry_run=True)
+
+    # Unreadable CSV must also emit structured JSON report rather than uncaught crash.
+    corrupt_b = tmp_path / "corrupt.csv"
+    corrupt_b.write_text("", encoding="utf-8")
+    out_cor = tmp_path / "merged_cor.csv"
+    with pytest.raises(ValueError, match="failed to read ledger_b"):
+        merge_paper_track_ledgers(pa, corrupt_b, out_cor, dry_run=True)
+    assert (tmp_path / "merged_cor.merge_report.json").exists()
+
+
+def test_missing_audit_statuses_and_loader_duplicate_pk_guard(tmp_path, caplog):
+    import logging
+
+    from hkrocket.research.daily_monitor import _build_missing_data_audit, _load_forward_bars
+
+    dates = [date(2026, 12, 14), date(2026, 12, 15), date(2026, 12, 16)]
+    d2s = {d: i + 1 for i, d in enumerate(dates)}
+    s2d = {i + 1: d for i, d in enumerate(dates)}
+    row = {"signal_date": dates[0], "stock_code": "00001", "horizon": 2}
+    bars_ok = pd.DataFrame([
+        {
+            "session_index": 2, "trade_date": dates[1], "raw_present": True, "tr_present": True,
+            "raw_open": 10.0, "raw_high": 10.5, "raw_low": 9.8, "raw_close": 10.2, "raw_volume": 1000.0,
+            "tr_open": 10.0, "tr_high": 10.5, "tr_low": 9.8, "tr_close": 10.2,
+        },
+        {
+            "session_index": 3, "trade_date": dates[2], "raw_present": True, "tr_present": True,
+            "raw_open": 10.2, "raw_high": 10.6, "raw_low": 10.0, "raw_close": 10.4, "raw_volume": 1000.0,
+            "tr_open": 10.2, "tr_high": 10.6, "tr_low": 10.0, "tr_close": 10.4,
+        },
+    ])
+
+    f_none, ev_none = _build_missing_data_audit(
+        row, bars_ok, d2s, sig_sidx=1, entry_sidx=None, exit_sidx=None, target_end_sidx=3, max_data_sidx=1, exit_mode="fixed_tb", sidx_to_date=s2d
+    )
+    assert f_none["missing_data_state_summary"] == "not_observed" and ev_none == []
+
+    f_part, ev_part = _build_missing_data_audit(
+        row, bars_ok.iloc[:1], d2s, sig_sidx=1, entry_sidx=2, exit_sidx=None, target_end_sidx=3, max_data_sidx=2, exit_mode="fixed_tb", sidx_to_date=s2d
+    )
+    assert f_part["missing_data_state_summary"] == "partial_observation" and ev_part == []
+
+    f_clean, ev_clean = _build_missing_data_audit(
+        row, bars_ok, d2s, sig_sidx=1, entry_sidx=2, exit_sidx=None, target_end_sidx=3, max_data_sidx=3, exit_mode="fixed_tb", sidx_to_date=s2d
+    )
+    assert f_clean["missing_data_state_summary"] == "clean_observed" and ev_clean == []
+
+    f_gap, ev_gap = _build_missing_data_audit(
+        row, bars_ok.iloc[:1], d2s, sig_sidx=1, entry_sidx=2, exit_sidx=None, target_end_sidx=3, max_data_sidx=3, exit_mode="fixed_tb", sidx_to_date=s2d
+    )
+    assert f_gap["missing_data_state_summary"] == "data_gap_detected(both_missing:1)" and len(ev_gap) == 1
+
+    # Loader MUST fail closed on duplicate (stock_code, trade_date) and warn on non-HKD rows.
+    bdir = tmp_path / "bundle_dup"
+    bdir.mkdir()
+    pd.DataFrame({"exchange": ["XHKG"] * 2, "trade_date": dates[:2], "session_index": [1, 2]}).to_parquet(
+        bdir / "trading_calendar.parquet", index=False
+    )
+    base_raw = [
+        {"stock_code": "00001", "trade_date": dates[0], "open": 10.0, "high": 10.2, "low": 9.8, "close": 10.0, "volume": 100.0, "currency": "HKD", "provider_used": "p", "policy_version": "v"},
+        {"stock_code": "00001", "trade_date": dates[0], "open": 10.0, "high": 10.2, "low": 9.8, "close": 10.0, "volume": 200.0, "currency": "CNY", "provider_used": "p", "policy_version": "v"},
+    ]
+    base_tr = [
+        {"stock_code": "00001", "trade_date": dates[0], "open": 10.0, "high": 10.2, "low": 9.8, "close": 10.0, "currency": "HKD", "provider_used": "p", "policy_version": "v"},
+    ]
+    pd.DataFrame(base_raw).to_parquet(bdir / "daily_bars_raw.parquet", index=False)
+    pd.DataFrame(base_tr).to_parquet(bdir / "daily_bars_tr_verified.parquet", index=False)
+    with caplog.at_level(logging.WARNING):
+        _load_forward_bars(bdir, ["00001"], dates[0], dates[1])
+    assert any("non-HKD" in rec.message for rec in caplog.records)
+
+    dup_raw = base_raw + [
+        {"stock_code": "00001", "trade_date": dates[0], "open": 10.1, "high": 10.3, "low": 9.9, "close": 10.1, "volume": 300.0, "currency": "HKD", "provider_used": "p", "policy_version": "v"},
+    ]
+    pd.DataFrame(dup_raw).to_parquet(bdir / "daily_bars_raw.parquet", index=False)
+    with pytest.raises(ValueError, match="Duplicate \\(stock_code, trade_date\\) keys in daily_bars_raw.parquet"):
+        _load_forward_bars(bdir, ["00001"], dates[0], dates[1])
+
+
 
 

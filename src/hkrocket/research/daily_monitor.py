@@ -559,7 +559,10 @@ MISSING_DATA_AUDIT_COLUMNS: tuple[str, ...] = (
     "note",
 )
 
-MISSING_DATA_DISCLAIMER = "side_absence_only_not_confirmed_halt_or_provider_drop"
+MISSING_DATA_DISCLAIMER = (
+    "side_absence_only_not_confirmed_halt_or_provider_drop;"
+    "checks_raw_ohlc_raw_vol_tr_ohlc_not_tr_vol"
+)
 
 
 def _classify_entry_gap(gap_pct: float | None) -> tuple[str, object]:
@@ -616,13 +619,19 @@ def _build_missing_data_audit(
     - ``raw_missing`` (tr_verified present, raw absent)
     - ``tr_verified_missing`` (raw present, tr_verified absent)
     - ``both_missing`` (neither side present)
-    - ``both_present_invalid`` (both rows present, at least one side OHLCV invalid or zero volume)
+    - ``both_present_invalid`` (both rows present; checks raw OHLC + raw_volume + tr_verified OHLC, not tr_verified.volume)
+
+    Summary statuses:
+    - ``not_observed``: no observable XHKG session after ``sig_sidx`` yet
+    - ``clean_observed``: full target horizon observed with all sessions valid
+    - ``partial_observation``: partial observation window so far with no gaps detected yet
+    - ``data_gap_detected(...)``: one or more non-valid sessions observed
 
     NOTE: ``raw_missing`` and ``tr_verified_missing`` report ONLY which side of the data
     product is absent; they MUST NOT be equated to confirmed exchange halts or provider drops.
     """
     empty_fields = {
-        "missing_data_state_summary": "clean",
+        "missing_data_state_summary": "not_observed",
         "raw_missing_sessions": 0,
         "tr_verified_missing_sessions": 0,
         "both_missing_sessions": 0,
@@ -726,7 +735,11 @@ def _build_missing_data_audit(
             non_valid_items.append((s, t_dt, state, timing, bar_meta))
 
     if not non_valid_items:
-        return empty_fields, []
+        clean_fields = dict(empty_fields)
+        clean_fields["missing_data_state_summary"] = (
+            "clean_observed" if obs_end_sidx >= eff_target_end else "partial_observation"
+        )
+        return clean_fields, []
 
     ranges: list[str] = []
     cur_start_s, cur_start_d, cur_st, cur_tm, _ = non_valid_items[0]
@@ -773,7 +786,7 @@ def _build_missing_data_audit(
         for s_i, d_i, st_i, tm_i, meta in non_valid_items
     ]
     fields = {
-        "missing_data_state_summary": ";".join(summary_parts),
+        "missing_data_state_summary": f"data_gap_detected({';'.join(summary_parts)})",
         "raw_missing_sessions": counts["raw_missing"],
         "tr_verified_missing_sessions": counts["tr_verified_missing"],
         "both_missing_sessions": counts["both_missing"],
@@ -792,7 +805,11 @@ def _load_forward_bars(
     min_signal_date: date,
     max_trade_date: date,
 ) -> tuple[dict[str, pd.DataFrame], dict[date, int], dict[int, date], date]:
-    """Load tracked stocks' raw and tr_verified bars via FULL OUTER JOIN to preserve single-side gaps."""
+    """Load tracked stocks' raw and tr_verified bars via FULL OUTER JOIN to preserve single-side gaps.
+
+    Fail-closed on duplicate ``(stock_code, trade_date)`` keys inside either side before joining,
+    and warns when non-HKD or missing-currency rows are filtered out.
+    """
     cal_df = pd.read_parquet(bdir / "trading_calendar.parquet")
     cal_df = cal_df[cal_df["exchange"] == "XHKG"].sort_values("session_index")
     cal_df["trade_date"] = pd.to_datetime(cal_df["trade_date"]).dt.date
@@ -809,6 +826,49 @@ def _load_forward_bars(
 
     con = duckdb.connect()
     try:
+        for tbl_label, tbl_path in (
+            ("daily_bars_raw.parquet", raw_p),
+            ("daily_bars_tr_verified.parquet", tr_p),
+        ):
+            non_hkd_n = int(
+                con.execute(
+                    f"""
+                    SELECT COUNT(*) FROM read_parquet({tbl_path})
+                    WHERE stock_code IN ({codes_sql})
+                      AND trade_date >= DATE {min_lit}
+                      AND trade_date <= DATE {max_lit}
+                      AND UPPER(COALESCE(currency, '')) <> 'HKD'
+                    """
+                ).fetchone()[0]
+            )
+            if non_hkd_n > 0:
+                LOG.warning(
+                    "Filtered %d non-HKD or missing-currency rows from %s for tracked window %s..%s",
+                    non_hkd_n,
+                    tbl_label,
+                    min_signal_date.isoformat(),
+                    max_trade_date.isoformat(),
+                )
+            dup_rows = con.execute(
+                f"""
+                SELECT stock_code, trade_date, COUNT(*) AS cnt
+                FROM read_parquet({tbl_path})
+                WHERE stock_code IN ({codes_sql})
+                  AND trade_date >= DATE {min_lit}
+                  AND trade_date <= DATE {max_lit}
+                  AND UPPER(COALESCE(currency, '')) = 'HKD'
+                GROUP BY stock_code, trade_date
+                HAVING COUNT(*) > 1
+                ORDER BY stock_code, trade_date
+                LIMIT 10
+                """
+            ).fetchall()
+            if dup_rows:
+                sample = ", ".join(f"({sc},{td},x{cnt})" for sc, td, cnt in dup_rows)
+                raise ValueError(
+                    f"Duplicate (stock_code, trade_date) keys in {tbl_label} before FULL OUTER JOIN: {sample}"
+                )
+
         bars = con.execute(
             f"""
             WITH r AS (
@@ -2717,17 +2777,63 @@ MERGE_BOOL_FIELDS: frozenset[str] = frozenset({
 })
 
 
-def _ledger_business_key(rec: dict) -> tuple[str, str, str, int, float, float]:
-    sig_dt = pd.Timestamp(rec["signal_date"]).date().isoformat()
-    code = str(rec["stock_code"]).zfill(5)
+def _ledger_business_key(
+    rec: dict,
+    *,
+    allow_default_exit_mode: bool = False,
+) -> tuple[str, str, str, int, float, float]:
+    sig_raw = rec.get("signal_date")
+    if sig_raw is None or pd.isna(sig_raw) or not str(sig_raw).strip():
+        raise ValueError("missing or blank signal_date")
+    sig_ts = pd.Timestamp(sig_raw)
+    if pd.isna(sig_ts):
+        raise ValueError(f"invalid signal_date: {sig_raw!r}")
+    sig_dt = sig_ts.date().isoformat()
+
+    sc_raw = rec.get("stock_code")
+    if sc_raw is None or pd.isna(sc_raw):
+        raise ValueError(f"missing stock_code for signal_date={sig_dt}")
+    sc_s = str(sc_raw).strip()
+    if not sc_s or sc_s.lower() in ("nan", "none", "null"):
+        raise ValueError(f"blank or invalid stock_code={sc_raw!r} for signal_date={sig_dt}")
+    code = sc_s.zfill(5)
+
     em_raw = rec.get("exit_mode")
-    em = str(em_raw).strip() if (em_raw is not None and pd.notna(em_raw) and str(em_raw).strip()) else "fixed_tb"
-    h_raw = rec.get("horizon")
-    h_val = int(round(float(h_raw))) if (h_raw is not None and pd.notna(h_raw)) else -1
-    pt_raw = rec.get("profit_take")
-    pt_val = round(float(pt_raw), 4) if (pt_raw is not None and pd.notna(pt_raw)) else -999.0
-    sl_raw = rec.get("stop_loss")
-    sl_val = round(float(sl_raw), 4) if (sl_raw is not None and pd.notna(sl_raw)) else -999.0
+    if em_raw is None or pd.isna(em_raw) or not str(em_raw).strip():
+        if allow_default_exit_mode:
+            em = "fixed_tb"
+        else:
+            raise ValueError(
+                f"missing or blank exit_mode for ({sig_dt}, {code}) "
+                "(pass allow_default_exit_mode=True to default to fixed_tb)"
+            )
+    else:
+        em = str(em_raw).strip()
+
+    def _parse_finite(field: str) -> float:
+        raw = rec.get(field)
+        if raw is None or pd.isna(raw) or isinstance(raw, (bool, np.bool_)):
+            raise ValueError(f"missing or invalid {field}={raw!r} for ({sig_dt}, {code}, {em})")
+        if isinstance(raw, str) and not raw.strip():
+            raise ValueError(f"blank {field} for ({sig_dt}, {code}, {em})")
+        try:
+            val = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"non-numeric {field}={raw!r} for ({sig_dt}, {code}, {em})"
+            ) from exc
+        if not np.isfinite(val):
+            raise ValueError(f"non-finite {field}={raw!r} for ({sig_dt}, {code}, {em})")
+        return val
+
+    hv = _parse_finite("horizon")
+    if abs(hv - round(hv)) > 1e-9 or round(hv) <= 0:
+        raise ValueError(
+            f"horizon must be a positive integer, got {rec.get('horizon')!r} for ({sig_dt}, {code}, {em})"
+        )
+    h_val = int(round(hv))
+    pt_val = round(_parse_finite("profit_take"), 4)
+    sl_val = round(_parse_finite("stop_loss"), 4)
     return (sig_dt, code, em, h_val, pt_val, sl_val)
 
 
@@ -2810,16 +2916,23 @@ def merge_paper_track_ledgers(
     expected_total: int | None = None,
     report_path: str | Path | None = None,
     dry_run: bool = False,
+    allow_default_exit_mode: bool = False,
 ) -> dict:
     """Fail-closed merge of two paper-track CSV ledgers using the 6-column business key.
 
     Business key: ``(signal_date, stock_code, exit_mode, horizon, profit_take, stop_loss)``.
-    Stops without modifying ``output_path`` if any count, duplicate, or signal-snapshot
-    parity check fails, and writes a JSON conflict report if ``report_path`` is provided.
+    Stops without modifying ``output_path`` if any read, key, count, duplicate, or
+    signal-snapshot parity check fails, and always writes a JSON merge/conflict report
+    on failure (defaulting to ``<output_stem>.merge_report.json`` next to ``output_path``).
     """
     pa = Path(ledger_a)
     pb = Path(ledger_b)
     out_p = Path(output_path)
+    eff_report_path = (
+        Path(report_path)
+        if report_path is not None
+        else out_p.with_name(f"{out_p.stem}.merge_report.json")
+    )
     errors: list[str] = []
     conflicts: list[dict] = []
 
@@ -2832,25 +2945,37 @@ def merge_paper_track_ledgers(
         "ledger_a": str(pa),
         "ledger_b": str(pb),
         "output_path": str(out_p),
+        "report_path": str(eff_report_path),
         "dry_run": bool(dry_run),
+        "allow_default_exit_mode": bool(allow_default_exit_mode),
         "passed": False,
         "errors": errors,
         "conflicts": conflicts,
         "backup_path": "",
     }
 
+    def _write_report() -> None:
+        eff_report_path.parent.mkdir(parents=True, exist_ok=True)
+        eff_report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
     def _fail() -> None:
-        if report_path is not None:
-            rp = Path(report_path)
-            rp.parent.mkdir(parents=True, exist_ok=True)
-            rp.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        _write_report()
         raise ValueError(f"Ledger merge aborted (fail-closed): {'; '.join(errors)}")
 
     if errors:
         _fail()
 
-    df_a = pd.read_csv(pa, dtype={"stock_code": str})
-    df_b = pd.read_csv(pb, dtype={"stock_code": str})
+    try:
+        df_a = pd.read_csv(pa, dtype={"stock_code": str})
+    except Exception as exc:
+        errors.append(f"failed to read ledger_a ({pa}): {type(exc).__name__}: {exc}")
+        _fail()
+    try:
+        df_b = pd.read_csv(pb, dtype={"stock_code": str})
+    except Exception as exc:
+        errors.append(f"failed to read ledger_b ({pb}): {type(exc).__name__}: {exc}")
+        _fail()
+
     report["rows_a"] = int(len(df_a))
     report["rows_b"] = int(len(df_b))
 
@@ -2862,15 +2987,28 @@ def merge_paper_track_ledgers(
     def _index_df(df: pd.DataFrame, label: str) -> tuple[dict[tuple, dict], list[tuple]]:
         idx: dict[tuple, dict] = {}
         dups: list[tuple] = []
-        for rec in df.to_dict(orient="records"):
-            k = _ledger_business_key(rec)
+        bad_keys = 0
+        for row_i, rec in enumerate(df.to_dict(orient="records")):
+            try:
+                k = _ledger_business_key(rec, allow_default_exit_mode=allow_default_exit_mode)
+            except (TypeError, ValueError) as exc:
+                bad_keys += 1
+                conflicts.append({
+                    "type": f"invalid_key_in_{label}",
+                    "row_index": int(row_i),
+                    "reason": str(exc),
+                })
+                continue
             if k in idx:
                 dups.append(k)
             else:
-                rec["stock_code"] = str(rec["stock_code"]).zfill(5)
-                rec["signal_date"] = pd.Timestamp(rec["signal_date"]).date().isoformat()
+                rec["signal_date"] = k[0]
+                rec["stock_code"] = k[1]
                 rec["exit_mode"] = k[2]
+                rec["horizon"] = k[3]
                 idx[k] = rec
+        if bad_keys:
+            errors.append(f"invalid business keys in {label}: {bad_keys}")
         if dups:
             errors.append(f"duplicate business keys in {label}: {len(dups)}")
             conflicts.extend([{"type": f"duplicate_in_{label}", "key": list(dk)} for dk in dups[:50]])
@@ -2878,6 +3016,9 @@ def merge_paper_track_ledgers(
 
     map_a, _ = _index_df(df_a, "ledger_a")
     map_b, _ = _index_df(df_b, "ledger_b")
+    if errors:
+        _fail()
+
     keys_a = set(map_a.keys())
     keys_b = set(map_b.keys())
     overlap_keys = sorted(keys_a & keys_b)
@@ -2947,7 +3088,7 @@ def merge_paper_track_ledgers(
     for c in LEDGER_COLUMNS:
         if c not in out_df.columns:
             out_df[c] = np.nan
-    out_df["exit_mode"] = out_df["exit_mode"].fillna("fixed_tb").astype(str)
+    out_df["exit_mode"] = out_df["exit_mode"].astype(str)
     out_df["stock_code"] = out_df["stock_code"].astype(str).str.zfill(5)
     out_df["signal_date"] = pd.to_datetime(out_df["signal_date"]).dt.date
     extra_cols = [c for c in out_df.columns if c not in LEDGER_COLUMNS]
@@ -2969,10 +3110,8 @@ def merge_paper_track_ledgers(
     report["passed"] = True
     report["backup_path"] = backup_path
     report["overlap_keys"] = [list(k) for k in overlap_keys]
-    if report_path is not None:
-        rp = Path(report_path)
-        rp.parent.mkdir(parents=True, exist_ok=True)
-        rp.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if report_path is not None or not dry_run:
+        _write_report()
     return report
 
 
