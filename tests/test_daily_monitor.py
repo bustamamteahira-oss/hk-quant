@@ -1292,6 +1292,42 @@ def test_merge_paper_track_ledgers_fail_closed_and_union(tmp_path):
         merge_paper_track_ledgers(pa, corrupt_b, out_cor, dry_run=True)
     assert (tmp_path / "merged_cor.merge_report.json").exists()
 
+    # Exact Decimal business key: 0.30001 and 0.30004 MUST remain distinct (no silent round(..., 4) collapse).
+    from hkrocket.research.daily_monitor import _ledger_business_key
+
+    k1 = _ledger_business_key(_base("00001", "fixed_tb", "R_A", "R_A", "2026-12-24", "a", "2026-12-26T10:00:00+00:00") | {"profit_take": "0.30001"})
+    k2 = _ledger_business_key(_base("00001", "fixed_tb", "R_A", "R_A", "2026-12-24", "a", "2026-12-26T10:00:00+00:00") | {"profit_take": "0.30004"})
+    k3 = _ledger_business_key(_base("00001", "fixed_tb", "R_A", "R_A", "2026-12-24", "a", "2026-12-26T10:00:00+00:00") | {"profit_take": "0.30"})
+    k4 = _ledger_business_key(_base("00001", "fixed_tb", "R_A", "R_A", "2026-12-24", "a", "2026-12-26T10:00:00+00:00") | {"profit_take": "0.3"})
+    assert k1 != k2 and k3 == k4
+
+    # Invalid stock_code, unsupported exit_mode, and out-of-range stop_loss MUST fail closed.
+    for bad_patch in (
+        {"stock_code": "ABC"},
+        {"exit_mode": "unknown_mode"},
+        {"profit_take": -0.1},
+        {"stop_loss": 0.1},
+        {"stop_loss": -1.5},
+    ):
+        with pytest.raises(ValueError):
+            _ledger_business_key(_base("00001", "fixed_tb", "R_A", "R_A", "2026-12-24", "a", "2026-12-26T10:00:00+00:00") | bad_patch)
+
+    # Equal evaluation rank tie MUST deterministically keep ledger_a's evaluation_code_commit (and fail closed on code_commit mismatch).
+    ta = tmp_path / "tie_a.csv"
+    tb = tmp_path / "tie_b.csv"
+    tout = tmp_path / "tie_out.csv"
+    row_ta = _base("00001", "fixed_tb", "R_A", "R_A", "2026-12-26", "eval_a", "2026-12-26T12:00:00+00:00")
+    row_tb = _base("00001", "fixed_tb", "R_B", "", "2026-12-26", "eval_b", "2026-12-26T12:00:00+00:00")
+    pd.DataFrame([row_ta]).to_csv(ta, index=False)
+    pd.DataFrame([row_tb]).to_csv(tb, index=False)
+    merge_paper_track_ledgers(ta, tb, tout)
+    tdf = pd.read_csv(tout, dtype={"stock_code": str})
+    assert tdf.iloc[0]["evaluation_code_commit"] == "eval_a"
+    row_tb["code_commit"] = "commit_b"
+    pd.DataFrame([row_tb]).to_csv(tb, index=False)
+    with pytest.raises(ValueError, match="immutable signal field conflicts"):
+        merge_paper_track_ledgers(ta, tb, tout, dry_run=True)
+
 
 def test_missing_audit_statuses_and_loader_duplicate_pk_guard(tmp_path, caplog):
     import logging

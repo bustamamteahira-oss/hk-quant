@@ -119,6 +119,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(text)
+        os.chmod(tmp_name, 0o644)
         os.replace(tmp_name, path)
     except Exception:
         try:
@@ -134,6 +135,7 @@ def _atomic_write_csv(df: pd.DataFrame, path: Path) -> None:
     try:
         os.close(fd)
         df.to_csv(tmp_name, index=False)
+        os.chmod(tmp_name, 0o644)
         os.replace(tmp_name, path)
     except Exception:
         try:
@@ -1011,7 +1013,10 @@ def _fit_predict_heads(
 
 
 def _event_robustness_stats(vals: np.ndarray | pd.Series) -> dict[str, float]:
-    """Compute gross return summary including top-1% / top-5% outlier-trimmed means."""
+    """Compute gross return summary including one-sided top-1% / top-5% trimmed means.
+
+    Only the upper tail is removed (bottom tail is retained) for conservative outlier sensitivity.
+    """
     arr = pd.to_numeric(vals, errors="coerce").to_numpy(dtype="float64") if not isinstance(vals, np.ndarray) else vals.astype("float64")
     arr = arr[np.isfinite(arr)]
     if arr.size == 0:

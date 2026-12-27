@@ -140,6 +140,20 @@ def test_deduplicate_causal_mask_rejects_bad_inputs():
             np.array([True, True], dtype=bool),
             cooldown_sessions=5,
         )
+    with pytest.raises(ValueError, match="sorted"):
+        deduplicate_causal_mask(
+            np.array([0, 0], dtype="int64"),
+            np.array([5, 2], dtype="int64"),
+            np.array([True, True], dtype=bool),
+            cooldown_sessions=1,
+        )
+    neg_kept = deduplicate_causal_mask(
+        np.array([-1, -1, 0], dtype="int64"),
+        np.array([1, 2, 1], dtype="int64"),
+        np.array([True, True, True], dtype=bool),
+        cooldown_sessions=5,
+    )
+    assert neg_kept.tolist() == [True, False, True]
 
 
 

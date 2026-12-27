@@ -58,12 +58,14 @@ fi
 mkdir -p "${OUT_DIR}"
 LOG_FILE="reports/rule_g_study_$(TZ=Asia/Hong_Kong date +%Y%m%dT%H%M%S).log"
 
+ALLOW_STALE="${ALLOW_STALE:-0}"
 hkq_step 1 2 "检查数据包新鲜度 (${BUNDLE_DIR})"
-"${PYTHON_BIN}" - "${BUNDLE_DIR}" <<'PY'
+"${PYTHON_BIN}" - "${BUNDLE_DIR}" "${ALLOW_STALE}" <<'PY'
 import sys
 from pathlib import Path
 
 bdir = Path(sys.argv[1])
+allow_stale = str(sys.argv[2]).strip() == "1"
 try:
     import pandas as pd
     from hkrocket.calendar import check_bundle_freshness
@@ -71,11 +73,29 @@ try:
     bars = pd.read_parquet(bdir / "daily_bars_tr_verified.parquet", columns=["trade_date"])
     info = check_bundle_freshness(None if bars.empty else pd.to_datetime(bars["trade_date"]).dt.date.max())
     if info["status"] in ("stale", "unverified"):
-        print(f"  [WARN] [{info['status']}] 数据包 {bdir.name}: {info['message']}")
+        if allow_stale:
+            print(f"  [WARN] [{info['status']}] 数据包 {bdir.name}: {info['message']} (ALLOW_STALE=1 已放行)")
+        else:
+            print(
+                f"  [ERROR] [{info['status']}] 数据包 {bdir.name}: {info['message']} "
+                "（如需研究历史数据包，请显式设置 ALLOW_STALE=1）",
+                file=sys.stderr,
+            )
+            sys.exit(2)
     else:
         print(f"  [OK] 数据包 {bdir.name} 数据新鲜度: fresh ({info['target_date']})")
+except SystemExit:
+    raise
 except Exception as exc:
-    print(f"  [WARN] [unverified] 数据包 {bdir.name}: 无法验证新鲜度 ({type(exc).__name__}: {exc})")
+    if allow_stale:
+        print(f"  [WARN] [unverified] 数据包 {bdir.name}: 无法验证新鲜度 ({type(exc).__name__}: {exc}) (ALLOW_STALE=1 已放行)")
+    else:
+        print(
+            f"  [ERROR] [unverified] 数据包 {bdir.name}: 无法验证新鲜度 ({type(exc).__name__}: {exc}) "
+            "（如需放行，请显式设置 ALLOW_STALE=1）",
+            file=sys.stderr,
+        )
+        sys.exit(2)
 PY
 
 hkq_step 2 2 "运行 Stage A Rule G 归因与流动性衰减研究 -> ${OUT_DIR}"
@@ -97,10 +117,14 @@ hkq_run_heartbeat "Stage A Rule G 研究" "${CMD[@]}" 2>&1 | tee "${LOG_FILE}"
 
 echo "[$(date '+%Y-%m-%d %H:%M:%S')] $(hkq_progress_bar 2 2) 完成！报告目录: ${OUT_DIR}"
 echo "  - ${OUT_DIR}/rule_g_study_report.md"
+echo "  - ${OUT_DIR}/rule_g_label_status_audit.csv"
+echo "  - ${OUT_DIR}/rule_g_bad_bar_diagnostics.csv"
 echo "  - ${OUT_DIR}/rule_g_gap_buckets.csv"
 echo "  - ${OUT_DIR}/rule_g_condition_ablation.csv"
 echo "  - ${OUT_DIR}/rule_g_interactions.csv"
 echo "  - ${OUT_DIR}/rule_g_liquidity_tiers.csv"
+echo "  - ${OUT_DIR}/rule_g_adv20_matrix.csv"
 echo "  - ${OUT_DIR}/rule_g_high_liq_candidates.csv"
 echo "  - ${OUT_DIR}/rule_g_regime_sensitivity.csv"
+echo "  - ${OUT_DIR}/rule_g_cost_sensitivity.csv"
 echo "  - 日志: ${LOG_FILE}"

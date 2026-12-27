@@ -241,10 +241,15 @@ def compute_tr_verified_bars(
         non_anchor_in_scope = non_anchor[non_anchor["ex_date"] <= bar_max_date]
         qfq_factor_dates = non_anchor["ex_date"].tolist() if not non_anchor.empty else []
         unmatched = _unmatched_events(tc_dates_in_scope, qfq_factor_dates, bar_max_date)
+        qfq_in_scope = qfq[qfq["ex_date"] <= bar_max_date]
         latest_qfq = (
             float(pd.to_numeric(non_anchor_in_scope["raw_factor"], errors="coerce").iloc[-1])
             if not non_anchor_in_scope.empty
-            else float(factors_num.iloc[-1])
+            else (
+                float(pd.to_numeric(qfq_in_scope["raw_factor"], errors="coerce").iloc[-1])
+                if not qfq_in_scope.empty
+                else float("nan")
+            )
         )
         if unmatched:
             sample = ",".join(d.isoformat() for d in unmatched[:5])

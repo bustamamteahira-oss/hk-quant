@@ -2777,11 +2777,18 @@ MERGE_BOOL_FIELDS: frozenset[str] = frozenset({
 })
 
 
+VALID_LEDGER_EXIT_MODES: frozenset[str] = frozenset({"fixed_tb", "ratchet_chandelier"})
+
+
 def _ledger_business_key(
     rec: dict,
     *,
     allow_default_exit_mode: bool = False,
-) -> tuple[str, str, str, int, float, float]:
+) -> tuple[str, str, str, int, str, str]:
+    from decimal import Decimal, InvalidOperation
+
+    from ..normalization import normalize_stock_code
+
     sig_raw = rec.get("signal_date")
     if sig_raw is None or pd.isna(sig_raw) or not str(sig_raw).strip():
         raise ValueError("missing or blank signal_date")
@@ -2793,10 +2800,7 @@ def _ledger_business_key(
     sc_raw = rec.get("stock_code")
     if sc_raw is None or pd.isna(sc_raw):
         raise ValueError(f"missing stock_code for signal_date={sig_dt}")
-    sc_s = str(sc_raw).strip()
-    if not sc_s or sc_s.lower() in ("nan", "none", "null"):
-        raise ValueError(f"blank or invalid stock_code={sc_raw!r} for signal_date={sig_dt}")
-    code = sc_s.zfill(5)
+    code = normalize_stock_code(sc_raw)
 
     em_raw = rec.get("exit_mode")
     if em_raw is None or pd.isna(em_raw) or not str(em_raw).strip():
@@ -2809,32 +2813,55 @@ def _ledger_business_key(
             )
     else:
         em = str(em_raw).strip()
+        if em not in VALID_LEDGER_EXIT_MODES:
+            raise ValueError(
+                f"unsupported exit_mode={em!r} for ({sig_dt}, {code}); "
+                f"expected one of {sorted(VALID_LEDGER_EXIT_MODES)}"
+            )
 
-    def _parse_finite(field: str) -> float:
+    def _parse_decimal(field: str) -> Decimal:
         raw = rec.get(field)
         if raw is None or pd.isna(raw) or isinstance(raw, (bool, np.bool_)):
             raise ValueError(f"missing or invalid {field}={raw!r} for ({sig_dt}, {code}, {em})")
-        if isinstance(raw, str) and not raw.strip():
+        text = str(raw).strip()
+        if not text:
             raise ValueError(f"blank {field} for ({sig_dt}, {code}, {em})")
         try:
-            val = float(raw)
-        except (TypeError, ValueError) as exc:
+            dec = Decimal(text)
+        except InvalidOperation as exc:
             raise ValueError(
                 f"non-numeric {field}={raw!r} for ({sig_dt}, {code}, {em})"
             ) from exc
-        if not np.isfinite(val):
+        if not dec.is_finite():
             raise ValueError(f"non-finite {field}={raw!r} for ({sig_dt}, {code}, {em})")
-        return val
+        if dec == 0:
+            return Decimal("0")
+        return dec.normalize()
 
-    hv = _parse_finite("horizon")
-    if abs(hv - round(hv)) > 1e-9 or round(hv) <= 0:
+    def _fmt_dec(dec: Decimal) -> str:
+        s = format(dec, "f")
+        if "." in s:
+            s = s.rstrip("0").rstrip(".")
+        return "0" if s in ("", "-0") else s
+
+    h_dec = _parse_decimal("horizon")
+    if h_dec != int(h_dec) or h_dec <= 0:
         raise ValueError(
             f"horizon must be a positive integer, got {rec.get('horizon')!r} for ({sig_dt}, {code}, {em})"
         )
-    h_val = int(round(hv))
-    pt_val = round(_parse_finite("profit_take"), 4)
-    sl_val = round(_parse_finite("stop_loss"), 4)
-    return (sig_dt, code, em, h_val, pt_val, sl_val)
+    h_val = int(h_dec)
+
+    pt_dec = _parse_decimal("profit_take")
+    if pt_dec <= 0:
+        raise ValueError(
+            f"profit_take must be > 0, got {rec.get('profit_take')!r} for ({sig_dt}, {code}, {em})"
+        )
+    sl_dec = _parse_decimal("stop_loss")
+    if not (Decimal("-1") < sl_dec < Decimal("0")):
+        raise ValueError(
+            f"stop_loss must satisfy -1 < stop_loss < 0, got {rec.get('stop_loss')!r} for ({sig_dt}, {code}, {em})"
+        )
+    return (sig_dt, code, em, h_val, _fmt_dec(pt_dec), _fmt_dec(sl_dec))
 
 
 def _merge_values_equal(col: str, va: object, vb: object) -> bool:
@@ -3061,11 +3088,22 @@ def merge_paper_track_ledgers(
         # Select newer evaluation_* & forward-outcome record; preserve origin signal provenance.
         rank_a = _eval_rank_tuple(ra)
         rank_b = _eval_rank_tuple(rb)
-        newer, older = (rb, ra) if rank_b > rank_a else (ra, rb)
+        if rank_b > rank_a:
+            newer, older = rb, ra
+            strict_age = True
+        elif rank_a > rank_b:
+            newer, older = ra, rb
+            strict_age = True
+        else:
+            newer, older = ra, rb
+            strict_age = False
         out_rec = dict(newer)
         for origin_col in ("dataset_version", "policy_version", "code_commit", "data_as_of_date"):
             ov = older.get(origin_col)
-            if ov is not None and pd.notna(ov) and str(ov).strip():
+            nv = out_rec.get(origin_col)
+            has_nv = nv is not None and pd.notna(nv) and str(nv).strip() != ""
+            has_ov = ov is not None and pd.notna(ov) and str(ov).strip() != ""
+            if has_ov and (strict_age or not has_nv):
                 out_rec[origin_col] = ov
         u_rules = _union_pipe_tags(ra.get("rules_triggered"), rb.get("rules_triggered"))
         u_fresh = _union_pipe_tags(ra.get("fresh_rules"), rb.get("fresh_rules"))
@@ -3093,8 +3131,8 @@ def merge_paper_track_ledgers(
     out_df["signal_date"] = pd.to_datetime(out_df["signal_date"]).dt.date
     extra_cols = [c for c in out_df.columns if c not in LEDGER_COLUMNS]
     out_df = out_df[[*LEDGER_COLUMNS, *extra_cols]].sort_values(
-        ["signal_date", "stock_code", "horizon", "exit_mode"],
-        ascending=[False, True, True, True],
+        ["signal_date", "stock_code", "horizon", "exit_mode", "profit_take", "stop_loss"],
+        ascending=[False, True, True, True, True, True],
     ).reset_index(drop=True)
 
     backup_path = ""

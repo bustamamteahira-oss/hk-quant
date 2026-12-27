@@ -130,7 +130,9 @@ def test_run_rule_g_study_outputs_and_purged_split(tmp_path):
     ab_df = pd.read_csv(out_dir / "rule_g_condition_ablation.csv")
     assert "RULE_G_FULL" in set(ab_df["condition"])
     assert "minus_vr20_ge_2" in set(ab_df["condition"])
-    assert "bh_q_value_tb" in ab_df.columns
+    assert "bh_q_value_loo_tb" in ab_df.columns
+    assert "bh_q_value_single_tb" in ab_df.columns
+    assert "bh_q_value_tb" not in ab_df.columns
     valid_lo = ab_df["lower_hit_rate"].dropna()
     assert ((valid_lo >= 0.0) & (valid_lo <= 1.0)).all()
     # Positive-mean synthetic timeout-heavy series MUST NOT miscount every timeout as a lower stop hit.
@@ -140,6 +142,7 @@ def test_run_rule_g_study_outputs_and_purged_split(tmp_path):
     assert "H1_VOL_SQUEEZE_BRK20" in set(hl_df["archetype"])
     assert "H3_PULLBACK_UPTREND" in set(hl_df["archetype"])
     assert "selected_on_discovery" in hl_df.columns
+    assert "bh_q_value_disc_mid_high_tb" in hl_df.columns
 
     md = (out_dir / "rule_g_study_report.md").read_text(encoding="utf-8")
     assert "未修改任何实盘/冻结规则" in md
@@ -148,9 +151,12 @@ def test_run_rule_g_study_outputs_and_purged_split(tmp_path):
 
 
 def test_run_rule_g_study_real_bundle_no_override(tmp_path):
+    import pytest
+
     from hkrocket.calendar import HKEXCalendar
     from hkrocket.config import load_settings
     from hkrocket.data_product import export_data_product
+    from hkrocket.research.surge_study import validate_bundle_dir
     from hkrocket.storage.duckdb_store import DuckDBStore
 
     cfg = tmp_path / "config.yaml"
@@ -201,24 +207,46 @@ def test_run_rule_g_study_real_bundle_no_override(tmp_path):
     )
     assert res["summary"]["dataset_version"] == "v_rgs"
     assert res["summary"]["panel_rows"] == 330
-    assert res["summary"]["schema_version"] == "2.0.0"
+    assert res["summary"]["schema_version"] == "2.1.0"
+    assert res["summary"]["sha256_verified"] is True
     assert res["summary"]["reconciliation_ok"] is True
+    assert res["summary"]["label_status_reconciliation_ok"] is True
     assert (out_dir / "rule_g_study_report.md").exists()
+    assert (out_dir / "rule_g_label_status_audit.csv").exists()
+    assert (out_dir / "rule_g_bad_bar_diagnostics.csv").exists()
+    assert (out_dir / "rule_g_adv20_matrix.csv").exists()
+    assert (out_dir / "rule_g_cost_sensitivity.csv").exists()
     assert (out_dir / "rule_g_high_liq_candidates.csv").exists()
     assert (out_dir / "rule_g_regime_sensitivity.csv").exists()
 
+    # SHA256 tampering and ordinary_only=False MUST fail closed.
+    from pathlib import Path
 
-def test_rule_g_study_v2_invariants_provenance_and_bootstrap(tmp_path):
+    bad_manifest = Path(bdir) / "manifest.json"
+    orig_m = json.loads(bad_manifest.read_text(encoding="utf-8"))
+    m_non_ord = dict(orig_m, ordinary_only=False)
+    bad_manifest.write_text(json.dumps(m_non_ord), encoding="utf-8")
+    with pytest.raises(ValueError, match="ordinary_only"):
+        validate_bundle_dir(bdir, require_ordinary_only=True)
+    m_bad_sha = json.loads(json.dumps(orig_m))
+    m_bad_sha["tables"]["securities"]["sha256"] = "0" * 64
+    bad_manifest.write_text(json.dumps(m_bad_sha), encoding="utf-8")
+    with pytest.raises(ValueError, match="SHA256 mismatch"):
+        validate_bundle_dir(bdir, verify_sha256=True)
+
+
+def test_rule_g_study_v21_invariants_provenance_and_bootstrap(tmp_path):
     import hashlib
+    import stat
 
     from hkrocket.cli import build_parser
-    from hkrocket.research.rule_g_study import _daily_paired_mbb_diff
+    from hkrocket.research.rule_g_study import _constrained_random_mean_dist, _daily_paired_mbb_diff
 
     # CLI default n_boot must resolve primary Bonferroni thresholds (>= 10000).
     args = build_parser().parse_args(["rule-g-study", "--bundle", "dummy_bundle"])
     assert args.n_boot == 10000
 
-    # Shared-batch bootstrap alignment: null effect gives p=1.0 and CI=[0,0]; shifted signal aligns CI95 with p<0.05.
+    # Shared-batch circular bootstrap alignment: null effect gives p=1.0 and CI=[0,0]; shifted signal aligns CI95 with p<0.05.
     ds = np.array([date(2024, 1, 2) + timedelta(days=i) for i in range(60)])
     zeros = np.zeros(60, dtype="float64")
     r_null = _daily_paired_mbb_diff(
@@ -237,9 +265,24 @@ def test_rule_g_study_v2_invariants_provenance_and_bootstrap(tmp_path):
     assert zero_outside_ci == (r_sig["p_two_sided"] < 0.05)
     assert zero_outside_ci is True
 
-    # Full synthetic v2.0.0 run checks reconciliation, provenance, SHA256 manifest, test families, and regime sensitivity.
+    # Cooldown-constrained random baseline returns finite stats and avoids re-picking cooled stock.
+    c_dates = np.array([ds[0], ds[1], ds[0], ds[1]])
+    c_sidx = np.array([0, 1, 0, 1], dtype="int64")
+    c_cid = np.array([0, 0, 1, 1], dtype="int64")
+    c_rets = np.array([0.10, 0.10, 0.02, 0.02], dtype="float64")
+    cr = _constrained_random_mean_dist(
+        np.array([True, True, False, False]),
+        np.array([True, True, True, True]),
+        c_dates, c_sidx, c_cid, c_rets,
+        cooldown_sessions=10, horizon=10, n_seeds=50, seed=5,
+    )
+    assert np.isfinite(cr["mean"]) and abs(cr["mean"] - 0.06) < 1e-12
+    assert cr["overlap_share"] == 0.0
+
+    # Inject a pre-Holdout bad bar inside a stock window to verify calendar purge does NOT drop it asymmetrically!
     panel, s2d = _make_synthetic_panel(n_stocks=16, n_days=130)
-    out_dir = tmp_path / "rgs_v2"
+    panel.loc[(panel["stock_code"] == "00001") & (panel["session_index"] == 30), "volume"] = 0.0
+    out_dir = tmp_path / "rgs_v21"
     n_boot = 200
     res = run_rule_g_study(
         tmp_path / "synthetic_bundle",
@@ -254,18 +297,23 @@ def test_rule_g_study_v2_invariants_provenance_and_bootstrap(tmp_path):
         _sidx_to_date_override=s2d,
     )
     summary = json.loads((out_dir / "rule_g_study_summary.json").read_text(encoding="utf-8"))
-    assert summary["schema_version"] == "2.0.0"
+    assert summary["schema_version"] == "2.1.0"
     assert summary["reconciliation_ok"] is True
-    assert abs(summary["p_min_resolution"] - (1.0 / (n_boot + 1.0))) < 1e-12
+    assert summary["label_status_reconciliation_ok"] is True
+    assert summary["seed"] == 99
+    assert abs(summary["p_min_centered"] - (1.0 / (n_boot + 1.0))) < 1e-12
+    assert abs(summary["p_min_equal_tailed"] - (2.0 / (n_boot + 1.0))) < 1e-12
+    assert summary["p_min_resolution"] == summary["p_min_equal_tailed"]
     assert summary["total_pvalue_cells_emitted"] > 0
-    for fam in ("F1_disc_ablation_tb", "F2_disc_high_liq_tb", "F3_disc_gap_tb", "F4_holdout_confirm_tb", "F_secondary_chandelier"):
+    for fam in ("F1_disc_ablation_loo_tb", "F1b_disc_ablation_single_tb", "F2_disc_mid_high_liq_tb", "F3_disc_gap_tb", "F4_holdout_confirm_tb", "F_secondary_chandelier"):
         assert fam in summary["hypothesis_families"]
 
-    # Every CSV must carry run_id provenance matching summary and exact SHA256 digests on disk.
+    # Every CSV must carry run_id provenance, 0o644 permissions, and exact SHA256 digests on disk.
     run_id = summary["run_id"]
     for fname, expected_sha in summary["output_sha256"].items():
         fp = out_dir / fname
         assert fp.exists(), fname
+        assert (stat.S_IMODE(fp.stat().st_mode) & 0o444) == 0o444
         actual_sha = hashlib.sha256(fp.read_bytes()).hexdigest()
         assert actual_sha == expected_sha, f"sha mismatch for {fname}"
         if fname.endswith(".csv"):
@@ -273,6 +321,28 @@ def test_rule_g_study_v2_invariants_provenance_and_bootstrap(tmp_path):
             assert "run_id" in df_c.columns
             if not df_c.empty:
                 assert set(df_c["run_id"].astype(str)) == {run_id}
+
+    # Reference flat gap bucket MUST emit NaN p-values (no hardcoded p=1.0 placeholders).
+    gap_df = pd.read_csv(out_dir / "rule_g_gap_buckets.csv")
+    flat_g = gap_df[gap_df["entry_gap_bucket"] == "flat_-2_to_+2pct"]
+    assert flat_g["diff_vs_flat_tb_p"].isna().all()
+    assert flat_g["diff_vs_flat_ch_p"].isna().all()
+
+    # Label status audit must conserve n_signals with zero unclassified rows.
+    lsa = pd.read_csv(out_dir / "rule_g_label_status_audit.csv")
+    assert (lsa["n_tb_unclassified"] == 0).all()
+    assert (lsa["n_ch_unclassified"] == 0).all()
+
+    # H8 comparator MUST be excluded from primary F2, selection, and F4.
+    hl_df = pd.read_csv(out_dir / "rule_g_high_liq_candidates.csv")
+    h8 = hl_df[hl_df["archetype"] == "H8_RULE_G_REF"]
+    assert h8["is_comparator"].all()
+    assert (~h8["in_primary_f2"]).all()
+    assert (~h8["selected_on_discovery"]).all()
+    assert (~hl_df.loc[hl_df["liquidity_tier"] == "amt_1m_3m", "selected_on_discovery"]).all()
+    assert summary["discovery_selected_archetype_tiers"] == int(
+        hl_df[(hl_df["split"] == "discovery") & hl_df["selected_on_discovery"]].shape[0]
+    )
 
     # Reconciliation: disjoint liquidity tiers sum EXACTLY to RULE_G_FULL and direct dedup count on each split.
     liq_df = pd.read_csv(out_dir / "rule_g_liquidity_tiers.csv")
@@ -282,16 +352,17 @@ def test_rule_g_study_v2_invariants_provenance_and_bootstrap(tmp_path):
         abl_full = int(ab_df[(ab_df["split"] == sp) & (ab_df["condition"] == "RULE_G_FULL")]["n_signals"].iloc[0])
         chk = summary["reconciliation_checks"][sp]
         assert disj_sum == abl_full == chk["direct_rule_g_dedup"]
-        # Counterfactual LOO compares RULE_G_FULL against dedup(P_{-i}), so n_ref_signals == RULE_G_FULL and n_signals >= 0.
         loo_sp = ab_df[(ab_df["split"] == sp) & (ab_df["mode"] == "leave_one_out")]
         assert (loo_sp["n_ref_signals"] == abl_full).all()
         assert loo_sp["counterfactual_ref"].str.startswith("rule_g_full_vs_minus_").all()
+        assert loo_sp["bh_q_value_single_tb"].isna().all()
         sc_sp = ab_df[(ab_df["split"] == sp) & (ab_df["mode"] == "single_condition")]
         assert sc_sp["counterfactual_ref"].str.contains("_without_").all()
+        assert sc_sp["bh_q_value_loo_tb"].isna().all()
 
-    # Regime clip sensitivity CSV emitted with discovery, holdout, and all rows.
     rs_df = pd.read_csv(out_dir / "rule_g_regime_sensitivity.csv")
     assert {"discovery", "holdout", "all"}.issubset(set(rs_df["split"]))
     assert res["summary"]["run_id"] == run_id
+
 
 

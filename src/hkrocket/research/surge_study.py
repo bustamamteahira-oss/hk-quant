@@ -80,7 +80,22 @@ def _sql_quote(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def validate_bundle_dir(bundle_dir: str | Path) -> tuple[Path, dict]:
+def _sha256_file(path: Path) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for blk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(blk)
+    return h.hexdigest()
+
+
+def validate_bundle_dir(
+    bundle_dir: str | Path,
+    *,
+    verify_sha256: bool = False,
+    require_ordinary_only: bool = False,
+) -> tuple[Path, dict]:
     """Validate and load a v1.0.0 HK market data product bundle manifest read-only."""
     bdir = Path(bundle_dir).resolve()
     manifest_path = bdir / "manifest.json"
@@ -90,6 +105,11 @@ def validate_bundle_dir(bundle_dir: str | Path) -> tuple[Path, dict]:
             "Run 'hkrocket export-data-product' first."
         )
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if require_ordinary_only and not bool(manifest.get("ordinary_only", False)):
+        raise ValueError(
+            f"Data product bundle {bdir} has ordinary_only={manifest.get('ordinary_only')!r}; "
+            "refusing non-ordinary universe unless explicitly allowed."
+        )
     required_files = (
         "securities.parquet",
         "trading_calendar.parquet",
@@ -102,6 +122,25 @@ def validate_bundle_dir(bundle_dir: str | Path) -> tuple[Path, dict]:
         raise FileNotFoundError(
             f"Data product bundle {bdir} is missing required Parquet file(s): {missing}"
         )
+    if verify_sha256:
+        tables = manifest.get("tables") or {}
+        if not isinstance(tables, dict) or not tables:
+            raise ValueError(f"Bundle manifest {manifest_path} lacks 'tables' SHA256 metadata")
+        for tname, meta in tables.items():
+            if not isinstance(meta, dict):
+                continue
+            fname = meta.get("file")
+            exp_sha = meta.get("sha256")
+            if not fname or not exp_sha:
+                continue
+            fpath = bdir / str(fname)
+            if not fpath.exists():
+                raise FileNotFoundError(f"Bundle table '{tname}' listed in manifest is missing: {fpath}")
+            actual_sha = _sha256_file(fpath)
+            if actual_sha != str(exp_sha):
+                raise ValueError(
+                    f"Bundle SHA256 mismatch for {fname} ({tname}): expected {exp_sha}, got {actual_sha}"
+                )
     return bdir, manifest
 
 
@@ -157,6 +196,11 @@ def build_unified_surge_features(
 
     con = duckdb.connect()
     try:
+        sec_cols = {
+            str(r[0]) for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet({sec_p})").fetchall()
+        }
+        sec_it_sel = ", instrument_type" if "instrument_type" in sec_cols else ""
+        joined_it_sel = ",\n                sec.instrument_type" if "instrument_type" in sec_cols else ""
         query = f"""
         WITH cal AS (
             SELECT trade_date, CAST(session_index AS BIGINT) AS session_index
@@ -164,7 +208,7 @@ def build_unified_surge_features(
             WHERE exchange = 'XHKG'
         ),
         sec AS (
-            SELECT stock_code, name, board, board_lot
+            SELECT stock_code, name, board, board_lot{sec_it_sel}
             FROM read_parquet({sec_p})
         ),
         ca_events AS (
@@ -186,7 +230,7 @@ def build_unified_surge_features(
                 r.trade_date,
                 cal.session_index,
                 sec.board,
-                sec.board_lot,
+                sec.board_lot{joined_it_sel},
                 CAST(r.open AS DOUBLE) AS raw_open,
                 CAST(r.high AS DOUBLE) AS raw_high,
                 CAST(r.low AS DOUBLE) AS raw_low,
@@ -421,7 +465,7 @@ def build_unified_surge_features(
             CAST(p.cnt_c20 AS INTEGER) AS cnt_c20,
             CASE WHEN p.cnt_c20 = 20 THEN p.tr_close_ma20_cur ELSE NULL END AS tr_close_ma20_cur,
             CASE WHEN p.cnt_c20 = 20 AND p.tr_close_ma20_cur > 0 THEN p.tr_close > p.tr_close_ma20_cur ELSE NULL END AS above_ma20,
-            CASE WHEN p.cnt_c60 = 60 THEN p.ma60_cur ELSE NULL END AS ma60_prev,
+            CASE WHEN p.cnt_c60 = 60 THEN p.ma60_cur ELSE NULL END AS ma60_cur,
             CASE WHEN p.cnt_c60 = 60 AND p.ma60_cur > 0 THEN p.tr_close / p.ma60_cur - 1.0 ELSE NULL END AS close_vs_ma60,
             CAST(p.persist_amt_5d AS INTEGER) AS persist_amt_5d,
             CAST(p.persist_up_amt_5d AS INTEGER) AS persist_up_amt_5d
@@ -777,15 +821,16 @@ def deduplicate_causal_mask(
         )
     if cooldown_sessions < 0:
         raise ValueError(f"cooldown_sessions must be >= 0, got {cooldown_sessions}")
-    if cooldown_sessions <= 1 or not raw_arr.any():
+    if not raw_arr.any():
         return raw_arr.copy()
     fire_idx = np.flatnonzero(raw_arr)
     kept = np.zeros(n, dtype=bool)
-    last_code = -1
-    last_sidx = -10**9
-    prev_fire_code = -1
-    prev_fire_sidx = -10**9
     first_fire = True
+    first_kept = True
+    prev_fire_code = 0
+    prev_fire_sidx = 0
+    last_code = 0
+    last_sidx = 0
     for idx in fire_idx:
         c = int(cid_arr[idx])
         s = int(sidx_arr[idx])
@@ -797,10 +842,11 @@ def deduplicate_causal_mask(
         prev_fire_code = c
         prev_fire_sidx = s
         first_fire = False
-        if c != last_code or (s - last_sidx) >= cooldown_sessions:
+        if cooldown_sessions <= 1 or first_kept or c != last_code or (s - last_sidx) >= cooldown_sessions:
             kept[idx] = True
             last_code = c
             last_sidx = s
+            first_kept = False
     if not np.all((~kept) | raw_arr):
         raise AssertionError("deduplicate_causal_mask violated subset invariant kept <= raw_mask")
     return kept
