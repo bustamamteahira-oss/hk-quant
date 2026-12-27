@@ -1060,3 +1060,202 @@ def test_write_paper_summary_emits_stale_and_unverified_warnings(tmp_path):
         assert "数据新鲜度：`unverified`" in txt_unv, bad_dt
 
 
+def test_open_gap_annotation_without_hard_skip():
+    from hkrocket.research.daily_monitor import (
+        _classify_entry_gap,
+        _evaluate_ledger_row_chandelier,
+        _evaluate_ledger_row_forward,
+    )
+
+    assert _classify_entry_gap(None) == ("", np.nan) or (_classify_entry_gap(None)[0] == "" and pd.isna(_classify_entry_gap(None)[1]))
+    assert _classify_entry_gap(-0.06) == ("gap_down_lt_-5pct", False)
+    assert _classify_entry_gap(-0.03) == ("gap_down_-5_to_-2pct", False)
+    assert _classify_entry_gap(0.01) == ("flat_-2_to_+2pct", False)
+    assert _classify_entry_gap(0.04) == ("mild_up_+2_to_+5pct", False)
+    assert _classify_entry_gap(0.05) == ("mild_up_+2_to_+5pct", False)
+    assert _classify_entry_gap(0.051) == ("high_up_+5_to_+8pct", True)
+    assert _classify_entry_gap(0.09) == ("extreme_up_gt_+8pct", True)
+
+    d_to_s = {date(2026, 12, 23): 1, date(2026, 12, 24): 2}
+    bars = pd.DataFrame([
+        {
+            "trade_date": date(2026, 12, 23), "session_index": 1,
+            "raw_open": 1.0, "raw_volume": 1000.0,
+            "tr_open": 1.0, "tr_high": 1.01, "tr_low": 0.99, "tr_close": 1.0,
+        },
+        {
+            "trade_date": date(2026, 12, 24), "session_index": 2,
+            "raw_open": 1.09, "raw_volume": 1500.0,
+            "tr_open": 1.09, "tr_high": 1.11, "tr_low": 1.08, "tr_close": 1.10,
+        },
+    ])
+    row = {
+        "signal_date": date(2026, 12, 23), "stock_code": "00001",
+        "tr_close_sig": 1.0, "profit_take": 0.30, "stop_loss": -0.15, "horizon": 20,
+        "entry_max_gap": 1,
+    }
+    res_tb = _evaluate_ledger_row_forward(row, bars, d_to_s, date(2026, 12, 24))
+    res_ch = _evaluate_ledger_row_chandelier(row, bars, d_to_s, date(2026, 12, 24))
+    for r in (res_tb, res_ch):
+        # MUST still enter (diagnostic-only, NO hard skip at +5%!).
+        assert r["entry_status"] == "entered"
+        assert abs(r["entry_gap_pct"] - 0.09) < 1e-12
+        assert r["entry_gap_bucket"] == "extreme_up_gt_+8pct"
+        assert r["entry_gap_warn_5pct"] is True
+
+
+def test_missing_data_five_state_audit_full_outer_join(tmp_path):
+    from hkrocket.research.daily_monitor import (
+        MISSING_DATA_DISCLAIMER,
+        _evaluate_ledger_row_forward,
+        _load_forward_bars,
+    )
+
+    bdir = tmp_path / "bundle_5state"
+    bdir.mkdir()
+    dates = [date(2026, 12, 14), date(2026, 12, 15), date(2026, 12, 16), date(2026, 12, 17), date(2026, 12, 18), date(2026, 12, 21)]
+    pd.DataFrame({
+        "exchange": ["XHKG"] * len(dates),
+        "trade_date": dates,
+        "session_index": list(range(1, len(dates) + 1)),
+    }).to_parquet(bdir / "trading_calendar.parquet", index=False)
+
+    # Dec 14: signal (both valid)
+    # Dec 15: entry (both valid)
+    # Dec 16: raw_missing (tr present, raw absent)
+    # Dec 17: tr_verified_missing (raw present, tr absent)
+    # Dec 18: both_missing
+    # Dec 21: both_present_invalid (raw volume=0)
+    pd.DataFrame([
+        {"stock_code": "00001", "trade_date": dates[0], "open": 10.0, "high": 10.2, "low": 9.8, "close": 10.0, "volume": 1000.0, "currency": "HKD", "provider_used": "tencent_finance", "policy_version": "policy_v2"},
+        {"stock_code": "00001", "trade_date": dates[1], "open": 10.0, "high": 10.5, "low": 9.9, "close": 10.2, "volume": 1200.0, "currency": "HKD", "provider_used": "tencent_finance", "policy_version": "policy_v2"},
+        {"stock_code": "00001", "trade_date": dates[3], "open": 10.2, "high": 10.4, "low": 10.1, "close": 10.3, "volume": 900.0, "currency": "HKD", "provider_used": "tencent_finance", "policy_version": "policy_v2"},
+        {"stock_code": "00001", "trade_date": dates[5], "open": 10.3, "high": 10.3, "low": 10.3, "close": 10.3, "volume": 0.0, "currency": "HKD", "provider_used": "tencent_finance", "policy_version": "policy_v2"},
+    ]).to_parquet(bdir / "daily_bars_raw.parquet", index=False)
+
+    pd.DataFrame([
+        {"stock_code": "00001", "trade_date": dates[0], "open": 10.0, "high": 10.2, "low": 9.8, "close": 10.0, "currency": "HKD", "provider_used": "tencent_finance", "policy_version": "policy_v2"},
+        {"stock_code": "00001", "trade_date": dates[1], "open": 10.0, "high": 10.5, "low": 9.9, "close": 10.2, "currency": "HKD", "provider_used": "tencent_finance", "policy_version": "policy_v2"},
+        {"stock_code": "00001", "trade_date": dates[2], "open": 10.1, "high": 10.3, "low": 10.0, "close": 10.2, "currency": "HKD", "provider_used": "tencent_finance", "policy_version": "policy_v2"},
+        {"stock_code": "00001", "trade_date": dates[5], "open": 10.3, "high": 10.3, "low": 10.3, "close": 10.3, "currency": "HKD", "provider_used": "tencent_finance", "policy_version": "policy_v2"},
+    ]).to_parquet(bdir / "daily_bars_tr_verified.parquet", index=False)
+
+    by_code, d_to_s, s_to_d, eff_max = _load_forward_bars(bdir, ["00001"], dates[0], dates[-1])
+    assert eff_max == dates[-1]
+    assert len(by_code["00001"]) == 5  # single-sided rows preserved by FULL OUTER JOIN!
+
+    sink: list[dict] = []
+    row = {
+        "signal_date": dates[0], "stock_code": "00001",
+        "tr_close_sig": 10.0, "profit_take": 0.30, "stop_loss": -0.15, "horizon": 10,
+        "entry_max_gap": 1,
+    }
+    res = _evaluate_ledger_row_forward(
+        row, by_code["00001"], d_to_s, eff_max, sidx_to_date=s_to_d, missing_audit_sink=sink,
+    )
+    assert res["entry_status"] == "entered"
+    assert res["raw_missing_sessions"] == 1
+    assert res["tr_verified_missing_sessions"] == 1
+    assert res["both_missing_sessions"] == 1
+    assert res["both_present_invalid_sessions"] == 1
+    assert res["missing_data_note"] == MISSING_DATA_DISCLAIMER
+    assert "2026-12-16:raw_missing:in_position_pre_exit" in res["missing_session_dates"]
+    assert "2026-12-17:tr_verified_missing:in_position_pre_exit" in res["missing_session_dates"]
+    assert "2026-12-18:both_missing:in_position_pre_exit" in res["missing_session_dates"]
+    assert "2026-12-21:both_present_invalid:in_position_pre_exit" in res["missing_session_dates"]
+    states = {e["trade_date"]: e["missing_state"] for e in sink}
+    assert states == {
+        "2026-12-16": "raw_missing",
+        "2026-12-17": "tr_verified_missing",
+        "2026-12-18": "both_missing",
+        "2026-12-21": "both_present_invalid",
+    }
+    assert all(e["note"] == MISSING_DATA_DISCLAIMER for e in sink)
+
+
+def test_merge_paper_track_ledgers_fail_closed_and_union(tmp_path):
+    from hkrocket.research.daily_monitor import merge_paper_track_ledgers
+
+    def _base(code: str, exit_mode: str, rules: str, fresh: str, eval_dt: str, eval_sha: str, calc: str, brk10: object = True) -> dict:
+        return {
+            "signal_date": "2026-12-24",
+            "stock_code": code,
+            "exit_mode": exit_mode,
+            "horizon": 20,
+            "profit_take": 0.30,
+            "stop_loss": -0.15,
+            "record_mode": "live_recorded",
+            "rules_triggered": rules,
+            "fresh_rules": fresh,
+            "in_cooldown_10s": (fresh == ""),
+            "dataset_version": "v20261224_p2",
+            "policy_version": "policy_v2",
+            "code_commit": "a682a81",
+            "data_as_of_date": "2026-12-24",
+            "evaluation_dataset_version": "v20261226_p2",
+            "evaluation_policy_version": "policy_v2",
+            "evaluation_code_commit": eval_sha,
+            "evaluation_as_of_date": eval_dt,
+            "calculated_at": calc,
+            "raw_close_sig": 1.50,
+            "tr_close_sig": 1.50,
+            "amount_sig": 2000000.0,
+            "breakout_10": brk10,
+            "tb_status": "open" if eval_dt > "2026-12-24" else "pending_entry",
+        }
+
+    pa = tmp_path / "a.csv"
+    pb = tmp_path / "b.csv"
+    out = tmp_path / "merged.csv"
+    rep = tmp_path / "merge_report.json"
+
+    # Overlapping key 00001 fixed_tb tests: 1.0 vs True bool parity, rule union, origin preserved, newer eval chosen.
+    pd.DataFrame([
+        _base("00001", "fixed_tb", "R_A", "R_A", "2026-12-24", "a682a81", "2026-12-26T10:00:00+00:00", brk10=1.0),
+        _base("00001", "ratchet_chandelier", "ML_CH_ENSEMBLE_TOP5", "ML_CH_ENSEMBLE_TOP5", "2026-12-24", "a682a81", "2026-12-26T10:00:00+00:00", brk10=1.0),
+    ]).to_csv(pa, index=False)
+    pd.DataFrame([
+        _base("00001", "fixed_tb", "R_B", "", "2026-12-26", "a7f546f", "2026-12-26T12:00:00+00:00", brk10=True),
+        _base("00002", "fixed_tb", "R_C", "R_C", "2026-12-26", "a7f546f", "2026-12-26T12:00:00+00:00", brk10=False),
+    ]).to_csv(pb, index=False)
+
+    out.write_text("old_backup_sentinel\n", encoding="utf-8")
+    res = merge_paper_track_ledgers(pa, pb, out, expected_a=2, expected_b=2, expected_overlap=1, expected_total=3, report_path=rep)
+    assert res["passed"] is True and res["overlap_count"] == 1 and res["unique_total"] == 3
+    assert res["backup_path"] and (tmp_path / res["backup_path"].split("/")[-1]).read_text(encoding="utf-8") == "old_backup_sentinel\n"
+
+    mdf = pd.read_csv(out, dtype={"stock_code": str})
+    assert len(mdf) == 3
+    row_ov = mdf[(mdf["stock_code"] == "00001") & (mdf["exit_mode"] == "fixed_tb")].iloc[0]
+    assert row_ov["rules_triggered"] == "R_A|R_B"
+    assert row_ov["fresh_rules"] == "R_A"
+    assert bool(row_ov["in_cooldown_10s"]) is False
+    assert row_ov["code_commit"] == "a682a81"
+    assert row_ov["evaluation_code_commit"] == "a7f546f"
+    assert row_ov["tb_status"] == "open"
+
+    # Fail-closed check: conflicting raw_close_sig MUST abort without altering existing output.
+    bad_b = tmp_path / "bad_b.csv"
+    bad_row = _base("00001", "fixed_tb", "R_B", "", "2026-12-26", "a7f546f", "2026-12-26T12:00:00+00:00", brk10=True)
+    bad_row["raw_close_sig"] = 9.99
+    pd.DataFrame([bad_row]).to_csv(bad_b, index=False)
+    before_bytes = out.read_bytes()
+    rep_bad = tmp_path / "bad_report.json"
+    with pytest.raises(ValueError, match="fail-closed"):
+        merge_paper_track_ledgers(pa, bad_b, out, report_path=rep_bad)
+    assert out.read_bytes() == before_bytes
+    assert rep_bad.exists() and '"passed": false' in rep_bad.read_text(encoding="utf-8")
+
+    # Fail-closed check: unrecognized bool token ("maybe" vs "false") MUST abort.
+    bad_bool = tmp_path / "bad_bool.csv"
+    bb_row = _base("00001", "fixed_tb", "R_B", "", "2026-12-26", "a7f546f", "2026-12-26T12:00:00+00:00", brk10="maybe")
+    pd.DataFrame([bb_row]).to_csv(bad_bool, index=False)
+    with pytest.raises(ValueError, match="fail-closed"):
+        merge_paper_track_ledgers(pa, bad_bool, out, dry_run=True)
+
+    # Fail-closed check: wrong expected_overlap MUST abort.
+    with pytest.raises(ValueError, match="overlap_count"):
+        merge_paper_track_ledgers(pa, pb, out, expected_overlap=9, dry_run=True)
+
+
+

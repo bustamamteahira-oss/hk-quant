@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import bisect
+import json
 import logging
+import shutil
 import subprocess
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -175,6 +177,8 @@ LEDGER_COLUMNS: tuple[str, ...] = (
     "entry_raw_open",
     "entry_tr_open",
     "entry_gap_pct",
+    "entry_gap_bucket",
+    "entry_gap_warn_5pct",
     "entry_status",
     "entry_timing",
     "elapsed_sessions",
@@ -200,6 +204,15 @@ LEDGER_COLUMNS: tuple[str, ...] = (
     "tb_exit_date",
     "tb_exit_ret",
     "tb_holding_sessions",
+    "missing_data_state_summary",
+    "raw_missing_sessions",
+    "tr_verified_missing_sessions",
+    "both_missing_sessions",
+    "both_present_invalid_sessions",
+    "missing_session_dates",
+    "missing_contiguous_ranges",
+    "missing_timing_bucket",
+    "missing_data_note",
 )
 
 
@@ -344,11 +357,11 @@ def _bundle_max_date(bdir: Path) -> date:
 
 
 def _parse_bool(val: object) -> bool:
-    if isinstance(val, bool):
-        return val
-    if val is None or (isinstance(val, float) and np.isnan(val)):
+    if isinstance(val, (bool, np.bool_)):
+        return bool(val)
+    if val is None or (isinstance(val, (float, np.floating)) and np.isnan(val)):
         return False
-    return str(val).strip().lower() in ("true", "1", "yes")
+    return str(val).strip().lower() in ("true", "1", "1.0", "yes")
 
 
 def _compute_tail_panel(
@@ -529,13 +542,257 @@ def _compute_tail_panel(
     return panel, regime_daily
 
 
+MISSING_DATA_AUDIT_COLUMNS: tuple[str, ...] = (
+    "signal_date",
+    "stock_code",
+    "exit_mode",
+    "trade_date",
+    "session_index",
+    "missing_state",
+    "timing_bucket",
+    "raw_present",
+    "tr_present",
+    "raw_provider_used",
+    "raw_policy_version",
+    "tr_provider_used",
+    "tr_policy_version",
+    "note",
+)
+
+MISSING_DATA_DISCLAIMER = "side_absence_only_not_confirmed_halt_or_provider_drop"
+
+
+def _classify_entry_gap(gap_pct: float | None) -> tuple[str, object]:
+    """Classify entry open gap strictly for diagnostics (does NOT filter or skip entries)."""
+    if gap_pct is None or pd.isna(gap_pct):
+        return ("", np.nan)
+    gv = float(gap_pct)
+    if not np.isfinite(gv):
+        return ("", np.nan)
+    if gv < -0.05:
+        return ("gap_down_lt_-5pct", False)
+    if gv < -0.02:
+        return ("gap_down_-5_to_-2pct", False)
+    if gv <= 0.02:
+        return ("flat_-2_to_+2pct", False)
+    if gv <= 0.05:
+        return ("mild_up_+2_to_+5pct", False)
+    if gv <= 0.08:
+        return ("high_up_+5_to_+8pct", True)
+    return ("extreme_up_gt_+8pct", True)
+
+
+def _filter_sim_bars(stock_bars: pd.DataFrame | None) -> pd.DataFrame | None:
+    """Restrict simulation input to rows present on both raw and tr_verified sides.
+
+    Keeps simulation semantics identical to the historical inner join while allowing
+    full side-presence frames to drive the 5-state missing-data audit.
+    """
+    if stock_bars is None or stock_bars.empty:
+        return stock_bars
+    if "raw_present" in stock_bars.columns and "tr_present" in stock_bars.columns:
+        mask = stock_bars["raw_present"].astype(bool) & stock_bars["tr_present"].astype(bool)
+        return stock_bars[mask].reset_index(drop=True)
+    return stock_bars
+
+
+def _build_missing_data_audit(
+    row: dict,
+    full_stock_bars: pd.DataFrame | None,
+    date_to_sidx: dict[date, int],
+    *,
+    sig_sidx: int | None,
+    entry_sidx: int | None,
+    exit_sidx: int | None,
+    target_end_sidx: int | None,
+    max_data_sidx: int,
+    exit_mode: str,
+    sidx_to_date: dict[int, date] | None = None,
+) -> tuple[dict, list[dict]]:
+    """Classify every XHKG session in the observation window into 5 explicit presence/validity states.
+
+    States:
+    - ``both_present_valid``
+    - ``raw_missing`` (tr_verified present, raw absent)
+    - ``tr_verified_missing`` (raw present, tr_verified absent)
+    - ``both_missing`` (neither side present)
+    - ``both_present_invalid`` (both rows present, at least one side OHLCV invalid or zero volume)
+
+    NOTE: ``raw_missing`` and ``tr_verified_missing`` report ONLY which side of the data
+    product is absent; they MUST NOT be equated to confirmed exchange halts or provider drops.
+    """
+    empty_fields = {
+        "missing_data_state_summary": "clean",
+        "raw_missing_sessions": 0,
+        "tr_verified_missing_sessions": 0,
+        "both_missing_sessions": 0,
+        "both_present_invalid_sessions": 0,
+        "missing_session_dates": "",
+        "missing_contiguous_ranges": "",
+        "missing_timing_bucket": "none",
+        "missing_data_note": "",
+    }
+    if sig_sidx is None or max_data_sidx <= sig_sidx:
+        return empty_fields, []
+
+    s2d = sidx_to_date if sidx_to_date is not None else {v: k for k, v in date_to_sidx.items()}
+    horizon = int(row["horizon"]) if pd.notna(row.get("horizon")) else 20
+    eff_target_end = (
+        int(target_end_sidx)
+        if target_end_sidx is not None
+        else (int(entry_sidx) + horizon - 1 if entry_sidx is not None else int(sig_sidx) + horizon)
+    )
+    obs_end_sidx = min(int(max_data_sidx), eff_target_end)
+    if obs_end_sidx <= sig_sidx:
+        return empty_fields, []
+
+    row_by_sidx: dict[int, dict] = {}
+    if full_stock_bars is not None and not full_stock_bars.empty:
+        for rec in full_stock_bars.to_dict(orient="records"):
+            si = rec.get("session_index")
+            if si is not None and pd.notna(si):
+                row_by_sidx[int(si)] = rec
+
+    has_raw_ohlc = (
+        full_stock_bars is not None
+        and all(c in full_stock_bars.columns for c in ("raw_open", "raw_high", "raw_low", "raw_close"))
+    )
+
+    counts = {
+        "raw_missing": 0,
+        "tr_verified_missing": 0,
+        "both_missing": 0,
+        "both_present_invalid": 0,
+    }
+    non_valid_items: list[tuple[int, date | None, str, str, dict]] = []
+    timings_seen: set[str] = set()
+    sig_date_str = str(pd.Timestamp(row["signal_date"]).date())
+    raw_sc = row.get("stock_code")
+    stock_code = "" if (raw_sc is None or pd.isna(raw_sc)) else str(raw_sc).zfill(5)
+
+    for s in range(int(sig_sidx) + 1, obs_end_sidx + 1):
+        bar = row_by_sidx.get(s)
+        t_dt = s2d.get(s) if bar is None else (bar.get("trade_date") or s2d.get(s))
+        if entry_sidx is None or s < int(entry_sidx):
+            timing = "pre_entry"
+        elif exit_sidx is not None and s > int(exit_sidx):
+            timing = "post_exit"
+        else:
+            timing = "in_position_pre_exit"
+
+        if bar is None:
+            state = "both_missing"
+            bar_meta: dict = {
+                "raw_present": False, "tr_present": False,
+                "raw_provider_used": "", "raw_policy_version": "",
+                "tr_provider_used": "", "tr_policy_version": "",
+            }
+        else:
+            r_pres = bool(bar["raw_present"]) if "raw_present" in bar else True
+            t_pres = bool(bar["tr_present"]) if "tr_present" in bar else True
+            if r_pres and not t_pres:
+                state = "tr_verified_missing"
+            elif t_pres and not r_pres:
+                state = "raw_missing"
+            elif not r_pres and not t_pres:
+                state = "both_missing"
+            else:
+                tr_o = float(bar["tr_open"]) if pd.notna(bar.get("tr_open")) else np.nan
+                tr_h = float(bar["tr_high"]) if pd.notna(bar.get("tr_high")) else np.nan
+                tr_l = float(bar["tr_low"]) if pd.notna(bar.get("tr_low")) else np.nan
+                tr_c = float(bar["tr_close"]) if pd.notna(bar.get("tr_close")) else np.nan
+                raw_v = float(bar["raw_volume"]) if pd.notna(bar.get("raw_volume")) else np.nan
+                tr_ok = _bar_is_valid(tr_o, tr_h, tr_l, tr_c) and np.isfinite(raw_v) and raw_v > 0.0
+                raw_ok = True
+                if has_raw_ohlc:
+                    ro = float(bar["raw_open"]) if pd.notna(bar.get("raw_open")) else np.nan
+                    rh = float(bar["raw_high"]) if pd.notna(bar.get("raw_high")) else np.nan
+                    rl = float(bar["raw_low"]) if pd.notna(bar.get("raw_low")) else np.nan
+                    rc = float(bar["raw_close"]) if pd.notna(bar.get("raw_close")) else np.nan
+                    raw_ok = _bar_is_valid(ro, rh, rl, rc)
+                state = "both_present_valid" if (tr_ok and raw_ok) else "both_present_invalid"
+            bar_meta = {
+                "raw_present": r_pres,
+                "tr_present": t_pres,
+                "raw_provider_used": "" if pd.isna(bar.get("raw_provider_used")) else str(bar.get("raw_provider_used") or ""),
+                "raw_policy_version": "" if pd.isna(bar.get("raw_policy_version")) else str(bar.get("raw_policy_version") or ""),
+                "tr_provider_used": "" if pd.isna(bar.get("tr_provider_used")) else str(bar.get("tr_provider_used") or ""),
+                "tr_policy_version": "" if pd.isna(bar.get("tr_policy_version")) else str(bar.get("tr_policy_version") or ""),
+            }
+
+        if state != "both_present_valid":
+            counts[state] += 1
+            timings_seen.add(timing)
+            non_valid_items.append((s, t_dt, state, timing, bar_meta))
+
+    if not non_valid_items:
+        return empty_fields, []
+
+    ranges: list[str] = []
+    cur_start_s, cur_start_d, cur_st, cur_tm, _ = non_valid_items[0]
+    cur_end_s, cur_end_d = cur_start_s, cur_start_d
+    for s_i, d_i, st_i, tm_i, _ in non_valid_items[1:]:
+        if s_i == cur_end_s + 1 and st_i == cur_st and tm_i == cur_tm:
+            cur_end_s, cur_end_d = s_i, d_i
+        else:
+            d0 = str(cur_start_d) if cur_start_d is not None else f"sidx:{cur_start_s}"
+            d1 = str(cur_end_d) if cur_end_d is not None else f"sidx:{cur_end_s}"
+            span = d0 if d0 == d1 else f"{d0}..{d1}"
+            ranges.append(f"{span}({cur_st}:{cur_tm})")
+            cur_start_s, cur_start_d, cur_st, cur_tm = s_i, d_i, st_i, tm_i
+            cur_end_s, cur_end_d = s_i, d_i
+    d0 = str(cur_start_d) if cur_start_d is not None else f"sidx:{cur_start_s}"
+    d1 = str(cur_end_d) if cur_end_d is not None else f"sidx:{cur_end_s}"
+    span = d0 if d0 == d1 else f"{d0}..{d1}"
+    ranges.append(f"{span}({cur_st}:{cur_tm})")
+
+    date_tokens = [
+        f"{str(d_i) if d_i is not None else f'sidx:{s_i}'}:{st_i}:{tm_i}"
+        for s_i, d_i, st_i, tm_i, _ in non_valid_items
+    ]
+    summary_parts = [f"{k}:{v}" for k, v in counts.items() if v > 0]
+    timing_bucket = next(iter(timings_seen)) if len(timings_seen) == 1 else "mixed"
+
+    audit_events = [
+        {
+            "signal_date": sig_date_str,
+            "stock_code": stock_code,
+            "exit_mode": exit_mode,
+            "trade_date": str(d_i) if d_i is not None else "",
+            "session_index": int(s_i),
+            "missing_state": st_i,
+            "timing_bucket": tm_i,
+            "raw_present": bool(meta["raw_present"]),
+            "tr_present": bool(meta["tr_present"]),
+            "raw_provider_used": meta["raw_provider_used"],
+            "raw_policy_version": meta["raw_policy_version"],
+            "tr_provider_used": meta["tr_provider_used"],
+            "tr_policy_version": meta["tr_policy_version"],
+            "note": MISSING_DATA_DISCLAIMER,
+        }
+        for s_i, d_i, st_i, tm_i, meta in non_valid_items
+    ]
+    fields = {
+        "missing_data_state_summary": ";".join(summary_parts),
+        "raw_missing_sessions": counts["raw_missing"],
+        "tr_verified_missing_sessions": counts["tr_verified_missing"],
+        "both_missing_sessions": counts["both_missing"],
+        "both_present_invalid_sessions": counts["both_present_invalid"],
+        "missing_session_dates": "|".join(date_tokens),
+        "missing_contiguous_ranges": "|".join(ranges),
+        "missing_timing_bucket": timing_bucket,
+        "missing_data_note": MISSING_DATA_DISCLAIMER,
+    }
+    return fields, audit_events
+
+
 def _load_forward_bars(
     bdir: Path,
     stock_codes: list[str],
     min_signal_date: date,
     max_trade_date: date,
 ) -> tuple[dict[str, pd.DataFrame], dict[date, int], dict[int, date], date]:
-    """Load only tracked stocks' OHLCV bars needed for paper-track forward backfill."""
+    """Load tracked stocks' raw and tr_verified bars via FULL OUTER JOIN to preserve single-side gaps."""
     cal_df = pd.read_parquet(bdir / "trading_calendar.parquet")
     cal_df = cal_df[cal_df["exchange"] == "XHKG"].sort_values("session_index")
     cal_df["trade_date"] = pd.to_datetime(cal_df["trade_date"]).dt.date
@@ -554,24 +811,61 @@ def _load_forward_bars(
     try:
         bars = con.execute(
             f"""
+            WITH r AS (
+                SELECT
+                    stock_code,
+                    trade_date,
+                    CAST(open AS DOUBLE) AS raw_open,
+                    CAST(high AS DOUBLE) AS raw_high,
+                    CAST(low AS DOUBLE) AS raw_low,
+                    CAST(close AS DOUBLE) AS raw_close,
+                    CAST(volume AS DOUBLE) AS raw_volume,
+                    CAST(provider_used AS VARCHAR) AS raw_provider_used,
+                    CAST(policy_version AS VARCHAR) AS raw_policy_version
+                FROM read_parquet({raw_p})
+                WHERE stock_code IN ({codes_sql})
+                  AND trade_date >= DATE {min_lit}
+                  AND trade_date <= DATE {max_lit}
+                  AND UPPER(COALESCE(currency, '')) = 'HKD'
+            ),
+            a AS (
+                SELECT
+                    stock_code,
+                    trade_date,
+                    CAST(open AS DOUBLE) AS tr_open,
+                    CAST(high AS DOUBLE) AS tr_high,
+                    CAST(low AS DOUBLE) AS tr_low,
+                    CAST(close AS DOUBLE) AS tr_close,
+                    CAST(provider_used AS VARCHAR) AS tr_provider_used,
+                    CAST(policy_version AS VARCHAR) AS tr_policy_version
+                FROM read_parquet({tr_p})
+                WHERE stock_code IN ({codes_sql})
+                  AND trade_date >= DATE {min_lit}
+                  AND trade_date <= DATE {max_lit}
+                  AND UPPER(COALESCE(currency, '')) = 'HKD'
+            )
             SELECT
-                r.stock_code,
-                r.trade_date,
-                CAST(r.open AS DOUBLE) AS raw_open,
-                CAST(r.volume AS DOUBLE) AS raw_volume,
-                CAST(a.open AS DOUBLE) AS tr_open,
-                CAST(a.high AS DOUBLE) AS tr_high,
-                CAST(a.low AS DOUBLE) AS tr_low,
-                CAST(a.close AS DOUBLE) AS tr_close
-            FROM read_parquet({raw_p}) r
-            JOIN read_parquet({tr_p}) a
+                COALESCE(r.stock_code, a.stock_code) AS stock_code,
+                COALESCE(r.trade_date, a.trade_date) AS trade_date,
+                (r.stock_code IS NOT NULL) AS raw_present,
+                (a.stock_code IS NOT NULL) AS tr_present,
+                r.raw_open,
+                r.raw_high,
+                r.raw_low,
+                r.raw_close,
+                r.raw_volume,
+                r.raw_provider_used,
+                r.raw_policy_version,
+                a.tr_open,
+                a.tr_high,
+                a.tr_low,
+                a.tr_close,
+                a.tr_provider_used,
+                a.tr_policy_version
+            FROM r
+            FULL OUTER JOIN a
               ON r.stock_code = a.stock_code AND r.trade_date = a.trade_date
-            WHERE r.stock_code IN ({codes_sql})
-              AND r.trade_date >= DATE {min_lit}
-              AND r.trade_date <= DATE {max_lit}
-              AND UPPER(COALESCE(r.currency, '')) = 'HKD'
-              AND UPPER(COALESCE(a.currency, '')) = 'HKD'
-            ORDER BY r.stock_code, r.trade_date
+            ORDER BY stock_code, trade_date
             """
         ).df()
     finally:
@@ -599,6 +893,43 @@ def _bar_is_valid(row_o: float, row_h: float, row_l: float, row_c: float) -> boo
     )
 
 
+def _attach_missing_audit(
+    res: dict,
+    row: dict,
+    full_stock_bars: pd.DataFrame | None,
+    date_to_sidx: dict[date, int],
+    *,
+    sig_sidx: int | None,
+    entry_sidx: int | None,
+    target_end_sidx: int | None,
+    max_data_sidx: int,
+    exit_mode: str,
+    sidx_to_date: dict[int, date] | None,
+    missing_audit_sink: list[dict] | None,
+) -> dict:
+    exit_sidx = (
+        date_to_sidx.get(pd.Timestamp(res["tb_exit_date"]).date())
+        if res.get("tb_exit_date") is not None and pd.notna(res.get("tb_exit_date"))
+        else None
+    )
+    m_fields, m_events = _build_missing_data_audit(
+        row,
+        full_stock_bars,
+        date_to_sidx,
+        sig_sidx=sig_sidx,
+        entry_sidx=entry_sidx,
+        exit_sidx=exit_sidx,
+        target_end_sidx=target_end_sidx,
+        max_data_sidx=max_data_sidx,
+        exit_mode=exit_mode,
+        sidx_to_date=sidx_to_date,
+    )
+    res.update(m_fields)
+    if missing_audit_sink is not None and m_events:
+        missing_audit_sink.extend(m_events)
+    return res
+
+
 def _evaluate_ledger_row_forward(
     row: dict,
     stock_bars: pd.DataFrame | None,
@@ -606,8 +937,13 @@ def _evaluate_ledger_row_forward(
     max_data_date: date,
     *,
     max_entry_session_gap: int = 1,
+    sidx_to_date: dict[int, date] | None = None,
+    missing_audit_sink: list[dict] | None = None,
 ) -> dict:
     """Backfill forward realized gross outcomes matching ``triple_barrier.py`` semantics."""
+    full_stock_bars = stock_bars
+    stock_bars = _filter_sim_bars(full_stock_bars)
+
     sig_date = pd.Timestamp(row["signal_date"]).date()
     sig_sidx = date_to_sidx.get(sig_date)
     pt = float(row["profit_take"])
@@ -626,6 +962,8 @@ def _evaluate_ledger_row_forward(
         "entry_raw_open": np.nan,
         "entry_tr_open": np.nan,
         "entry_gap_pct": np.nan,
+        "entry_gap_bucket": "",
+        "entry_gap_warn_5pct": np.nan,
         "entry_status": "pending_next_session",
         "entry_timing": "pending",
         "elapsed_sessions": 0,
@@ -652,13 +990,22 @@ def _evaluate_ledger_row_forward(
         "tb_exit_ret": np.nan,
         "tb_holding_sessions": np.nan,
     }
+
+    def _done(e_sidx: int | None = None, t_end: int | None = None) -> dict:
+        return _attach_missing_audit(
+            res, row, full_stock_bars, date_to_sidx,
+            sig_sidx=sig_sidx, entry_sidx=e_sidx, target_end_sidx=t_end,
+            max_data_sidx=max_data_sidx, exit_mode="fixed_tb",
+            sidx_to_date=sidx_to_date, missing_audit_sink=missing_audit_sink,
+        )
+
     if sig_sidx is None or stock_bars is None or stock_bars.empty:
-        return res
+        return _done()
 
     sidxs = stock_bars["session_index"].to_numpy(dtype="int64")
     after_pos = int(np.searchsorted(sidxs, sig_sidx, side="right"))
     if after_pos >= len(sidxs):
-        return res
+        return _done()
 
     # Prefer same-bundle signal-day tr_close so qfq rescaling never creates bogus entry_gap_pct.
     sig_pos = int(np.searchsorted(sidxs, sig_sidx, side="left"))
@@ -674,7 +1021,7 @@ def _evaluate_ledger_row_forward(
         res["entry_status"] = STATUS_GAP_ENTRY
         res["entry_timing"] = "gap_entry"
         res["tb_status"] = STATUS_GAP_ENTRY
-        return res
+        return _done()
 
     e_bar = stock_bars.iloc[after_pos]
     e_raw_o = float(e_bar["raw_open"]) if pd.notna(e_bar["raw_open"]) else np.nan
@@ -691,18 +1038,20 @@ def _evaluate_ledger_row_forward(
         res["entry_status"] = STATUS_BAD_ENTRY
         res["entry_timing"] = "invalid_entry_data"
         res["tb_status"] = STATUS_BAD_ENTRY
-        return res
+        return _done()
 
     res["entry_status"] = "entered"
     res["entry_timing"] = "next_session_entry" if entry_gap == 1 else "delayed_resume_entry"
     if np.isfinite(tr_close_sig) and tr_close_sig > 0:
-        res["entry_gap_pct"] = e_tr_o / tr_close_sig - 1.0
+        gap_val = float(e_tr_o / tr_close_sig - 1.0)
+        res["entry_gap_pct"] = gap_val
+        res["entry_gap_bucket"], res["entry_gap_warn_5pct"] = _classify_entry_gap(gap_val)
 
     target_end_sidx = entry_sidx + horizon - 1
     end_pos = int(np.searchsorted(sidxs, target_end_sidx, side="right"))
     win = stock_bars.iloc[after_pos:end_pos]
     if win.empty:
-        return res
+        return _done(entry_sidx, target_end_sidx)
 
     w_sidx = win["session_index"].to_numpy(dtype="int64")
     w_dates = win["trade_date"].tolist()
@@ -893,17 +1242,17 @@ def _evaluate_ledger_row_forward(
         res["mae_full_window"] = float(min_l_full / e_tr_o - 1.0)
 
     if resolved:
-        return res
+        return _done(entry_sidx, target_end_sidx)
     if pre_res_gap:
         res["tb_status"] = STATUS_GAP_WINDOW
-        return res
+        return _done(entry_sidx, target_end_sidx)
     if pre_res_bad:
         res["tb_status"] = STATUS_BAD_FUTURE
-        return res
+        return _done(entry_sidx, target_end_sidx)
 
     if max_data_sidx < target_end_sidx:
         res["tb_status"] = "open"
-        return res
+        return _done(entry_sidx, target_end_sidx)
 
     internal_gap = (
         (len(w_sidx) > 1 and bool((np.diff(w_sidx) > eff_max_gap).any()))
@@ -921,7 +1270,7 @@ def _evaluate_ledger_row_forward(
         res["tb_exit_date"] = w_dates[-1]
         res["tb_exit_ret"] = float(w_c[-1] / e_tr_o - 1.0)
         res["tb_holding_sessions"] = horizon
-    return res
+    return _done(entry_sidx, target_end_sidx)
 
 
 def _evaluate_ledger_row_chandelier(
@@ -931,8 +1280,13 @@ def _evaluate_ledger_row_chandelier(
     max_data_date: date,
     *,
     max_entry_session_gap: int = 1,
+    sidx_to_date: dict[int, date] | None = None,
+    missing_audit_sink: list[dict] | None = None,
 ) -> dict:
     """Backfill forward outcomes using the exact v4 daily-OHLC-honest Ratchet/Chandelier state machine."""
+    full_stock_bars = stock_bars
+    stock_bars = _filter_sim_bars(full_stock_bars)
+
     sig_date = pd.Timestamp(row["signal_date"]).date()
     sig_sidx = date_to_sidx.get(sig_date)
     horizon = int(row["horizon"]) if pd.notna(row.get("horizon")) else 30
@@ -958,6 +1312,8 @@ def _evaluate_ledger_row_chandelier(
         "entry_raw_open": np.nan,
         "entry_tr_open": np.nan,
         "entry_gap_pct": np.nan,
+        "entry_gap_bucket": "",
+        "entry_gap_warn_5pct": np.nan,
         "entry_status": "pending_next_session",
         "entry_timing": "pending",
         "elapsed_sessions": 0,
@@ -985,13 +1341,22 @@ def _evaluate_ledger_row_chandelier(
         "exit_price": np.nan,
         "tb_holding_sessions": np.nan,
     }
+
+    def _done(e_sidx: int | None = None, t_end: int | None = None) -> dict:
+        return _attach_missing_audit(
+            res, row, full_stock_bars, date_to_sidx,
+            sig_sidx=sig_sidx, entry_sidx=e_sidx, target_end_sidx=t_end,
+            max_data_sidx=max_data_sidx, exit_mode="ratchet_chandelier",
+            sidx_to_date=sidx_to_date, missing_audit_sink=missing_audit_sink,
+        )
+
     if sig_sidx is None or stock_bars is None or stock_bars.empty:
-        return res
+        return _done()
 
     sidxs = stock_bars["session_index"].to_numpy(dtype="int64")
     after_pos = int(np.searchsorted(sidxs, sig_sidx, side="right"))
     if after_pos >= len(sidxs):
-        return res
+        return _done()
 
     sig_pos = int(np.searchsorted(sidxs, sig_sidx, side="left"))
     tr_close_sig = tr_close_sig_fallback
@@ -1007,7 +1372,7 @@ def _evaluate_ledger_row_chandelier(
         res["entry_timing"] = "gap_entry"
         res["chandelier_reason"] = "gap_entry"
         res["tb_status"] = STATUS_GAP_ENTRY
-        return res
+        return _done()
 
     e_bar = stock_bars.iloc[after_pos]
     e_raw_o = float(e_bar["raw_open"]) if pd.notna(e_bar["raw_open"]) else np.nan
@@ -1024,18 +1389,20 @@ def _evaluate_ledger_row_chandelier(
         res["entry_timing"] = "invalid_entry_data"
         res["chandelier_reason"] = "invalid_entry_data"
         res["tb_status"] = STATUS_BAD_ENTRY
-        return res
+        return _done()
 
     res["entry_status"] = "entered"
     res["entry_timing"] = "next_session_entry" if entry_gap == 1 else "delayed_resume_entry"
     if np.isfinite(tr_close_sig) and tr_close_sig > 0:
-        res["entry_gap_pct"] = e_tr_o / tr_close_sig - 1.0
+        gap_val = float(e_tr_o / tr_close_sig - 1.0)
+        res["entry_gap_pct"] = gap_val
+        res["entry_gap_bucket"], res["entry_gap_warn_5pct"] = _classify_entry_gap(gap_val)
 
     target_end_sidx = entry_sidx + horizon - 1
     end_pos = int(np.searchsorted(sidxs, target_end_sidx, side="right"))
     win = stock_bars.iloc[after_pos:end_pos]
     if win.empty:
-        return res
+        return _done(entry_sidx, target_end_sidx)
 
     w_sidx = win["session_index"].to_numpy(dtype="int64")
     w_dates = win["trade_date"].tolist()
@@ -1111,7 +1478,7 @@ def _evaluate_ledger_row_chandelier(
         res["exit_price"] = p_res["exit_price"]
         res["tb_exit_ret"] = p_res["gross_return"]
         res["tb_holding_sessions"] = p_res["holding_sessions"]
-        return res
+        return _done(entry_sidx, target_end_sidx)
 
     lbl_st = p_res["label_status"]
     if lbl_st == STATUS_GAP_WINDOW:
@@ -1122,7 +1489,7 @@ def _evaluate_ledger_row_chandelier(
         res["tb_status"] = "open"
     else:
         res["tb_status"] = STATUS_INCOMPLETE
-    return res
+    return _done(entry_sidx, target_end_sidx)
 
 
 def _infer_slice_exit_mode(df: pd.DataFrame) -> str:
@@ -1292,6 +1659,16 @@ def _write_paper_summary_files(
     elif fresh_status == "unverified":
         stale_warning = f"- ⚠️ **数据时点无法验证（unverified）**：{fresh_info['message']}"
 
+    gap_warn_n = (
+        int(out_df["entry_gap_warn_5pct"].map(lambda v: _parse_bool(v) if pd.notna(v) else False).sum())
+        if "entry_gap_warn_5pct" in out_df.columns and not out_df.empty
+        else 0
+    )
+    m_raw = int(pd.to_numeric(out_df.get("raw_missing_sessions"), errors="coerce").fillna(0).sum()) if "raw_missing_sessions" in out_df.columns and not out_df.empty else 0
+    m_tr = int(pd.to_numeric(out_df.get("tr_verified_missing_sessions"), errors="coerce").fillna(0).sum()) if "tr_verified_missing_sessions" in out_df.columns and not out_df.empty else 0
+    m_both = int(pd.to_numeric(out_df.get("both_missing_sessions"), errors="coerce").fillna(0).sum()) if "both_missing_sessions" in out_df.columns and not out_df.empty else 0
+    m_inv = int(pd.to_numeric(out_df.get("both_present_invalid_sessions"), errors="coerce").fillna(0).sum()) if "both_present_invalid_sessions" in out_df.columns and not out_df.empty else 0
+
     gap_desc = "严格 T+1 开盘入场" if int(max_entry_session_gap) == 1 else f"信号后最多容许 {int(max_entry_session_gap)} 个 XHKG 交易日延迟开盘入场"
     md_lines = [
         f"# 模拟盘前向跟踪台账汇总（截至 `{target_date}`）",
@@ -1303,6 +1680,8 @@ def _write_paper_summary_files(
         md_lines.append(stale_warning)
     md_lines.extend([
         f"- 口径说明：{gap_desc}（可按每行 `entry_max_gap` 覆盖），纯毛收益（不含佣金/印花税/滑点），开盘跳空穿障按实际开盘价结算。",
+        f"- 开盘跳空标注（仅诊断，不硬拦截）：`entry_gap_warn_5pct=True`（高开 > +5%）共 **{gap_warn_n}** 条；详见台账 `entry_gap_pct` / `entry_gap_bucket`。",
+        f"- 数据缺失五态拆分（累计交易日次，明细见 `paper_track_missing_data_audit.csv`）：`raw_missing={m_raw}` | `tr_verified_missing={m_tr}` | `both_missing={m_both}` | `both_present_invalid={m_inv}`（**注意：`raw_missing` / `tr_verified_missing` 仅说明数据产品哪一侧缺行，不等同确认停牌或供应商漏数**）。",
         "- 双轨 ML 前向产品：`ML_CH_LIVE_FORWARD`（`exit_mode=ratchet_chandelier`，与 `ml_alpha` 共用 `exits.py::simulate_ratchet_chandelier_path` 状态机）；`ML_TB_LIVE_FORWARD`（`exit_mode=fixed_tb`，30日 +30%/-15% 固定障碍对照）；`seeded_replay` 与 legacy `ML_*` 均独立分列，绝不混入前向汇总。",
         "- 平行退出规则：`G`/`I5`/`F` 默认 `20日 +30%/-15%`；`TOUCH_10D_P15_VR5_P3` 为 `10日 +15%/-15%`；`TOUCH_15D_P15_VR4_P4` 为 `15日 +15%/-15%`；`TOUCH_15D_P30_VR5_P4` 为 `15日 +30%/-15%`；`G_DUAL_RV6_H30_P50_S20` 与 `MC_2M_BRK10_P4_H30_P50_S20` 为 `30日 +50%/-20%`。**比较表现请看各规则独立行，不要混看 `ALL_TRACKED`。**",
         "- 指标提示：`u/(u+l)` 在固定障碍下为上下障碍条件比，在移动止盈下为（锁定止盈/移动止盈退出）占（非超时退出）比例；判断总体期望请优先看**完结毛均**。",
@@ -1588,9 +1967,10 @@ def update_paper_track(
     # Protect newer rows from being regressed by a historical as_of replay!
     min_sig = min(combined["signal_date"])
     codes_needed = combined["stock_code"].astype(str).unique().tolist()
-    bars_by_code, d_to_s, _, eff_max_date = _load_forward_bars(bdir, codes_needed, min_sig, target_date)
+    bars_by_code, d_to_s, s_to_d, eff_max_date = _load_forward_bars(bdir, codes_needed, min_sig, target_date)
 
     updated_records = []
+    missing_audit_events: list[dict] = []
     snap_map = (
         ("active_days_20", "active_days_20"),
         ("vr5_mean", "vr5_mean"),
@@ -1627,11 +2007,13 @@ def update_paper_track(
             fwd = _evaluate_ledger_row_chandelier(
                 rec, bars_by_code.get(str(rec["stock_code"]).zfill(5)),
                 d_to_s, eff_max_date, max_entry_session_gap=max_entry_session_gap,
+                sidx_to_date=s_to_d, missing_audit_sink=missing_audit_events,
             )
         else:
             fwd = _evaluate_ledger_row_forward(
                 rec, bars_by_code.get(str(rec["stock_code"]).zfill(5)),
                 d_to_s, eff_max_date, max_entry_session_gap=max_entry_session_gap,
+                sidx_to_date=s_to_d, missing_audit_sink=missing_audit_events,
             )
         rec.update(fwd)
         # Preserve original signal-time provenance; always stamp latest evaluation provenance.
@@ -1661,6 +2043,14 @@ def update_paper_track(
     ).reset_index(drop=True)
     _atomic_write_csv(out_df, lpath)
 
+    missing_audit_csv = out_dir / "paper_track_missing_data_audit.csv"
+    missing_audit_df = (
+        pd.DataFrame(missing_audit_events)[list(MISSING_DATA_AUDIT_COLUMNS)]
+        if missing_audit_events
+        else pd.DataFrame(columns=list(MISSING_DATA_AUDIT_COLUMNS))
+    )
+    _atomic_write_csv(missing_audit_df, missing_audit_csv)
+
     _, sum_csv, sum_md = _write_paper_summary_files(
         out_df, out_dir, lpath, target_date,
         dataset_version, policy_version, code_commit,
@@ -1672,6 +2062,8 @@ def update_paper_track(
         "ledger_path": str(lpath),
         "summary_csv": str(sum_csv),
         "summary_md": str(sum_md),
+        "missing_audit_csv": str(missing_audit_csv),
+        "missing_audit_events": int(len(missing_audit_events)),
         "as_of": str(target_date),
         "added_rows": len(new_rows),
         "total_rows": int(len(out_df)),
@@ -2265,5 +2657,323 @@ def record_ml_signals_to_ledger(
             len(new_rows), DEFAULT_TRACKED_RULES, p_gap,
         )
     return added_or_merged
+
+
+MERGE_KEY_COLUMNS: tuple[str, ...] = (
+    "signal_date",
+    "stock_code",
+    "exit_mode",
+    "horizon",
+    "profit_take",
+    "stop_loss",
+)
+
+MERGE_IMMUTABLE_SIGNAL_FIELDS: tuple[str, ...] = (
+    "signal_date",
+    "stock_code",
+    "exit_mode",
+    "horizon",
+    "profit_take",
+    "stop_loss",
+    "record_mode",
+    "dataset_version",
+    "policy_version",
+    "code_commit",
+    "data_as_of_date",
+    "raw_close_sig",
+    "tr_close_sig",
+    "amount_sig",
+    "active_days_20",
+    "vr20_mean",
+    "ret_5d_sig",
+    "ret_20d_sig",
+    "rv_20_prev",
+    "range_20_prev",
+    "persist_amt_5d",
+    "close_pos",
+    "breakout_10",
+    "breakout_40",
+    "ca_prev_5s",
+    "is_post_resume",
+    "mkt_breadth_above_ma20",
+    "regime_on_dual",
+    "entry_max_gap",
+    "ratchet_arm",
+    "ratchet_lock",
+    "trail_arm",
+    "trail_pct",
+)
+
+MERGE_FLOAT_FIELDS: frozenset[str] = frozenset({
+    "profit_take", "stop_loss", "raw_close_sig", "tr_close_sig", "amount_sig",
+    "active_days_20", "vr20_mean", "ret_5d_sig", "ret_20d_sig", "rv_20_prev",
+    "range_20_prev", "persist_amt_5d", "close_pos", "mkt_breadth_above_ma20",
+    "entry_max_gap", "ratchet_arm", "ratchet_lock", "trail_arm", "trail_pct",
+    "horizon",
+})
+
+MERGE_BOOL_FIELDS: frozenset[str] = frozenset({
+    "breakout_10", "breakout_40", "ca_prev_5s", "is_post_resume", "regime_on_dual",
+})
+
+
+def _ledger_business_key(rec: dict) -> tuple[str, str, str, int, float, float]:
+    sig_dt = pd.Timestamp(rec["signal_date"]).date().isoformat()
+    code = str(rec["stock_code"]).zfill(5)
+    em_raw = rec.get("exit_mode")
+    em = str(em_raw).strip() if (em_raw is not None and pd.notna(em_raw) and str(em_raw).strip()) else "fixed_tb"
+    h_raw = rec.get("horizon")
+    h_val = int(round(float(h_raw))) if (h_raw is not None and pd.notna(h_raw)) else -1
+    pt_raw = rec.get("profit_take")
+    pt_val = round(float(pt_raw), 4) if (pt_raw is not None and pd.notna(pt_raw)) else -999.0
+    sl_raw = rec.get("stop_loss")
+    sl_val = round(float(sl_raw), 4) if (sl_raw is not None and pd.notna(sl_raw)) else -999.0
+    return (sig_dt, code, em, h_val, pt_val, sl_val)
+
+
+def _merge_values_equal(col: str, va: object, vb: object) -> bool:
+    na_a = va is None or pd.isna(va) or (isinstance(va, str) and va.strip() == "")
+    na_b = vb is None or pd.isna(vb) or (isinstance(vb, str) and vb.strip() == "")
+    if na_a and na_b:
+        return True
+    if na_a != na_b:
+        return False
+    if col in MERGE_BOOL_FIELDS:
+        ta = str(va).strip().lower()
+        tb = str(vb).strip().lower()
+        true_toks = ("true", "1", "1.0", "yes")
+        false_toks = ("false", "0", "0.0", "no")
+        if ta in true_toks and tb in true_toks:
+            return True
+        if ta in false_toks and tb in false_toks:
+            return True
+        return False
+    if col == "stock_code":
+        return str(va).zfill(5) == str(vb).zfill(5)
+    if col in ("signal_date", "data_as_of_date"):
+        try:
+            return pd.Timestamp(va).date() == pd.Timestamp(vb).date()
+        except Exception:
+            return str(va).strip() == str(vb).strip()
+    if col in MERGE_FLOAT_FIELDS:
+        try:
+            fa, fb = float(va), float(vb)
+            if not np.isfinite(fa) and not np.isfinite(fb):
+                return True
+            return np.isfinite(fa) and np.isfinite(fb) and abs(fa - fb) <= 1e-9
+        except (TypeError, ValueError):
+            return False
+    return str(va).strip() == str(vb).strip()
+
+
+def _union_pipe_tags(va: object, vb: object) -> str:
+    tokens: list[str] = []
+    for raw in (va, vb):
+        if raw is None or pd.isna(raw):
+            continue
+        for tok in str(raw).split("|"):
+            t = tok.strip()
+            if t:
+                tokens.append(t)
+    return "|".join(dict.fromkeys(tokens))
+
+
+def _eval_rank_tuple(rec: dict) -> tuple[str, str]:
+    ev_dt = ""
+    raw_d = rec.get("evaluation_as_of_date")
+    if raw_d is not None and pd.notna(raw_d) and str(raw_d).strip():
+        try:
+            ev_dt = pd.Timestamp(raw_d).date().isoformat()
+        except Exception:
+            ev_dt = str(raw_d).strip()
+    calc_s = ""
+    raw_c = rec.get("calculated_at")
+    if raw_c is not None and pd.notna(raw_c) and str(raw_c).strip():
+        try:
+            ts = pd.Timestamp(raw_c)
+            if ts.tzinfo is not None:
+                ts = ts.tz_convert("UTC")
+            calc_s = ts.isoformat()
+        except Exception:
+            calc_s = str(raw_c).strip()
+    return (ev_dt, calc_s)
+
+
+def merge_paper_track_ledgers(
+    ledger_a: str | Path,
+    ledger_b: str | Path,
+    output_path: str | Path,
+    *,
+    expected_a: int | None = None,
+    expected_b: int | None = None,
+    expected_overlap: int | None = None,
+    expected_total: int | None = None,
+    report_path: str | Path | None = None,
+    dry_run: bool = False,
+) -> dict:
+    """Fail-closed merge of two paper-track CSV ledgers using the 6-column business key.
+
+    Business key: ``(signal_date, stock_code, exit_mode, horizon, profit_take, stop_loss)``.
+    Stops without modifying ``output_path`` if any count, duplicate, or signal-snapshot
+    parity check fails, and writes a JSON conflict report if ``report_path`` is provided.
+    """
+    pa = Path(ledger_a)
+    pb = Path(ledger_b)
+    out_p = Path(output_path)
+    errors: list[str] = []
+    conflicts: list[dict] = []
+
+    if not pa.exists():
+        errors.append(f"ledger_a not found: {pa}")
+    if not pb.exists():
+        errors.append(f"ledger_b not found: {pb}")
+
+    report: dict = {
+        "ledger_a": str(pa),
+        "ledger_b": str(pb),
+        "output_path": str(out_p),
+        "dry_run": bool(dry_run),
+        "passed": False,
+        "errors": errors,
+        "conflicts": conflicts,
+        "backup_path": "",
+    }
+
+    def _fail() -> None:
+        if report_path is not None:
+            rp = Path(report_path)
+            rp.parent.mkdir(parents=True, exist_ok=True)
+            rp.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        raise ValueError(f"Ledger merge aborted (fail-closed): {'; '.join(errors)}")
+
+    if errors:
+        _fail()
+
+    df_a = pd.read_csv(pa, dtype={"stock_code": str})
+    df_b = pd.read_csv(pb, dtype={"stock_code": str})
+    report["rows_a"] = int(len(df_a))
+    report["rows_b"] = int(len(df_b))
+
+    if expected_a is not None and len(df_a) != int(expected_a):
+        errors.append(f"rows_a={len(df_a)} != expected_a={expected_a}")
+    if expected_b is not None and len(df_b) != int(expected_b):
+        errors.append(f"rows_b={len(df_b)} != expected_b={expected_b}")
+
+    def _index_df(df: pd.DataFrame, label: str) -> tuple[dict[tuple, dict], list[tuple]]:
+        idx: dict[tuple, dict] = {}
+        dups: list[tuple] = []
+        for rec in df.to_dict(orient="records"):
+            k = _ledger_business_key(rec)
+            if k in idx:
+                dups.append(k)
+            else:
+                rec["stock_code"] = str(rec["stock_code"]).zfill(5)
+                rec["signal_date"] = pd.Timestamp(rec["signal_date"]).date().isoformat()
+                rec["exit_mode"] = k[2]
+                idx[k] = rec
+        if dups:
+            errors.append(f"duplicate business keys in {label}: {len(dups)}")
+            conflicts.extend([{"type": f"duplicate_in_{label}", "key": list(dk)} for dk in dups[:50]])
+        return idx, dups
+
+    map_a, _ = _index_df(df_a, "ledger_a")
+    map_b, _ = _index_df(df_b, "ledger_b")
+    keys_a = set(map_a.keys())
+    keys_b = set(map_b.keys())
+    overlap_keys = sorted(keys_a & keys_b)
+    all_keys = sorted(keys_a | keys_b)
+    report["overlap_count"] = int(len(overlap_keys))
+    report["unique_total"] = int(len(all_keys))
+
+    if expected_overlap is not None and len(overlap_keys) != int(expected_overlap):
+        errors.append(f"overlap_count={len(overlap_keys)} != expected_overlap={expected_overlap}")
+    if expected_total is not None and len(all_keys) != int(expected_total):
+        errors.append(f"unique_total={len(all_keys)} != expected_total={expected_total}")
+
+    merged_rows: list[dict] = []
+    for k in all_keys:
+        in_a = k in map_a
+        in_b = k in map_b
+        if in_a and not in_b:
+            merged_rows.append(dict(map_a[k]))
+            continue
+        if in_b and not in_a:
+            merged_rows.append(dict(map_b[k]))
+            continue
+
+        ra = map_a[k]
+        rb = map_b[k]
+        for col in MERGE_IMMUTABLE_SIGNAL_FIELDS:
+            if col not in ra and col not in rb:
+                continue
+            va = ra.get(col)
+            vb = rb.get(col)
+            if not _merge_values_equal(col, va, vb):
+                conflicts.append({
+                    "type": "immutable_field_mismatch",
+                    "key": list(k),
+                    "field": col,
+                    "ledger_a": None if pd.isna(va) else str(va),
+                    "ledger_b": None if pd.isna(vb) else str(vb),
+                })
+
+        # Select newer evaluation_* & forward-outcome record; preserve origin signal provenance.
+        rank_a = _eval_rank_tuple(ra)
+        rank_b = _eval_rank_tuple(rb)
+        newer, older = (rb, ra) if rank_b > rank_a else (ra, rb)
+        out_rec = dict(newer)
+        for origin_col in ("dataset_version", "policy_version", "code_commit", "data_as_of_date"):
+            ov = older.get(origin_col)
+            if ov is not None and pd.notna(ov) and str(ov).strip():
+                out_rec[origin_col] = ov
+        u_rules = _union_pipe_tags(ra.get("rules_triggered"), rb.get("rules_triggered"))
+        u_fresh = _union_pipe_tags(ra.get("fresh_rules"), rb.get("fresh_rules"))
+        out_rec["rules_triggered"] = u_rules
+        out_rec["fresh_rules"] = u_fresh
+        out_rec["in_cooldown_10s"] = bool(len(u_fresh) == 0)
+        merged_rows.append(out_rec)
+
+    mismatch_n = sum(1 for c in conflicts if c.get("type") == "immutable_field_mismatch")
+    if mismatch_n > 0:
+        errors.append(f"immutable signal field conflicts on overlapping keys: {mismatch_n}")
+
+    if len(merged_rows) != len(all_keys):
+        errors.append(f"merged_rows={len(merged_rows)} != unique_total={len(all_keys)}")
+
+    if errors:
+        _fail()
+
+    out_df = pd.DataFrame(merged_rows)
+    for c in LEDGER_COLUMNS:
+        if c not in out_df.columns:
+            out_df[c] = np.nan
+    out_df["exit_mode"] = out_df["exit_mode"].fillna("fixed_tb").astype(str)
+    out_df["stock_code"] = out_df["stock_code"].astype(str).str.zfill(5)
+    out_df["signal_date"] = pd.to_datetime(out_df["signal_date"]).dt.date
+    extra_cols = [c for c in out_df.columns if c not in LEDGER_COLUMNS]
+    out_df = out_df[[*LEDGER_COLUMNS, *extra_cols]].sort_values(
+        ["signal_date", "stock_code", "horizon", "exit_mode"],
+        ascending=[False, True, True, True],
+    ).reset_index(drop=True)
+
+    backup_path = ""
+    if not dry_run:
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        if out_p.exists():
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            bp = out_p.with_name(f"{out_p.name}.bak.{stamp}")
+            shutil.copy2(out_p, bp)
+            backup_path = str(bp)
+        _atomic_write_csv(out_df, out_p)
+
+    report["passed"] = True
+    report["backup_path"] = backup_path
+    report["overlap_keys"] = [list(k) for k in overlap_keys]
+    if report_path is not None:
+        rp = Path(report_path)
+        rp.parent.mkdir(parents=True, exist_ok=True)
+        rp.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return report
+
 
 

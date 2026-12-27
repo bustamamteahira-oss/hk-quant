@@ -1,0 +1,147 @@
+from __future__ import annotations
+
+import json
+from datetime import date, timedelta
+
+import numpy as np
+import pandas as pd
+
+from hkrocket.research.rule_g_study import (
+    _benjamini_hochberg,
+    _classify_gap_array,
+    run_rule_g_study,
+)
+
+
+def _make_synthetic_panel(n_stocks: int = 12, n_days: int = 120) -> tuple[pd.DataFrame, dict[int, date]]:
+    rng = np.random.default_rng(7)
+    start = date(2024, 1, 2)
+    ds = [start + timedelta(days=i) for i in range(n_days)]
+    s2d = {i: ds[i] for i in range(n_days)}
+    rows = []
+    tiers = [1_800_000.0, 5_500_000.0, 18_000_000.0]
+    for s_i in range(n_stocks):
+        px = 1.0 + 0.5 * (s_i % 4)
+        base_amt = tiers[s_i % 3]
+        for t in range(n_days):
+            r = float(rng.normal(0.002, 0.028))
+            o = px * (1.0 + float(rng.normal(0.005, 0.03)))
+            c = max(0.2, o * (1.0 + r))
+            h = max(o, c) * (1.0 + abs(float(rng.normal(0.015, 0.02))))
+            lo = max(0.05, min(o, c) * (1.0 - abs(float(rng.normal(0.01, 0.015)))))
+            amt = base_amt * float(rng.uniform(0.6, 1.8))
+            vol = amt / max(c, 0.05)
+            rows.append({
+                "stock_code": f"{s_i + 1:05d}",
+                "board": "GEM" if s_i % 5 == 0 else "Main Board",
+                "session_index": t,
+                "trade_date": ds[t],
+                "tr_open": o,
+                "tr_high": h,
+                "tr_low": lo,
+                "tr_close": c,
+                "raw_close": c,
+                "volume": vol,
+                "amount": amt,
+                "amount_median_20": base_amt,
+                "active_days_20": 20,
+                "vr5_mean": float(rng.uniform(0.6, 3.5)),
+                "vr10_med": float(rng.uniform(0.6, 3.0)),
+                "vr20_mean": float(rng.uniform(0.8, 3.8)),
+                "ar20_med": float(rng.uniform(0.7, 3.5)),
+                "persist_amt_5d": int(rng.integers(1, 6)),
+                "persist_up_amt_5d": int(rng.integers(1, 6)),
+                "rv_20_prev": float(rng.uniform(0.015, 0.075)),
+                "range_20_prev": float(rng.uniform(0.08, 0.45)),
+                "ret_1d": r,
+                "ret_5d": float(rng.normal(0.03, 0.12)),
+                "ret_20d": float(rng.normal(0.05, 0.18)),
+                "close_pos": float(rng.uniform(0.3, 1.0)),
+                "brk_20_margin": float(rng.normal(0.0, 0.05)),
+                "breakout_20": bool(rng.random() > 0.55),
+                "breakout_40": bool(rng.random() > 0.65),
+                "above_ma20": bool(rng.random() > 0.40),
+                "cmf_10": float(rng.uniform(-0.2, 0.35)),
+                "up_amt_ratio_10d": float(rng.uniform(0.35, 0.80)),
+                "dist_to_120d_high": float(rng.uniform(-0.30, 0.0)),
+                "is_post_resume": False,
+                "ca_prev_5s": False,
+                "board_lot_notional": 2000.0,
+            })
+            px = c
+    return pd.DataFrame(rows), s2d
+
+
+def test_gap_bucket_and_bh_helpers():
+    arr = np.array([-0.08, -0.05, -0.02, 0.0, 0.02, 0.05, 0.0501, 0.08, 0.11, np.nan])
+    b = list(_classify_gap_array(arr))
+    assert b == [
+        "gap_down_lt_-5pct",
+        "gap_down_-5_to_-2pct",
+        "flat_-2_to_+2pct",
+        "flat_-2_to_+2pct",
+        "flat_-2_to_+2pct",
+        "mild_up_+2_to_+5pct",
+        "high_up_+5_to_+8pct",
+        "high_up_+5_to_+8pct",
+        "extreme_up_gt_+8pct",
+        "",
+    ]
+    q = _benjamini_hochberg([0.01, 0.04, np.nan, 0.03])
+    assert np.isfinite(q[0]) and np.isfinite(q[1]) and np.isnan(q[2]) and np.isfinite(q[3])
+    assert 0.0 <= q[0] <= q[3] <= q[1] <= 1.0
+
+
+def test_run_rule_g_study_outputs_and_purged_split(tmp_path):
+    panel, s2d = _make_synthetic_panel(n_stocks=12, n_days=110)
+    out_dir = tmp_path / "rgs_out"
+    res = run_rule_g_study(
+        tmp_path / "synthetic_bundle",
+        output_dir=out_dir,
+        horizon=10,
+        discovery_frac=0.70,
+        block_len=5,
+        n_boot=100,
+        n_random_seeds=20,
+        seed=123,
+        _panel_override=panel,
+        _sidx_to_date_override=s2d,
+    )
+    for fname in (
+        "rule_g_study_report.md",
+        "rule_g_study_summary.json",
+        "rule_g_gap_buckets.csv",
+        "rule_g_condition_ablation.csv",
+        "rule_g_interactions.csv",
+        "rule_g_liquidity_tiers.csv",
+        "rule_g_high_liq_candidates.csv",
+    ):
+        assert (out_dir / fname).exists(), fname
+
+    summary = json.loads((out_dir / "rule_g_study_summary.json").read_text(encoding="utf-8"))
+    assert summary["cost_mode"] == "gross_no_cost"
+    assert summary["entry_mode"] == "strict_t_plus_1_open"
+    assert summary["tested_hypotheses_n"] > 0
+    assert 0.0 < summary["bonferroni_alpha_005"] < 0.05
+
+    liq_df = pd.read_csv(out_dir / "rule_g_liquidity_tiers.csv")
+    assert set(liq_df[liq_df["band_type"] == "disjoint"]["liquidity_tier"]) == {"amt_1m_3m", "amt_3m_10m", "amt_>=10m"}
+
+    ab_df = pd.read_csv(out_dir / "rule_g_condition_ablation.csv")
+    assert "RULE_G_FULL" in set(ab_df["condition"])
+    assert "minus_vr20_ge_2" in set(ab_df["condition"])
+    assert "bh_q_value_tb" in ab_df.columns
+    valid_lo = ab_df["lower_hit_rate"].dropna()
+    assert ((valid_lo >= 0.0) & (valid_lo <= 1.0)).all()
+    # Positive-mean synthetic timeout-heavy series MUST NOT miscount every timeout as a lower stop hit.
+    assert valid_lo.mean() < 0.80
+
+    hl_df = pd.read_csv(out_dir / "rule_g_high_liq_candidates.csv")
+    assert "H1_VOL_SQUEEZE_BRK20" in set(hl_df["archetype"])
+    assert "H3_PULLBACK_UPTREND" in set(hl_df["archetype"])
+    assert "selected_on_discovery" in hl_df.columns
+
+    md = (out_dir / "rule_g_study_report.md").read_text(encoding="utf-8")
+    assert "未修改任何实盘/冻结规则" in md
+    assert "Stage A：Rule G" in md
+    assert res["report_md"].endswith("rule_g_study_report.md")

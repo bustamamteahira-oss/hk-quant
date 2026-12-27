@@ -30,7 +30,12 @@ from .ingestion.validation import validate_candidate_codes
 from .labels.mfe_mae import build_labels, price_basis_label
 from .labels.triple_barrier import build_triple_barrier_labels
 from .providers.base import RateLimitError
-from .research.daily_monitor import DEFAULT_TRACKED_RULES, run_daily_scan, update_paper_track
+from .research.daily_monitor import (
+    DEFAULT_TRACKED_RULES,
+    merge_paper_track_ledgers,
+    run_daily_scan,
+    update_paper_track,
+)
 from .research.event_study import run_event_study, write_event_study_report
 from .research.monte_carlo import run_monte_carlo_search
 from .research.surge_study import run_surge_study
@@ -366,6 +371,36 @@ def build_parser() -> argparse.ArgumentParser:
     mla.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed")
     mla.add_argument("--record-paper", action="store_true", help="Append latest ML Top-K picks to paper_track_ledger.csv as live_recorded")
     mla.add_argument("--paper-dir", default="reports/daily_monitor", help="Directory holding paper_track_ledger.csv")
+
+    mled = sub.add_parser(
+        "merge-ledgers",
+        help="Fail-closed merge of two paper_track_ledger.csv files using the 6-column business key",
+    )
+    mled.add_argument("--ledger-a", required=True, help="First ledger CSV path")
+    mled.add_argument("--ledger-b", required=True, help="Second ledger CSV path")
+    mled.add_argument("--output", required=True, help="Output merged ledger CSV path")
+    mled.add_argument("--expected-a", type=int, default=None, help="Assert exact row count of ledger-a")
+    mled.add_argument("--expected-b", type=int, default=None, help="Assert exact row count of ledger-b")
+    mled.add_argument("--expected-overlap", type=int, default=None, help="Assert exact business-key overlap count")
+    mled.add_argument("--expected-total", type=int, default=None, help="Assert exact merged unique business-key count")
+    mled.add_argument("--report", default=None, help="Optional JSON merge/conflict report path")
+    mled.add_argument("--dry-run", action="store_true", help="Validate only without modifying output")
+
+    rgs = sub.add_parser(
+        "rule-g-study",
+        help="Stage A Rule G attribution, open-gap buckets, liquidity decay, and high-liquidity archetype study",
+    )
+    rgs.add_argument("--bundle", required=True, help="Exported HK market data bundle directory")
+    rgs.add_argument("--output-dir", default="reports/rule_g_study_latest", help="Output directory for study reports")
+    rgs.add_argument("--horizon", type=int, default=30, help="Forward holding XHKG sessions (default: 30)")
+    rgs.add_argument("--fixed-pt", type=float, default=0.30, help="Fixed TB profit-take decimal (e.g. 0.30 for +30%%)")
+    rgs.add_argument("--fixed-sl", type=float, default=-0.15, help="Fixed TB stop-loss decimal (e.g. -0.15 for -15%%)")
+    rgs.add_argument("--cooldown", type=int, default=10, help="Causal cooldown sessions (default: 10)")
+    rgs.add_argument("--discovery-frac", type=float, default=0.75, help="Purged chronological Discovery split fraction")
+    rgs.add_argument("--block-len", type=int, default=30, help="Date-block bootstrap block length in sessions")
+    rgs.add_argument("--n-boot", type=int, default=1000, help="Moving-block bootstrap iterations")
+    rgs.add_argument("--n-random-seeds", type=int, default=200, help="Matched random baseline seeds")
+    rgs.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed")
 
     scan = sub.add_parser("scan", help="Export latest rule-based volume/price candidates")
     scan.add_argument("--source", choices=SOURCE_CHOICES, default=None)
@@ -1078,6 +1113,47 @@ def _run(args: argparse.Namespace) -> int:
             max_entry_session_gap=args.max_entry_gap,
         )
         print(summary)
+        return 0
+
+    if args.command == "merge-ledgers":
+        report = merge_paper_track_ledgers(
+            args.ledger_a,
+            args.ledger_b,
+            args.output,
+            expected_a=args.expected_a,
+            expected_b=args.expected_b,
+            expected_overlap=args.expected_overlap,
+            expected_total=args.expected_total,
+            report_path=args.report,
+            dry_run=args.dry_run,
+        )
+        print(report)
+        return 0
+
+    if args.command == "rule-g-study":
+        from .research.rule_g_study import run_rule_g_study
+
+        def _rgs_progress(step: int, total: int, msg: str) -> None:
+            pct = int(round(100.0 * step / max(1, total)))
+            filled = int(round(20.0 * step / max(1, total)))
+            bar = "█" * filled + "░" * (20 - filled)
+            print(f"[{bar}] {pct:3d}% ({step}/{total}) {msg}", flush=True)
+
+        res = run_rule_g_study(
+            args.bundle,
+            output_dir=args.output_dir,
+            horizon=args.horizon,
+            fixed_pt=args.fixed_pt,
+            fixed_sl=args.fixed_sl,
+            cooldown_sessions=args.cooldown,
+            discovery_frac=args.discovery_frac,
+            block_len=args.block_len,
+            n_boot=args.n_boot,
+            n_random_seeds=args.n_random_seeds,
+            seed=args.seed,
+            progress_cb=_rgs_progress,
+        )
+        print(res)
         return 0
 
     if args.command == "scan":
